@@ -70,8 +70,9 @@ export const cliTransport: Transport = {
     const phases: Record<string, string> = { queued: iso() };
     const files: Record<string, string> = {};
     const notes: string[] = [];
-    const done = (rc: number, log: string, waitS = 0, holdS = 0): StepResult => ({
+    const done = (rc: number, log: string, waitS = 0, holdS = 0, ran = false): StepResult => ({
       rc,
+      ...(ran ? { ran } : {}),
       tail: tailWithContract([...notes, log].filter(Boolean).join("\n")),
       files,
       phases: { ...phases, ...phaseMarks(log) },
@@ -190,7 +191,7 @@ export const cliTransport: Transport = {
         const lp = await fetch(r, r);
         if (lp) files[r] = lp;
       }
-      return done(rc, log, waitS, (now() - tAcq) / 1000);
+      return done(rc, log, waitS, (now() - tAcq) / 1000, true);
     })().finally(() => lock?.release());
     res.phases.released = iso();
     return res;

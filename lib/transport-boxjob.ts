@@ -65,21 +65,21 @@ export const boxjob: Transport = {
     const span = (a: string, b: string) => (phases[a] && phases[b] ? Math.max(0, Math.round((Date.parse(phases[b]) - Date.parse(phases[a])) / 1000)) : 0);
     let log = "";
     let devices: string[] | undefined;
-    const end = (rc: number, extra = ""): StepResult => {
+    const end = (rc: number, extra = "", ran = false): StepResult => {
       const own = phaseMarkers(log);
       Object.assign(phases, own.phases);
       appendBoxRun(cfg.stateDir, {
         ts: new Date().toISOString(), tag: req.tag, box: req.box, ...(devices ? { devices } : {}), who: req.who, ...(req.lever ? { lever: req.lever } : {}),
-        stage: (STAGES as readonly string[]).includes(req.stage) ? (req.stage as Stage) : "other", priority: req.priority ?? "trial", exit: rc, verdict: describeExit(rc), phases, ...(own.marked.length ? { marked: own.marked } : {}),
+        stage: (STAGES as readonly string[]).includes(req.stage) ? (req.stage as Stage) : "other", priority: req.priority ?? "trial", exit: rc, verdict: describeExit(rc, ran), phases, ...(own.marked.length ? { marked: own.marked } : {}),
         waitS: span("queued", "acquired"), gpuS: span("acquired", "released"),
       });
-      const line = `${req.tag}: ${describeExit(rc)}${extra}\n`;
+      const line = `${req.tag}: ${describeExit(rc, ran)}${extra}\n`;
       log += line;
       deps.out?.(line);
       const dir = stepDir(cfg, req);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "step.log"), log);
-      return { rc, tail: tailOf(log), files: {}, phases, waitS: span("queued", "acquired"), holdS: span("acquired", "released") };
+      return { rc, ...(ran ? { ran } : {}), tail: tailOf(log), files: {}, phases, waitS: span("queued", "acquired"), holdS: span("acquired", "released") };
     };
     // 1. The scripts it runs exist on the box and parse, before anything is held (box-exec maps their paths).
     const scripts = scriptsOf(req.cmd);
@@ -110,9 +110,9 @@ export const boxjob: Transport = {
     log += r.stdout + r.stderr;
     if (r.code === 99) {
       emitEvent(cfg, "incident", `${req.tag} halted ${req.box} (exit 99); a person checks the box before more work goes there`, { box: req.box, tag: req.tag });
-      return end(99, "; an incident was raised");
+      return end(99, "; an incident was raised", true);
     }
-    return end(r.code);
+    return end(r.code, "", r.code !== 255);
   },
 };
 

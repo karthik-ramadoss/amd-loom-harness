@@ -38,6 +38,13 @@ test("the failure table", () => {
     [{ rc: 0, step: "gate", gateFailed: true, controlOk: true }, "test"],
     [{ rc: 0, step: "gate", gateFailed: true, controlOk: false }, "infra"],
     [{ rc: 1, step: "gate", controlOk: true }, "runtime"],
+    // A command that ran and exited 3 to 7 said so itself: not a preflight refusal, a busy box or a dry run.
+    [{ rc: 4, ran: true, tail: "GOLDEN MISMATCH leg 1", changed: [] }, "control"],
+    [{ rc: 3, ran: true, controlOk: true }, "runtime"],
+    [{ rc: 5, step: "gate", ran: true, controlOk: true }, "runtime"],
+    [{ rc: 7, ran: true, controlOk: false }, "infra"],
+    [{ rc: 7, ran: true }, "control"],
+    [{ rc: 95, ran: true }, "halt"],
   ];
   for (const [o, want] of rows) assert.equal(classify(f(o)).cls, want, JSON.stringify(o));
   assert.match(classify(f({ rc: 1, controlOk: false })).why, /bench fails on the champion too/);

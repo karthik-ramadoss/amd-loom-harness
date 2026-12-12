@@ -102,9 +102,15 @@ its wait and hold seconds and its `LOOM_PHASE` markers. Stage and check always r
   Pair i of the whole bench (`{offset}` + i) runs AB when even, BA when odd; the verdict notes pairs out of order.
   A metric missing from a pair (either arm) is left out for that pair only.
   An adapter may produce these lines from a script's own summary file; the line is the contract.
+  A check the bench makes along the way (golden answers, an output diff) prints a `LOOM_GATE` line: a failing one rejects
+  the candidate as a test failure once the champion's control run passes it (a closed door), whatever the exit code.
 - **screen** prints the same `LOOM_PAIR` lines (fewer pairs).
 - **gates** print `LOOM_GATE {"name":"exact","pass":true,"detail":"48/48"}`; no line = crash.
 - Any step may print `LOOM_PHASE NAME EPOCH_S` (lib/boxruns.ts).
+- Exit codes: 0 is success; 99 halts the box. 95 to 98 are the box runner's refusals (DENY, halted, foreign GPU work,
+  memory or heat), so a script should not use them. 3 to 8 mean a refusal before the command (preflight, dry run, queue
+  limit, screen) only when the command did not run; a script that ran and exits 3 to 8 failed in its own way
+  (StepResult.ran).
 - The lines are read from the step's whole log when the transport leaves one (`STATE/submit/tN/steps/TAG/step.log`),
   else from its tail, which keeps every contract line of a dropped head (lib/transport.ts tailOf).
 
@@ -164,7 +170,7 @@ noise floors from the A/A calibration keyed by `box` or `box:device` (`loom-pi s
 | infra | ssh 255 or a dropped connection, busy / lock timeout (7, 96, 97), anything on the champion's arm, a bench or gate that fails on the champion too, a preflight refusal of a script outside the change, the harness unable to run a step | the harness reruns the step (`retries`, `retryWaitS`), then "unmeasured" |
 | compile | stage/check/build non-zero or timed out, a dry run, a preflight refusal of a file the change touched | the lane repairs |
 | runtime | the candidate's bench, screen or gate crashes while the champion's control runs | the lane repairs |
-| test | a required gate says fail while it passes on the champion | the lane repairs or drops (a closed door is recorded) |
+| test | a required gate, or a `LOOM_GATE` check in the bench or screen, says fail while it passes on the champion | the lane repairs or drops (a closed door is recorded) |
 | halt | exit 99 (halted the box), 98 (the box is halted), 95 (DENY) | never retried; an incident goes to the overseer |
 
 A bench, screen or gate that fails on the candidate is run once on the champion (one A/A pair for a bench) before it is

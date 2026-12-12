@@ -56,10 +56,10 @@ export const local: Transport = {
     if (r.code === 99) emitEvent(cfg, "incident", `${req.tag} halted this machine (exit 99); a person checks it before more GPU work runs here`, { box: "local", tag: req.tag });
     appendBoxRun(cfg.stateDir, {
       ts: new Date(now()).toISOString(), tag: req.tag, box: "local", ...(req.device ? { devices: [req.device] } : {}), who: req.who, ...(req.lever ? { lever: req.lever } : {}),
-      stage: (STAGES as readonly string[]).includes(req.stage) ? (req.stage as Stage) : "other", priority: req.priority ?? "trial", exit: r.code, verdict: describeExit(r.code), phases, ...(own.marked.length ? { marked: own.marked } : {}),
+      stage: (STAGES as readonly string[]).includes(req.stage) ? (req.stage as Stage) : "other", priority: req.priority ?? "trial", exit: r.code, verdict: describeExit(r.code, true), phases, ...(own.marked.length ? { marked: own.marked } : {}),
       waitS: span("queued", "acquired"), gpuS: span("acquired", "released"),
     });
-    log += `${req.tag}: ${describeExit(r.code)}\n`;
+    log += `${req.tag}: ${describeExit(r.code, true)}\n`;
     const dir = stepDir(cfg, req);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "step.log"), log);
@@ -68,7 +68,7 @@ export const local: Transport = {
       const p = path.resolve(cfg.workspace, f);
       if (fs.existsSync(p)) files[f] = p;
     }
-    return { rc: r.code, tail: tailOf(log), files, phases, waitS: span("queued", "acquired"), holdS: span("acquired", "released") };
+    return { rc: r.code, ran: true, tail: tailOf(log), files, phases, waitS: span("queued", "acquired"), holdS: span("acquired", "released") };
   },
 };
 

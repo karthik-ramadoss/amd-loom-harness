@@ -39,7 +39,7 @@ function workspace(recipe: Record<string, unknown>, extra: Record<string, unknow
 }
 
 type W = ReturnType<typeof workspace>;
-type Answer = { rc: number; tail: string };
+type Answer = { rc: number; tail: string; ran?: boolean };
 type Call = { step: string; champion: boolean; pairs: number; offset: number; tag: string };
 
 /** A box transport that answers from `answer`; the recipe's templates put candDir and championDir side by side. */
@@ -216,6 +216,18 @@ test("gate failure: the gate says fail on the candidate and passes on the champi
   assert.match(r.summary, /REJECTED .*gate failed on the candidate and passes on the champion[\s\S]*gates: exact FAIL \(47\/48\)/);
   assert.equal(readClosedDoors(w.cfg).length, 1);
   assert.equal(readState(w.cfg.stateDir).champion, undefined);
+});
+
+test("a check in the bench: a failing LOOM_GATE line (golden answers) rejects the candidate (test) once the champion passes it; exit 3 to 8 of a bench that ran is its own", async () => {
+  const w = boxWs();
+  const golden = (pass: boolean) => `LOOM_GATE {"name":"golden","pass":${pass},"detail":"${pass ? "3/3" : "2/3"}"}`;
+  const box = fakeBox((c) => (c.step === "bench" ? (c.champion ? { rc: 0, tail: `${pairs(1, 0, 0)}\n${golden(true)}` } : { rc: 4, ran: true, tail: `GOLDEN MISMATCH leg 1\n${pairs(c.pairs, c.offset, 3)}\n${golden(false)}` }) : { rc: 0, tail: "" }));
+  const r = await submitAndRun(w, box);
+  assert.equal(r.status, "rejected");
+  assert.match(r.summary, /a check in the bench \(LOOM_GATE\) failed on the candidate and passes on the champion/);
+  assert.match(r.summary, /GOLDEN MISMATCH/, "the lane gets the lines");
+  assert.deepEqual(box.calls.filter((c) => c.step === "bench").map((c) => c.champion), [false, true], "no retry: it is not infra");
+  assert.equal(readClosedDoors(w.cfg).length, 1);
 });
 
 test("HALT: a step that halts the box is never retried; the lane is told a person clears it", async () => {

@@ -37,6 +37,8 @@ export interface BoxStepResult {
   waitS: number;
   gpuS: number;
   devices?: string[];
+  /** The command itself ran on the box (describeExit). */
+  ran?: boolean;
   /** The result files read back from the box (req.results). */
   files: Array<{ name: string; text: string }>;
 }
@@ -106,6 +108,7 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     writeMeta();
   };
   const span = (a: string, b: string) => (phases[a] && phases[b] ? Math.max(0, Math.round((Date.parse(phases[b]) - Date.parse(phases[a])) / 1000)) : 0);
+  let ran = false;
   const done = (rc: number, extra = ""): BoxStepResult => {
     if (lock && !phases.released) {
       lock.release();
@@ -117,14 +120,14 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     try {
       appendBoxRun(cfg.stateDir, {
         ts: new Date().toISOString(), tag: req.tag, box: boxName, ...(devices ? { devices } : {}), who: req.who, ...(req.lever ? { lever: req.lever } : {}),
-        stage: (STAGES as readonly string[]).includes(req.stage ?? "") ? (req.stage as Stage) : "other", priority: req.priority, exit: rc, verdict: br.describeExit(rc), phases, ...(own.marked.length ? { marked: own.marked } : {}),
+        stage: (STAGES as readonly string[]).includes(req.stage ?? "") ? (req.stage as Stage) : "other", priority: req.priority, exit: rc, verdict: br.describeExit(rc, ran), phases, ...(own.marked.length ? { marked: own.marked } : {}),
         waitS: span("queued", "acquired"), gpuS: span("acquired", "released"), ...(req.results?.length ? { results: req.results } : {}), ...(req.log ? { log: req.log } : {}), ...(screenRow ? { screen: screenRow } : {}),
       });
     } catch (e) {
       say(`could not record the run in box-runs.jsonl: ${(e as Error).message}`);
     }
-    say(`${req.tag}: ${br.describeExit(rc)}${extra}`);
-    return { rc, out: runOut, log, phases, waitS: span("queued", "acquired"), gpuS: span("acquired", "released"), ...(devices ? { devices } : {}), files };
+    say(`${req.tag}: ${br.describeExit(rc, ran)}${extra}`);
+    return { rc, out: runOut, log, phases, waitS: span("queued", "acquired"), gpuS: span("acquired", "released"), ...(devices ? { devices } : {}), ...(ran ? { ran } : {}), files };
   };
 
   // 1. Preflight: the box is not halted; the scripts, paths and interpreters exist, parse and take their arguments. No GPU, no lock.
@@ -223,6 +226,7 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
       if (!res.started) return done(res.rc, ": the run did not start");
       runOut = res.out;
       rc = res.rc;
+      ran = rc !== 255;
     }
   } finally {
     if (!phases.released) {
@@ -293,7 +297,7 @@ export const saferun: Transport = {
     const dir = stepDir(cfg, req);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "step.log"), r.log);
-    return { rc: r.rc, tail: tailOf(r.log), files: saveFiles(dir, req.results, r.files), phases: r.phases, waitS: r.waitS, holdS: r.gpuS };
+    return { rc: r.rc, ...(r.ran ? { ran: true } : {}), tail: tailOf(r.log), files: saveFiles(dir, req.results, r.files), phases: r.phases, waitS: r.waitS, holdS: r.gpuS };
   },
 };
 

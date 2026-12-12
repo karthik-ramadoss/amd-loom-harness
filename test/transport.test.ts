@@ -74,6 +74,13 @@ test("safeRun: a step goes through box-run's path (preflight, device lock, detac
   // A missing script is refused by the preflight (exit 3) before any lock.
   const m = await getTransport("safeRun").run(cfg, { box: "box1", tag: "t2-x", stage: "bench", who: "lane", cmd: `bash ${remote}/nope.sh` });
   assert.equal(m.rc, 3);
+  assert.equal(m.ran, undefined);
+  // A script that ran and exited 4 itself is a failure of its own, not the preflight's refusal.
+  fs.writeFileSync(path.join(remote, "four.sh"), "echo mismatch; exit 4\n");
+  const four = await getTransport("safeRun").run(cfg, { box: "box1", tag: "t2-four", stage: "bench", who: "lane", cmd: `bash ${remote}/four.sh` });
+  assert.deepEqual([four.rc, four.ran], [4, true]);
+  assert.match(four.tail, /t2-four: failed \(exit 4\)/);
+  assert.doesNotMatch(four.tail, /refused by the preflight/);
 });
 
 test("boxjob: scripts checked on the box first, then the box held (its device's GPU lock), run through box-exec, released and recorded", async () => {
@@ -83,7 +90,7 @@ test("boxjob: scripts checked on the box first, then the box held (its device's 
   fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: ws, gpuLocks: { enabled: true }, boxes: [{ name: "box2", host: "u@box", sshBin: SSH, pathMap: { [ws]: remote }, devices: ["g0", "g1"] }] }));
   const cfg = loadConfig(ws);
   const missing = await getTransport("boxjob").run(cfg, { box: "box2", tag: "t3-b", stage: "build", who: "lane", cmd: `bash ${ws}/build.sh` });
-  assert.equal(missing.rc, 3);
+  assert.deepEqual([missing.rc, missing.ran], [3, undefined]);
   assert.match(missing.tail, /preflight: missing .*build\.sh/);
   assert.equal(fs.existsSync(path.join(cfg.stateDir, "gpu-locks.log")), false, "nothing held");
   fs.writeFileSync(path.join(remote, "build.sh"), `echo "LOOM_PHASE built 1765400000"; pwd > where\n`);
@@ -96,6 +103,10 @@ test("boxjob: scripts checked on the box first, then the box held (its device's 
   const row = readBoxRuns(cfg.stateDir).at(-1)!;
   assert.deepEqual([row.box, row.devices, row.stage, row.exit], ["box2", ["g1"], "build", 0]);
   fs.writeFileSync(path.join(remote, "halt.sh"), "exit 99\n");
+  fs.writeFileSync(path.join(remote, "three.sh"), "exit 3\n");
+  const three = await getTransport("boxjob").run(cfg, { box: "box2", tag: "t3-3", stage: "bench", who: "lane", cmd: `bash ${ws}/three.sh` });
+  assert.deepEqual([three.rc, three.ran], [3, true]);
+  assert.match(three.tail, /t3-3: failed \(exit 3\)/);
   const h = await getTransport("boxjob").run(cfg, { box: "box2", tag: "t3-h", stage: "bench", who: "lane", cmd: `bash ${ws}/halt.sh` });
   assert.equal(h.rc, 99);
   assert.match(readEvents(cfg.stateDir).at(-1)!.text, /t3-h halted box2/);

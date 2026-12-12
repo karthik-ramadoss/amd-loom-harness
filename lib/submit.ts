@@ -191,6 +191,14 @@ export async function submitRecipe(d: SubmitRecipeDeps, input: TryInput & { reci
     if (champ?.commit && noEnvChange && !(await d.git.differing(champ.commit)).length) return { kind: "refused", text: `No-op: the source in scope and the env knobs are identical to champion ${champ.label}. Nothing was queued.` };
     hash = await d.git.sourceHash(salt);
   }
+  // A candidate is measured against the champion's tree: one that lacks the champion measures its change minus the
+  // champion's (a lane that works on a branch of its own and has not merged the latest champion yet).
+  if (champ?.commit) {
+    const tip = commit ?? "HEAD";
+    const anc = await d.run("git", ["merge-base", "--is-ancestor", champ.commit, tip], { cwd: d.git.cwd });
+    if (anc.code === 1) return { kind: "refused", text: `Not submitted: ${commit ? commit.slice(0, 10) : "the work tree's HEAD"} does not contain champion ${champ.label} (${champ.commit.slice(0, 10)}), so it would be measured as your change minus the champion's. Merge it first (git merge ${champ.commit.slice(0, 10)}), then submit the merge.` };
+    if (anc.code !== 0) return { kind: "refused", text: `Not submitted: champion ${champ.label} (${champ.commit.slice(0, 10)}) is not a commit in ${d.git.cwd}; fetch it there first.` };
+  }
   const repeat = findRepeat(d.ledger, hash, flight.map((i) => ({ trial: i.frozen.trial, hash: i.frozen.hash })), champ?.label);
   if (repeat) return { kind: "repeat", text: `Repeat: this exact source, env and recipe was ${repeat}. Change something before submitting again.` };
   let frozen: Frozen;

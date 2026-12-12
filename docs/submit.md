@@ -27,6 +27,8 @@ loom_submit { lever, hypothesis, family, commit?, recipe?, env?, pairs?, primary
   prefill rows); names must be among `bench.metrics`.
 - `pairs`: the most bench pairs (the recipe's looks below it, then it).
 - Several calls queue back to back (at most 4 in flight); the lane should keep 2-3 candidates queued.
+- A candidate must contain the champion commit (it is measured against the champion's tree): one on a branch that has
+  not merged the latest champion is refused with the merge to make.
 - Refusals reuse loom_try's: a pause, idea and lead rules, the same-failure streak, a repeat of a measured candidate
   (same tree, env and recipe), a no-op against the champion. Matching closed doors are shown, as with loom_try.
 - The reply is at once ("t12 ...: queued for recipe default on box-a:gpu1"); the verdict arrives later as a message
@@ -107,8 +109,9 @@ its wait and hold seconds and its `LOOM_PHASE` markers. Stage and check always r
 - **screen** prints the same `LOOM_PAIR` lines (fewer pairs).
 - **gates** print `LOOM_GATE {"name":"exact","pass":true,"detail":"48/48"}`; no line = crash.
 - Any step may print `LOOM_PHASE NAME EPOCH_S` (lib/boxruns.ts).
-- Exit codes: 0 is success; 99 halts the box. 95 to 98 are the box runner's refusals (DENY, halted, foreign GPU work,
-  memory or heat), so a script should not use them. 3 to 8 mean a refusal before the command (preflight, dry run, queue
+- Exit codes: 0 is success; 99 halts the box. 95, 96 and 98 are the box runner's refusals (DENY, foreign GPU work, the
+  box halted), so a script should not use them; 97 (short of memory or too hot) a script may use for its own heat or
+  memory guard, and it is retried as infra. 3 to 8 mean a refusal before the command (preflight, dry run, queue
   limit, screen) only when the command did not run; a script that ran and exits 3 to 8 failed in its own way
   (StepResult.ran).
 - The lines are read from the step's whole log when the transport leaves one (`STATE/submit/tN/steps/TAG/step.log`),

@@ -366,4 +366,13 @@ test("submit.repo: a workspace that is not a repo submits commits of the code re
   assert.match(sh(repo, "git log -1 --format=%s"), /^champion t1: tile 128/);
   const missing = await submitRecipe({ cfg, ledger, git, run: defaultRunner, startRunner: () => {} }, { lever: "x", hypothesis: "y", family: "z", recipe: "default" }, "0000000");
   assert.match(missing.text, new RegExp(`is not a commit in ${repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  // A branch that has not merged the champion yet would be measured as its change minus the champion's: refused.
+  sh(repo, `git checkout -q -b side ${head}~1 && echo v3 > src/k.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm side`);
+  const sub2 = { lever: "side", hypothesis: "y", family: "z", recipe: "default" };
+  const stale = await submitRecipe({ cfg, ledger, git, run: defaultRunner, startRunner: () => {} }, sub2, sh(repo, "git rev-parse HEAD"));
+  assert.equal(stale.kind, "refused");
+  assert.match(stale.text, /does not contain champion t1 .*Merge it first \(git merge [0-9a-f]{10}\)/);
+  sh(repo, "git -c user.name=t -c user.email=t@t merge -q -X ours -m merge main 2>/dev/null || git -c user.name=t -c user.email=t@t merge -q -X ours -m merge master");
+  const merged = await submitRecipe({ cfg, ledger, git, run: defaultRunner, startRunner: () => {} }, sub2, sh(repo, "git rev-parse HEAD"));
+  assert.equal(merged.kind, "queued", merged.text);
 });

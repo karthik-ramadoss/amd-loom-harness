@@ -156,7 +156,7 @@ export async function runSubmission(d: SubmitRunDeps, item: QueueItem): Promise<
     if (!s.ok) return { ...failed(s), rounds, uncalibrated };
     rounds.push(...b.get().rounds);
     misordered += b.get().misordered;
-    j = judgeLook(rounds, cfg, r, floors, nextLook(looks, rounds.length) === undefined);
+    j = judgeLook(rounds, cfg, r, floors, nextLook(looks, rounds.length) === undefined, { fix: !!input.fix });
     log(`${trial}: look ${look.look}, ${rounds.length} pairs: ${j.state} (${j.why})\n`);
     if (j.state !== "continue") break;
   }

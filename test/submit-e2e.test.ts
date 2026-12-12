@@ -81,12 +81,12 @@ const BOX_RECIPE = {
 
 const boxWs = (recipe: Record<string, unknown> = BOX_RECIPE) => workspace(recipe, { boxes: [{ name: "box-a", host: "u@box-a" }] });
 
-async function submitAndRun(w: W, box: ReturnType<typeof fakeBox>, o: { lever?: string; edit?: string; now?: () => number; primary?: string[] } = {}) {
+async function submitAndRun(w: W, box: ReturnType<typeof fakeBox>, o: { lever?: string; edit?: string; now?: () => number; primary?: string[]; fix?: boolean } = {}) {
   await loadTransports();
   fs.writeFileSync(path.join(w.ws, "src", "k.txt"), o.edit ?? "v2\n");
   sh(w.ws, "git add -A && git -c user.name=t -c user.email=t@t commit -qm cand");
   const head = sh(w.ws, "git rev-parse HEAD");
-  const sub = await submitRecipe({ cfg: w.cfg, ledger: w.ledger, git: w.git, run: defaultRunner, startRunner: () => {} }, { lever: o.lever ?? "tile 128", hypothesis: "fewer passes", family: "tiling", recipe: "default", ...(o.primary ? { primary: o.primary } : {}) }, head);
+  const sub = await submitRecipe({ cfg: w.cfg, ledger: w.ledger, git: w.git, run: defaultRunner, startRunner: () => {} }, { lever: o.lever ?? "tile 128", hypothesis: "fewer passes", family: "tiling", recipe: "default", ...(o.primary ? { primary: o.primary } : {}), ...(o.fix ? { fix: true } : {}) }, head);
   assert.equal(sub.kind, "queued", sub.text);
   const item = takeNext(w.cfg.stateDir, process.pid, (it) => !!it.input.recipe)!;
   const sleeps: number[] = [];
@@ -135,6 +135,17 @@ test("reject: a worse primary ends at the first look; no gate runs; a closed doo
   assert.equal(readClosedDoors(w.cfg).at(-1)!.lever, "tile 128");
   assert.equal(readState(w.cfg.stateDir).champion, undefined, "champion unchanged");
   assert.match(w.ledger.query({ kind: "variant" }).at(-1)!.verdict!, /^worse: /);
+});
+
+test("fix: a flat correctness fix is kept once the gates pass; flat without fix is no gain; a fix slower than maxRegressPct is not kept", async () => {
+  const flat = (gain: number) => fakeBox((c) => (c.step === "bench" ? { rc: 0, tail: pairs(c.pairs, c.offset, gain) } : c.step === "gate" ? passGate(c) : { rc: 0, tail: "" }));
+  const kept = await submitAndRun(boxWs(), flat(0), { fix: true });
+  assert.equal(kept.status, "kept", kept.summary);
+  assert.match(kept.summary, /fix, not slower than keep\.maxRegressPct 2%/);
+  const plain = await submitAndRun(boxWs(), flat(0));
+  assert.equal(plain.status, "rejected", plain.summary);
+  const slow = await submitAndRun(boxWs(), flat(-3), { fix: true });
+  assert.equal(slow.status, "rejected", slow.summary);
 });
 
 test("primary: a lever is judged on the metrics it targets; a metric the recipe does not measure is refused", async () => {

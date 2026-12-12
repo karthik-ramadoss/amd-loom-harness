@@ -16,7 +16,7 @@ the recipe and from the bench's own output lines.
 ## The tool
 
 ```
-loom_submit { lever, hypothesis, family, commit?, recipe?, env?, pairs?, primary?, notes? }
+loom_submit { lever, hypothesis, family, commit?, recipe?, env?, pairs?, primary?, fix?, notes? }
 ```
 
 - `commit`: the candidate (default: the work tree as it is now, snapshotted under `refs/loom-distro/trials/tN`; the tree
@@ -26,6 +26,8 @@ loom_submit { lever, hypothesis, family, commit?, recipe?, env?, pairs?, primary
 - `primary`: the metrics this lever targets, judged instead of the recipe's primary ones (a prefill lever on the
   prefill rows); names must be among `bench.metrics`.
 - `pairs`: the most bench pairs (the recipe's looks below it, then it).
+- `fix`: a correctness fix rather than a speedup: kept when the gates pass and no primary metric is worse (beyond the
+  floor) or possibly slower than `keep.maxRegressPct`, gain or not.
 - Several calls queue back to back (at most 4 in flight); the lane should keep 2-3 candidates queued.
 - A candidate must contain the champion commit (it is measured against the champion's tree): one on a branch that has
   not merged the latest champion is refused with the merge to make.
@@ -158,7 +160,8 @@ looks, 95% at the last). Anything undecided runs the next look by itself; a clea
 result stops early; only after the last look is it inconclusive and handed to the lane;
 noise floors from the A/A calibration keyed by `box` or `box:device` (`loom-pi submit calibrate`), else
 `keep.noiseFloorPct` and the verdict says "uncalibrated".
-- keep: every primary metric better (its interval above the floor), then every `requireGates` gate passing;
+- keep: every primary metric better (its interval above the floor), then every `requireGates` gate passing; a `fix`:
+  no primary worse and each one's interval above `-keep.maxRegressPct` (else more looks, then inconclusive);
 - rejected: a primary metric worse, or a confident regression of any metric (its interval's best end beyond
   `-maxRegressPct`; one noisy row never vetoes), or every primary resolved but not all better (noise), or the
   screen's best bound under its bar, or a required gate failing (test);

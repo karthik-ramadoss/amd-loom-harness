@@ -10,7 +10,7 @@
  *          idle waiting on a trial or job the message waits too, instead of re-sending its whole context uncached
  *          for a note that can wait (an idle wake-up cost about $1 at Neon's ~350k context, and one overseer broadcast
  *          woke 15-20 lanes; docs/cost-analysis-2026-12.md). Delivered at once when nothing is in flight to wake it,
- *          and after supervise.wakeMaxHoldMin in any case
+ *          and after supervise.wakeMaxHoldMin in any case; to a running agent, at its next turn boundary (a steer)
  * Delivered messages move to inbox/delivered/, so nothing is delivered twice and the record stays.
  * Standing rules are kept apart (rules.jsonl): they are steered in once and then repeated in every compaction summary.
  */

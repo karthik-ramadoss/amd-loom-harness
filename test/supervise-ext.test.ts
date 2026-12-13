@@ -109,6 +109,20 @@ test("inbox: a wake message waits while the idle agent waits on a job, and rides
   }
 });
 
+test("inbox: a wake message reaches a running agent at its next turn boundary, not at its run's end", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const h = harness();
+    await h.fire("session_start");
+    h.ctx.idle = false;
+    post(h.cfg.stateDir, "kernels owns the fix", { when: "wake", from: "overseer" });
+    await tick();
+    assert.deepEqual(h.sent.map((s) => [s.as, s.content.replace(/\(\d\d:\d\d UTC\)/, "(t)")]), [["steer", "Message from overseer (t): kernels owns the fix"]]);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 test("inbox: a wake message is not held past wakeMaxHoldMin", () => {
   const ts = new Date(0).toISOString();
   assert.equal(wakeDue({ ts }, { idle: true, waiting: true, maxHoldMin: 120 }, 119 * 60_000), false);

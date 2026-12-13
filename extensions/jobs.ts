@@ -27,6 +27,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import * as fs from "node:fs";
 import { admitLocalJob, pruneScratch } from "../lib/admission.ts";
 import { emitEvent } from "../lib/events.ts";
+import { IMPLEMENT_JOB } from "../lib/companion.ts";
 
 const text = (t: string, details: unknown = {}) => ({ content: [{ type: "text" as const, text: t }], details });
 
@@ -211,7 +212,7 @@ export default function (piBase: ExtensionAPI) {
     name: "job_status",
     label: "Job status",
     description:
-      "Status of one job (with its log tail) or, with no name, of all jobs. With a name it waits for the job by default (jobs.defaultWaitS); any wait returns early with a reminder when a machine is idle with nothing queued for it, so submit trials before you wait. With name and wait (seconds, up to jobs.maxWaitS, default 3600), it waits until that job ends instead of answering at once; it returns early when anything else needs you (a trial result, a message, another job ending). Prefer waiting once over polling.",
+      "Status of one job (with its log tail) or, with no name, of all jobs. With a name it waits for the job by default (jobs.defaultWaitS); any wait returns early with a reminder when a machine is idle with nothing queued for it, so submit trials before you wait. With name and wait (seconds, up to jobs.maxWaitS, default 3600), it waits until that job ends instead of answering at once; it returns early when anything else needs you (a trial result, a message, another job ending). Prefer waiting once over polling. It never waits on a running implementer (loom_implement): its report wakes you.",
     parameters: Type.Object({ name: Type.Optional(Type.String()), lines: Type.Optional(Type.Number()), wait: Type.Optional(Type.Number({ description: "Seconds to wait for the job to end (max jobs.maxWaitS, default 3600); returns early when something else needs you" })), track: TRACK }),
     async execute(_id, p: any, signal: AbortSignal | undefined, _u: unknown, ctx: any) {
       let w: ReturnType<typeof at>;
@@ -224,6 +225,10 @@ export default function (piBase: ExtensionAPI) {
       if (p.name) {
         let s = store.status(p.name);
         if (!s) return text(`no job named ${p.name}`);
+        // Never wait on an implementer: its report wakes the worker, and the wait would idle the planner for the whole
+        // run (a planner sat 30 min in job_status wait=1800 on one, 2026-12-12).
+        if (s.state === "running" && p.name.startsWith(IMPLEMENT_JOB))
+          return text(`${formatJob(s)}\nNot waiting: the implementer's report arrives as a message when it ends. Meanwhile work on something else (another track, the next design or brief, analysis, reviewing results) or end your turn; do not check on it again.`);
         // A blocking wait instead of a poll per turn: it ends when the job does, or as soon as anything else is
         // waiting for the worker (a trial result, a keep-fed nudge, a user message, another job's end), so it never
         // delays a GPU hand-off.

@@ -33,6 +33,9 @@ import { standingRules } from "./inbox.ts";
 import { formatQueue, items } from "./workqueue.ts";
 import { readWorkspaceMemory } from "./workspacemem.ts";
 
+/** Job name prefix of a loom_implement run (one per lane at once). */
+export const IMPLEMENT_JOB = "companion-implementer-";
+
 export type Kind = "claude" | "pi" | "command";
 
 export interface Companion {

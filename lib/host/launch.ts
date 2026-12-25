@@ -152,6 +152,8 @@ export function hostedPlan(o: HostedInput): HostedPlan {
     // tool calls into summaries), unless their own settings say otherwise.
     showThinking: s.showThinking ?? true,
     verbosity: s.verbosity ?? "high",
+    // The survey replaces the input box, and then nothing can reach the lane.
+    showFeedbackSurvey: s.showFeedbackSurvey ?? false,
     trustedWorkspaces: [...new Set([...(s.trustedWorkspaces ?? []), o.workspace])],
     permissions: { ...(s.permissions ?? {}), allow: [...new Set([...(s.permissions?.allow ?? []), `mcp(${AGY_SERVER}/*)`])] },
   };

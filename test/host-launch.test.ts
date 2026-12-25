@@ -48,7 +48,7 @@ test("Claude Code: hooks, the MCP server and the prompt on its command line, not
 test("agy: a plugin in the lane's folder, and the user's trust and permissions with the lane's added for the session", () => {
   const p = planFor("agy", { agySettings: { model: "x", trustedWorkspaces: ["/w"], permissions: { allow: ["command(git status)"], deny: ["command(rm)"] } } });
   assert.deepEqual(p.args.slice(0, 2), ["--no-server", "--settings"]);
-  assert.deepEqual(JSON.parse(p.args[2]), { showThinking: true, verbosity: "high", trustedWorkspaces: ["/w", "/w/lane"], permissions: { allow: ["command(git status)", "mcp(loomhost_loom/*)"], deny: ["command(rm)"] } });
+  assert.deepEqual(JSON.parse(p.args[2]), { showThinking: true, verbosity: "high", showFeedbackSurvey: false, trustedWorkspaces: ["/w", "/w/lane"], permissions: { allow: ["command(git status)", "mcp(loomhost_loom/*)"], deny: ["command(rm)"] } });
   assert.deepEqual(p.args.slice(3), ["-i", OPENING, "--model", "agy-model-name"]);
   assert.equal(p.env.LOOM_HOST_OPENING, "1");
   assert.ok(!planFor("agy", { args: ["-p", "hi"] }).args.includes(OPENING), "a one-shot run waits for the tools itself");

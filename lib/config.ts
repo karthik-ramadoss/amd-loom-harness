@@ -891,7 +891,7 @@ export interface LoomConfig {
   claudeAgent: { autoCompactWindow: number };
   /**
    * The agent CLI this workspace's lane runs on (docs/agents.md): cli "pi" (default), "claude" (Claude Code) or "agy"
-   * (Antigravity CLI), unless `loom-pi --cli` names one. claude and agy: { model, effort, args } for that CLI; a new lane
+   * (Antigravity CLI), unless `loom-pi --cli` names one. claude and agy: { model, effort, args, bin } for that CLI; a new lane
    * without a model is refused, as with piModel.
    */
   agents: AgentsCfg;

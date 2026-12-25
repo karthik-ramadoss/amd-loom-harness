@@ -1,7 +1,7 @@
 /**
  * The agent host's socket (docs/agents.md): the CLI's hooks, its MCP server and its idle waiter are small processes
  * (scripts/host-client.mjs) that each connect here, one JSON message per line:
- *   {hook, payload, pids}  one hook; answered {out}
+ *   {hook, payload, pids}  one hook, and the processes above it; answered {out}
  *   {wait}                 Claude Code's asyncRewake hook; answered {wake: TEXT} when the idle agent has a message, or
  *                          {bye} when a newer waiter replaced it
  *   {mcp}                  one MCP message (JSON-RPC) from the CLI; answers come back as {mcp}
@@ -26,7 +26,7 @@ export interface HostServer {
   wake: () => boolean;
   /** Look for an interrupted run (Esc has no hook) and retry a wake; the host script calls it every 2 s. */
   tick: () => Promise<void>;
-  /** The CLI's own process: hooks of another one of its kind started inside the session are not this lane's. */
+  /** The process the launcher started: the CLI, or a wrapper that runs it (agents.<cli>.bin). */
   setCliPid: (pid: number) => void;
   close: () => Promise<void>;
 }
@@ -49,6 +49,17 @@ export function onLines(c: net.Socket, fn: (msg: any) => void): void {
 const say = (c: net.Socket, m: unknown) => {
   if (!c.destroyed) c.write(`${JSON.stringify(m)}\n`);
 };
+
+/**
+ * Whether a hook comes from another CLI of this kind, not the lane's: one started from the lane's shell in its folder
+ * loads the same plugin (a second one between the hook and the process the launcher started), as does one started
+ * elsewhere. `above`: the hook's ancestors, nearest first; none known (not Linux): the lane's.
+ */
+export function isForeign(above: Array<{ pid: number; cli: boolean }>, launched: number | undefined): boolean {
+  if (launched === undefined || !above.length) return false;
+  const at = above.findIndex((p) => p.pid === launched);
+  return at < 0 || above.slice(0, at + 1).filter((p) => p.cli).length > 1;
+}
 
 let callSeq = 0;
 
@@ -98,9 +109,7 @@ export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: 
   const onHook = async (c: net.Socket, m: any) => {
     let out: unknown;
     try {
-      // A second CLI started from the lane's shell in this folder loads the same plugin: it is not the lane.
-      const foreign = cliPid !== undefined && Array.isArray(m.pids) && m.pids.length > 0 && m.pids[0] !== cliPid;
-      if (foreign) out = undefined;
+      if (isForeign(m.pids ?? [], cliPid)) out = undefined;
       else {
         idleLooks = 0;
         transcript = adapter.transcript(m.payload ?? {}) ?? transcript;

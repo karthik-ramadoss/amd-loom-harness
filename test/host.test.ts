@@ -17,7 +17,7 @@ import { readEvents } from "../lib/events.ts";
 import { agy, lastText } from "../lib/host/agy.ts";
 import { claude } from "../lib/host/claude.ts";
 import { AgentHost, WAKE_LINE } from "../lib/host/host.ts";
-import { serveHost } from "../lib/host/server.ts";
+import { isForeign, serveHost } from "../lib/host/server.ts";
 import { addRule, post } from "../lib/inbox.ts";
 import { inbox, send } from "../lib/mail.ts";
 import { addItem } from "../lib/workqueue.ts";
@@ -359,16 +359,17 @@ test("agy's permission prompt and a declined one have no hook: a quiet run's pan
   try {
     const call = { toolCall: { id: "1", name: "run_command", args: { CommandLine: "make" } }, conversationId: "c", transcriptPath: file };
     const { connect } = await import("node:net");
-    const send = (event: string, payload: any, pids: number[] = []) =>
+    const send = (event: string, payload: any, pids: Array<{ pid: number; cli: boolean }> = []) =>
       new Promise<any>((resolve) => {
         const c = connect(path.join(t.dir, "h.sock"), () => c.write(`${JSON.stringify({ hook: event, payload, pids })}\n`));
         c.on("data", (d) => (c.destroy(), resolve(JSON.parse(String(d)).out)));
       });
     s.setCliPid(100);
-    assert.equal(await send("PreInvocation", { invocationNum: 0, lastUserInput: "nested" }, [200, 100]), undefined);
+    const own = [{ pid: 150, cli: false }, { pid: 100, cli: true }, { pid: 1, cli: false }];
+    assert.equal(await send("PreInvocation", { invocationNum: 0, lastUserInput: "nested" }, [{ pid: 200, cli: true }, ...own]), undefined);
     assert.equal(t.host.running, false, "another agy started in this folder is not the lane");
-    await send("PreInvocation", { invocationNum: 0, lastUserInput: "go", conversationId: "c", transcriptPath: file }, [100]);
-    await send("PreToolUse", call, [100]);
+    await send("PreInvocation", { invocationNum: 0, lastUserInput: "go", conversationId: "c", transcriptPath: file }, own);
+    await send("PreToolUse", call, own);
     await s.tick();
     assert.equal(looks, 0, "it may just be running");
     now += 10_000;
@@ -376,7 +377,7 @@ test("agy's permission prompt and a declined one have no hook: a quiet run's pan
     await s.tick();
     assert.equal(looks, 1);
     assert.ok(t.seen.includes("prompt:permission"));
-    await send("PostToolUse", { ...call, result: "ok" }, [100]);
+    await send("PostToolUse", { ...call, result: "ok" }, own);
     assert.equal(t.seen.at(-2), "prompt-end");
     // Declined: agy goes back to its input box and says nothing.
     state = "idle";
@@ -387,7 +388,7 @@ test("agy's permission prompt and a declined one have no hook: a quiet run's pan
     await s.tick();
     assert.equal(t.host.running, false);
     state = "working";
-    await send("PreInvocation", { invocationNum: 0, lastUserInput: "again", conversationId: "c", transcriptPath: file }, [100]);
+    await send("PreInvocation", { invocationNum: 0, lastUserInput: "again", conversationId: "c", transcriptPath: file }, own);
     fs.writeFileSync(file, `${JSON.stringify({ type: "GENERIC", status: "CANCELED" })}\n`);
     now += 5000;
     await s.tick();
@@ -395,4 +396,13 @@ test("agy's permission prompt and a declined one have no hook: a quiet run's pan
   } finally {
     await s.close();
   }
+});
+
+test("whose hook: the lane's CLI, started directly or by a wrapper; not another one inside or outside the session", () => {
+  const p = (pid: number, cli = false) => ({ pid, cli });
+  assert.equal(isForeign([p(9), p(5, true), p(1)], 5), false);
+  assert.equal(isForeign([p(9), p(6, true), p(5), p(1)], 5), false, "a wrapper script runs it");
+  assert.equal(isForeign([p(9), p(8, true), p(7), p(6, true), p(5), p(1)], 5), true, "started from the lane's own shell");
+  assert.equal(isForeign([p(9), p(8, true), p(1)], 5), true, "opened by hand elsewhere with this lane's environment");
+  assert.equal(isForeign([], 5), false, "no /proc to read");
 });

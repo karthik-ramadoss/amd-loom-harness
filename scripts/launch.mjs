@@ -258,11 +258,12 @@ export function resolvePi(env, exists = fs.existsSync, home = os.homedir()) {
   return exists(fallback) ? fallback : undefined;
 }
 
-/** The binary of a lane's CLI other than pi: LOOM_CLAUDE_BIN or LOOM_AGY_BIN, else the first on PATH. */
-export function resolveCli(cli, env, exists = fs.existsSync) {
+/** The command of a lane's CLI other than pi: LOOM_CLAUDE_BIN or LOOM_AGY_BIN, else `bin` (agents.<cli>.bin) or the CLI's name, a path or on PATH. */
+export function resolveCli(cli, env, exists = fs.existsSync, bin = undefined) {
   const own = env[`LOOM_${cli.toUpperCase()}_BIN`];
   if (own) return own;
-  return (env.PATH ?? "").split(path.delimiter).filter(Boolean).map((d) => path.join(d, cli)).find((p) => exists(p));
+  if (bin?.includes("/")) return exists(bin) ? bin : undefined;
+  return (env.PATH ?? "").split(path.delimiter).filter(Boolean).map((d) => path.join(d, bin ?? cli)).find((p) => exists(p));
 }
 
 /**
@@ -292,8 +293,8 @@ export function plan(opts, env, cwd, { exists = fs.existsSync, home = os.homedir
     }
   }
   const cli = opts.cli ?? rawCfg?.agents?.cli ?? "pi";
-  const pi = cli === "pi" ? resolvePi(env, exists, home) : resolveCli(cli, env, exists);
-  if (!pi) throw new Error(cli === "pi" ? "pi was not found on PATH (set LOOM_PI_BIN, or install pi)" : `${cli} was not found on PATH (set LOOM_${cli.toUpperCase()}_BIN, or install it)`);
+  const pi = cli === "pi" ? resolvePi(env, exists, home) : resolveCli(cli, env, exists, rawCfg?.agents?.[cli]?.bin);
+  if (!pi) throw new Error(cli === "pi" ? "pi was not found on PATH (set LOOM_PI_BIN, or install pi)" : `${rawCfg?.agents?.[cli]?.bin ?? cli} was not found on PATH (set LOOM_${cli.toUpperCase()}_BIN, or install it)`);
   if (rawCfg?.prompt?.appendAgentsLoom === false) appendAgentsLoom = false;
   // lane.globalExtensions "none": -ne, then only the harness and the allowed paths (lib/laneisolation.ts).
   const args = [...laneArgs(laneCfg(rawCfg.lane), workspace, home), "-e", ROOT, ...(appendAgentsLoom ? ["--append-system-prompt", path.join(ROOT, "config", "AGENTS.loom.md")] : [])];

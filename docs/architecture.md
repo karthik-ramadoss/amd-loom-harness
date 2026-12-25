@@ -648,7 +648,7 @@ min(model context window, value), and compaction fires at that window less a sum
 
 Other agent CLIs (`agents`, `--cli`; docs/agents.md): a lane on Claude Code or agy runs the same extensions in an agent
 host beside the CLI (lib/host/host.ts, pi's extension API for them), with an adapter for its hooks and the tools over MCP.
-`agents.cli` (default pi) and `agents.claude` / `agents.agy` { model, effort, args }.
+`agents.cli` (default pi) and `agents.claude` / `agents.agy` { model, effort, args, bin }.
 
 ## What the worker sees
 

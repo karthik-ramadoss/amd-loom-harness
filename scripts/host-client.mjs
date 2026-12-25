@@ -23,14 +23,14 @@ async function connect(forMs) {
   }
 }
 
-/** The pids of this process's ancestors that run `name`, nearest first (Linux; [] elsewhere). */
+/** This process's ancestors, nearest first, and which of them run `name` (Linux; [] elsewhere). */
 function ancestors(name) {
   const out = [];
   try {
     for (let pid = process.ppid; pid > 1; ) {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf-8");
       const end = stat.lastIndexOf(")");
-      if (stat.slice(stat.indexOf("(") + 1, end) === name) out.push(pid);
+      out.push({ pid, cli: stat.slice(stat.indexOf("(") + 1, end) === name });
       pid = Number(stat.slice(end + 2).split(" ")[1]);
     }
   } catch {

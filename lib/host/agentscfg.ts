@@ -4,15 +4,23 @@
 export type AgentCli = "pi" | "claude" | "agy";
 export const AGENT_CLIS: AgentCli[] = ["pi", "claude", "agy"];
 
-/** The CLI a lane runs on unless --cli names one, and each CLI's model, effort and further arguments. */
+/** One CLI's settings: its model, effort and further arguments, and `bin`, a command that runs it (a wrapper script). */
+export interface CliCfg {
+  model: string;
+  effort: string;
+  args: string[];
+  bin?: string;
+}
+
+/** The CLI a lane runs on unless --cli names one, and each CLI's settings. */
 export interface AgentsCfg {
   cli: AgentCli;
-  claude: { model: string; effort: string; args: string[] };
-  agy: { model: string; effort: string; args: string[] };
+  claude: CliCfg;
+  agy: CliCfg;
 }
 
 export function agentsCfg(raw: any): AgentsCfg {
-  const one = (r: any) => ({ model: String(r?.model ?? ""), effort: String(r?.effort ?? ""), args: Array.isArray(r?.args) ? r.args.map(String) : [] });
+  const one = (r: any): CliCfg => ({ model: String(r?.model ?? ""), effort: String(r?.effort ?? ""), args: Array.isArray(r?.args) ? r.args.map(String) : [], ...(r?.bin ? { bin: String(r.bin) } : {}) });
   const cli = raw?.cli ?? "pi";
   if (!AGENT_CLIS.includes(cli)) throw new Error(`agents.cli is pi, claude or agy, not ${JSON.stringify(cli)}`);
   return { cli, claude: one(raw?.claude), agy: one(raw?.agy) };

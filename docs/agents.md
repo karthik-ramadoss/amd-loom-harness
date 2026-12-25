@@ -20,7 +20,7 @@ loom-pi pane new helper DIR --kind agy         # plain agy without the harness, 
 
 `cli` is what this workspace's lane runs on when `--cli` does not say. `model`, `effort` and `args` go to that CLI unless
 the command line gives its own after `--` (`agy models` lists the names agy takes). `pane new` refuses a lane without a model, as it does for `piModel`. Put flags
-that must last in `args`: `loom-pi resume` starts a closed lane again with its model and `args`, not with what was typed
+that must last in `args`; `bin` names a wrapper script that runs the CLI (default the CLI itself, on PATH): `loom-pi resume` starts a closed lane again with its model and `args`, not with what was typed
 after `--`.
 
 **Permissions.** pi asks for none; Claude Code and agy do. Only the harness's own tools are allowed in advance, so a
@@ -61,9 +61,9 @@ What each CLI is given:
 
 - Claude Code: everything on its command line, from `STATE/host/claude/`. Nothing is written to `~/.claude`, except the
   folder's trust in `~/.claude.json` with `pane new`. A lane's own `--settings` is refused, because its hooks are there:
-  use `.claude/settings.local.json`.
+  use `.claude/settings.local.json`. Its thinking is shown (`showThinkingSummaries`).
 - agy: a plugin in the lane's folder, `.agents/plugins/loomhost/` (excluded from git), and a session-only `--settings` with
-  your trusted folders and permissions plus the lane's. It runs with `--no-server`: a shared server would run the hooks in
+  your trusted folders and permissions plus the lane's, and its thinking shown (`showThinking`, unless yours is off). It runs with `--no-server`: a shared server would run the hooks in
   another session's environment. agy opened by hand in that folder loads the plugin, which then does nothing.
 
 The host restarts on `loom-pi reload` (the new code) and after a crash (an `incident` event). Its log is

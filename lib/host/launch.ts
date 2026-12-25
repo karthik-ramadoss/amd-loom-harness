@@ -113,7 +113,7 @@ export function hostedPlan(o: HostedInput): HostedPlan {
       // The variadic --allowedTools and --mcp-config must not be followed by a bare prompt: the lane's own arguments end.
       args: ["--mcp-config", path.join(dir, "mcp.json"), "--allowedTools", `mcp__${SERVER}`, "--settings", path.join(dir, "settings.json"), "--append-system-prompt-file", promptFile, "--plugin-dir", plugin, ...args],
       env: Object.fromEntries(Object.entries(env).filter(([k]) => k === "LOOM_HOST_SOCKET" || o.env[k] === undefined)),
-      files: { [path.join(dir, "settings.json")]: json({ hooks }), [path.join(dir, "mcp.json")]: json({ mcpServers: { [SERVER]: { ...mcp, alwaysLoad: true } } }), [path.join(plugin, ".claude-plugin", "plugin.json")]: json({ name: "loom-lane", version: "1.0.0", description: "Skills of this Loom lane" }) },
+      files: { [path.join(dir, "settings.json")]: json({ showThinkingSummaries: true, hooks }), [path.join(dir, "mcp.json")]: json({ mcpServers: { [SERVER]: { ...mcp, alwaysLoad: true } } }), [path.join(plugin, ".claude-plugin", "plugin.json")]: json({ name: "loom-lane", version: "1.0.0", description: "Skills of this Loom lane" }) },
       links: Object.fromEntries(o.skills.map((s) => [path.join(plugin, "skills", path.basename(s)), s])),
       socket,
       promptFile,
@@ -125,6 +125,8 @@ export function hostedPlan(o: HostedInput): HostedPlan {
   const perTool = (event: string) => [{ matcher: "*", hooks: [hook(event)] }];
   const s = o.agySettings ?? {};
   const settings = {
+    // A person who opens the lane's pane sees what it thinks, unless their own settings say no.
+    showThinking: s.showThinking ?? true,
     trustedWorkspaces: [...new Set([...(s.trustedWorkspaces ?? []), o.workspace])],
     permissions: { ...(s.permissions ?? {}), allow: [...new Set([...(s.permissions?.allow ?? []), `mcp(${AGY_SERVER}/*)`])] },
   };

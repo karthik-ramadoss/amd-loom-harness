@@ -1028,7 +1028,7 @@ function latestSession(cwd) {
 /** The start of a lane on Claude Code or agy (lib/host/launch.ts): its command, environment and files. */
 async function hostedFor(p) {
   const { loadConfig } = await import("../lib/config.ts");
-  const { hostedPlan } = await import("../lib/host/launch.ts");
+  const { hostedPlan, unseenByAgy } = await import("../lib/host/launch.ts");
   const cfg = loadConfig(p.cwd);
   const sub = (d) => (d && fs.existsSync(d) ? fs.readdirSync(d).map((n) => path.join(d, n)).filter((s) => fs.existsSync(path.join(s, "SKILL.md"))) : []);
   let agySettings;
@@ -1037,10 +1037,12 @@ async function hostedFor(p) {
   } catch {
     // none yet
   }
+  const above = p.cli === "agy" ? unseenByAgy(p.cwd, cfg.skillsDir) : undefined;
   return hostedPlan({
     cli: p.cli, bin: p.cmd, root: ROOT, workspace: p.cwd, stateDir: cfg.stateDir, agents: cfg.agents, args: p.args, env: { ...process.env, ...p.env }, agySettings,
-    // agy reads the workspace's .agents/skills itself; Claude Code does not.
-    skills: [...sub(path.join(ROOT, "skills")), ...(p.cli === "claude" ? sub(cfg.skillsDir) : [])],
+    // Claude Code does not look in .agents/skills; agy does, but not above the lane's repository.
+    skills: [...sub(path.join(ROOT, "skills")), ...(!above || above.skills ? sub(cfg.skillsDir) : [])],
+    rules: above?.rules,
   });
 }
 

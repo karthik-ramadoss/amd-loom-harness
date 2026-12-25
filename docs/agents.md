@@ -66,6 +66,8 @@ What each CLI is given:
   your trusted folders and permissions plus the lane's, and its thinking shown in full (`showThinking`,
   which is `/thinking on`, and `verbosity: "high"`, unless you set your own). It runs with `--no-server`: a shared server would run the hooks in
   another session's environment. agy opened by hand in that folder loads the plugin, which then does nothing.
+  agy looks for AGENTS.md and skills only up to the lane's git repository; the plugin brings those from further up
+  (`AGENTS.md` or `CLAUDE.md` of the folders above, and `skillsDir`), which pi and Claude Code read themselves.
 
 The host restarts on `loom-pi reload` (the new code) and after a crash (an `incident` event). Its log is
 `STATE/host/host.log`; `loom-pi DIR --cli X --dry-run` prints what would run.

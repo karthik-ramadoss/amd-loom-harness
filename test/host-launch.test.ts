@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { resolveConfig } from "../lib/config.ts";
 import { agentsCfg } from "../lib/host/agentscfg.ts";
-import { hostSocket, hostedExtensions, hostedPlan, resumeArgs, sessionFile, writeHosted } from "../lib/host/launch.ts";
+import { hostSocket, hostedExtensions, hostedPlan, resumeArgs, sessionFile, unseenByAgy, writeHosted } from "../lib/host/launch.ts";
 import { parseArgs, plan, resolveCli } from "../scripts/launch.mjs";
 import { tmp } from "./helpers.ts";
 
@@ -80,6 +80,25 @@ test("the files are written, stale skill links replaced; the socket path is shor
   assert.deepEqual(fs.readdirSync(path.dirname(stale)), ["loom-distro"]);
   assert.ok(fs.existsSync(path.join(path.dirname(stale), "loom-distro", "SKILL.md")));
   assert.ok(hostSocket(`/very/${"long/".repeat(60)}`, { XDG_RUNTIME_DIR: "/run/user/50116930" }, 4_194_304).length < 100);
+});
+
+test("agy does not look above the lane's repository: its plugin brings the rules and skills pi would read there", () => {
+  const has = (...files: string[]) => (f: string) => files.includes(f);
+  assert.deepEqual(unseenByAgy("/p/loom/work/lane", "/p/loom/.agents/skills", has("/p/loom/AGENTS.md", "/p/CLAUDE.md", "/p/loom/work/lane/AGENTS.md")), { rules: ["/p/CLAUDE.md", "/p/loom/AGENTS.md"], skills: true });
+  assert.deepEqual(unseenByAgy("/p/loom/work/lane", "/p/loom/.agents/skills", has("/p/loom/.git", "/p/loom/AGENTS.md", "/p/AGENTS.md")), { rules: ["/p/AGENTS.md"], skills: false }, "one repository holds both");
+  const d = tmp("agyabove-");
+  const skill = path.join(d, "skills", "loom-optimize");
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, "SKILL.md"), "---\nname: loom-optimize\ndescription: x\n---\nRun scripts/a.py.\n");
+  fs.writeFileSync(path.join(d, "AGENTS.md"), "Never upload.");
+  const ws = path.join(d, "lane");
+  const p = hostedPlan({ cli: "agy", bin: "agy", root: ROOT, workspace: ws, stateDir: path.join(ws, ".loom-distro"), agents, args: [], skills: [skill], rules: [path.join(d, "AGENTS.md")], env: {} });
+  const dir = path.join(ws, ".agents", "plugins", "loomhost");
+  fs.mkdirSync(path.join(dir, "skills", "gone"), { recursive: true });
+  writeHosted(p);
+  assert.deepEqual(fs.readdirSync(path.join(dir, "skills")), ["loom-optimize"]);
+  assert.match(fs.readFileSync(path.join(dir, "skills", "loom-optimize", "SKILL.md"), "utf-8"), new RegExp(`^---\\n[\\s\\S]*\\n---\\n\\nThe files of this skill \\(scripts, references\\) are in ${skill}\\.\\nRun scripts`));
+  assert.match(fs.readFileSync(path.join(dir, "rules", "above-1.md"), "utf-8"), /^---\ntrigger: always_on\n---\n# From .*AGENTS\.md\n\nNever upload\.$/);
 });
 
 test("a hosted lane loads every extension but the ones that are pi's own", () => {

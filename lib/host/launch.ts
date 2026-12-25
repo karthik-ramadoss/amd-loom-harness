@@ -64,8 +64,10 @@ export interface HostedInput {
   stateDir: string;
   agents: AgentsCfg;
   args: string[];
-  /** Skill folders the lane gets (the harness's own, and the workspace's skillsDir for Claude Code). */
+  /** Skill folders the lane gets: the harness's own and the workspace's skillsDir (the ones the CLI does not find itself). */
   skills: string[];
+  /** Instruction files above the lane that agy does not read (unseenByAgy). */
+  rules?: string[];
   env: NodeJS.ProcessEnv;
   home?: string;
   /** agy's settings.json, parsed. */
@@ -73,6 +75,26 @@ export interface HostedInput {
   node?: string;
   pid?: number;
 }
+
+/**
+ * What pi and Claude Code read from the folders above a lane and agy does not: it looks no higher than the lane's git
+ * repository, and only in the lane's own folder outside one. The AGENTS.md (else CLAUDE.md) files there, outermost first,
+ * and whether it finds the skills of `skillsDir` itself.
+ */
+export function unseenByAgy(workspace: string, skillsDir?: string, exists = fs.existsSync): { rules: string[]; skills: boolean } {
+  const up: string[] = [];
+  for (let d = path.resolve(workspace); ; d = path.dirname(d)) {
+    up.push(d);
+    if (path.dirname(d) === d) break;
+  }
+  const root = up.findIndex((d) => exists(path.join(d, ".git")));
+  const seen = up.slice(0, root < 0 ? 1 : root + 1);
+  const rules = up.slice(seen.length).flatMap((d) => ["AGENTS.md", "CLAUDE.md"].map((f) => path.join(d, f)).filter((f) => exists(f)).slice(0, 1));
+  return { rules: rules.reverse(), skills: !!skillsDir && !seen.some((d) => path.join(d, ".agents", "skills") === path.resolve(skillsDir)) };
+}
+
+/** A skill's SKILL.md for the plugin, which holds only that file: it says where the skill's other files are. */
+const skillText = (dir: string) => fs.readFileSync(path.join(dir, "SKILL.md"), "utf-8").replace(/^(---\n[\s\S]*?\n---\n)?/, (head) => `${head}\nThe files of this skill (scripts, references) are in ${dir}.\n`);
 
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -142,7 +164,9 @@ export function hostedPlan(o: HostedInput): HostedPlan {
       [path.join(dir, "hooks.json")]: json({ loom: { PreInvocation: flat("PreInvocation"), Stop: flat("Stop"), PreToolUse: perTool("PreToolUse"), PostToolUse: perTool("PostToolUse") } }),
       // agy stops a tool call after 3 minutes otherwise; job_status waits up to an hour.
       [path.join(dir, "mcp_config.json")]: json({ mcpServers: { [SERVER]: { ...mcp, timeoutSeconds: 7200 } } }),
-      ...Object.fromEntries(o.skills.flatMap((k) => (fs.existsSync(path.join(k, "SKILL.md")) ? [[path.join(dir, "skills", path.basename(k), "SKILL.md"), fs.readFileSync(path.join(k, "SKILL.md"), "utf-8")]] : []))),
+      ...Object.fromEntries(o.skills.map((k) => [path.join(dir, "skills", path.basename(k), "SKILL.md"), skillText(k)])),
+      // A rule file by another name than AGENTS.md is only read with this trigger.
+      ...Object.fromEntries((o.rules ?? []).map((f, i) => [path.join(dir, "rules", `above-${i + 1}.md`), `---\ntrigger: always_on\n---\n# From ${f}\n\n${fs.readFileSync(f, "utf-8")}`])),
     },
     links: {},
     socket,
@@ -150,8 +174,10 @@ export function hostedPlan(o: HostedInput): HostedPlan {
   };
 }
 
-/** Write the plan's files and links. */
+/** Write the plan's files and links; agy's plugin is written whole, so a skill or rule that is gone goes there too. */
 export function writeHosted(p: HostedPlan): void {
+  const plugin = Object.keys(p.files).find((f) => f.endsWith(path.join(PLUGIN, "plugin.json")));
+  for (const d of plugin ? ["skills", "rules"] : []) fs.rmSync(path.join(path.dirname(plugin!), d), { recursive: true, force: true });
   for (const [f, text] of Object.entries(p.files)) {
     fs.mkdirSync(path.dirname(f), { recursive: true });
     fs.writeFileSync(f, text);

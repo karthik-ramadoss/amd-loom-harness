@@ -188,6 +188,40 @@ test("dialogs: pi's and Claude's options and cursor; yes and no move the cursor 
   assert.throws(() => dialogKeys(` ❯ Edit\n   Skip\n`, "yes"), /no yes option in the dialog \(Edit \| Skip\)/);
 });
 
+/** agy 1.6.4's screens, as it drew them (2026-12-24). */
+const AGY = {
+  idle: (draft = "") => `  ▄▀▀      ▀▀▄\n\n${RULE}\n>${draft && ` ${draft}`}\n${RULE}\n? for shortcuts                Gemini 3.8 Flash · low\n`,
+  busy: `> Run it\n\n○ Running (sleep 12) (ctrl+o to expand)\n⣷ Running command... 2s\n└ Tip: press f to see the full diff.\n\n${RULE}\n>\n${RULE}\nesc to cancel                  Gemini 3.8 Flash · low\n`,
+  permission: `> Run it\n\n⣷ Running command... 2s\nCommand\n${RULE}\nRequesting permission for:\n   env | grep X\n\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with 'env | grep X; which\nagentapi; sleep 12'\n  3. Yes, and always allow (Persist to settings.json)\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel\n`,
+  trust: `Do you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n`,
+};
+
+test("agy: its input box, its spinner and its dialogs", async () => {
+  const h = await fakeHerdr({
+    "pane.get": (p: any) => ({ pane: { pane_id: p.pane_id, agent_status: "idle" } }),
+    "pane.read": (p: any) => ({ read: { text: { "w1:p1": AGY.idle(), "w1:p2": AGY.idle("half a thought"), "w1:p3": AGY.busy, "w1:p4": AGY.permission, "w1:p5": AGY.trust }[p.pane_id as string] } }),
+    "agent.list": { agents: [] },
+  });
+  const o = { socket: h.socket, enterDelayMs: 1 };
+  try {
+    assert.deepEqual(await paneStatus("w1:p1", o), { pane: "w1:p1", state: "idle", draft: "" });
+    assert.equal((await paneStatus("w1:p2", o)).draft, "half a thought");
+    assert.equal((await paneStatus("w1:p3", o)).state, "working");
+    assert.equal((await paneStatus("w1:p4", o)).state, "blocked", "the spinner stays up behind a permission prompt");
+    assert.equal((await paneStatus("w1:p5", o)).state, "blocked");
+    assert.equal(await ping("w1:p1", "hi", o), undefined);
+    assert.match((await ping("w1:p2", "hi", o))!, /has a draft \(half a thought\)/);
+    assert.equal(await ping("w1:p3", "hi", o), undefined, "agy queues what is typed while it works");
+    assert.match((await ping("w1:p4", "hi", o))!, /blocked on a decision/);
+  } finally {
+    h.close();
+  }
+  assert.deepEqual(dialogKeys(AGY.permission, "yes"), { keys: ["enter"], option: "Yes, run command" });
+  assert.deepEqual(dialogKeys(AGY.permission, "no"), { keys: ["down", "down", "down", "enter"], option: "No, cancel" });
+  assert.deepEqual(dialogKeys(AGY.trust, "no"), { keys: ["down", "enter"], option: "No, exit" });
+  assert.equal(dialogOptions(`> quoted\n  text\n${AGY.idle()}`), undefined, "a plain > is a cursor only in agy's dialogs");
+});
+
 test("keys: tmux spellings become herdr's; herdr's own pass through", () => {
   assert.deepEqual(herdrKeys(["C-x", "C-c", "Enter", "Escape", "M-x", "C-M-a", "Down", "BSpace", "S-Tab", "ctrl+x", "esc", "y"]), ["ctrl+x", "ctrl+c", "enter", "esc", "alt+x", "ctrl+alt+a", "down", "backspace", "shift+tab", "ctrl+x", "esc", "y"]);
   assert.deepEqual(herdrKeys(["constructor"]), ["constructor"]);

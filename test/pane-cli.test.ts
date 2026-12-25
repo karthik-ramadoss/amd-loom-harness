@@ -58,6 +58,20 @@ test("pane new: no model anywhere is refused before herdr is touched", async () 
   assert.deepEqual(readRegistry(s.reg), []);
 });
 
+test("pane new on another CLI: agents.cli or --cli, recorded for relaunch and the watchdog; refused without its model", async () => {
+  const s = setup();
+  fs.writeFileSync(path.join(s.home, ".claude.json"), JSON.stringify({ projects: {} }));
+  fs.writeFileSync(path.join(s.ws, "loom-distro.json"), JSON.stringify({ workspace: ".", agents: { cli: "claude", claude: { model: "opus" } } }));
+  const env = { HOME: s.home, LOOM_AGENTS_FILE: s.reg, FAKE_HERDR_LOG: s.log, FAKE_HERDR_WORKSPACES: JSON.stringify([{ workspace_id: "w5", label: "qwen4" }]), FAKE_HERDR_AGENTS: JSON.stringify([{ pane_id: "w1:p7" }]) };
+  const r = await pane(["new", "q6-hc", s.ws, "--herdr-workspace", "qwen4"], env);
+  assert.equal(r.code, 0, r.err);
+  assert.match(s.calls().find((c) => c[1] === "run")[3], /q6-hc' --cli claude$/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, ".claude.json"), "utf-8")).projects[s.ws].hasTrustDialogAccepted, true);
+  assert.deepEqual([readRegistry(s.reg)[0].kind, readRegistry(s.reg)[0].cli], ["loom-pi", "claude"]);
+  assert.match((await pane(["new", "other", s.ws, "--cli", "agy", "--herdr-workspace", "qwen4"], env)).err, /no model for agy in .*set agents.agy.model/);
+  assert.match((await pane(["new", "other", s.ws, "--cli", "agy", "--kind", "agy"], env)).err, /--cli is for a lane/);
+});
+
 test("pane new --kind claude: the folder is trusted for Claude first, and its session id recorded", async () => {
   const s = setup();
   fs.writeFileSync(path.join(s.home, ".claude.json"), JSON.stringify({ projects: {} }));

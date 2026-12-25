@@ -75,4 +75,14 @@ test("relaunch arguments: its own less session flags; --resume continues pi, and
   assert.deepEqual(relaunchArgs(c, false), ["--dangerously-skip-permissions"]);
   assert.deepEqual(relaunchArgs(c, true), ["--resume", "s-9", "--dangerously-skip-permissions"]);
   assert.deepEqual(relaunchArgs(entry({ kind: "claude", args: [] }), true), ["--continue"], "no id known");
+  assert.deepEqual(relaunchArgs(entry({ kind: "agy", sessionId: "c-1", args: ["--model", "m"] }), true), ["--resume", "c-1", "--model", "m"]);
+  assert.deepEqual(relaunchArgs(entry({ cli: "claude", sessionId: "s-1", args: [] }), true), ["--continue"], "a lane's own session: its launcher knows it");
+});
+
+test("a lane keeps its CLI: herdr's unnamed agent of that kind is its own, one of another kind is not", () => {
+  const e = entry({ cli: "agy" });
+  const v = (agent: string) => view([{ name: null, agent, pane_id: "w1:p4", workspace_id: "w1", cwd: e.dir }]);
+  assert.deepEqual(relaunchPlan(e, v("agy")), { action: "adopt", pane: "w1:p4" });
+  assert.deepEqual(relaunchPlan(e, v("pi")), { action: "start" });
+  assert.equal(agentRows([e], view([])).at(0)?.kind, "agy");
 });

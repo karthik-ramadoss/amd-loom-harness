@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
-import { agentArgs, claudeEnv, compactWindow, ensureClaudeTrusted, ensureTrusted, nameAgent, startInHerdr } from "../lib/herdrlaunch.ts";
+import { agentsCfg } from "../lib/host/agentscfg.ts";
+import { agentArgs, agyTrust, claudeEnv, compactWindow, ensureClaudeTrusted, ensureTrusted, nameAgent, startInHerdr } from "../lib/herdrlaunch.ts";
 import { tmp } from "./helpers.ts";
 
 function fakeHerdr(o: { workspaces?: any[]; agents?: any[] } = {}) {
@@ -110,6 +111,34 @@ test("a folder is trusted for Claude Code in ~/.claude.json unless it or a folde
   assert.equal(ensureClaudeTrusted(file, "/h/loom"), false);
   assert.equal(ensureClaudeTrusted(file, "/h/Projects/loom/work/a"), false, "a trusted folder above it");
   assert.deepEqual(fs.readdirSync(dir), [".claude.json"], "no temp file left");
+  // A lane's own clone under a trusted folder: Claude Code asks for it all the same.
+  const clone = path.join(dir, "work", "lane");
+  fs.mkdirSync(path.join(clone, ".git"), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ projects: { [dir]: { hasTrustDialogAccepted: true } } }));
+  assert.equal(ensureClaudeTrusted(file, path.join(dir, "work")), false);
+  assert.equal(ensureClaudeTrusted(file, clone), true);
+  assert.equal(ensureClaudeTrusted(file, path.join(clone, "kit")), false, "inside the trusted clone");
+});
+
+test("a lane on another CLI: started with --cli and its own arguments; refused without a model, as pi is", () => {
+  const agents = agentsCfg({ claude: { model: "opus" } });
+  assert.deepEqual(agentArgs({ kind: "loom-pi", cli: "claude", agents, dir: "/w" }), { args: [] }, "the launcher adds the configured model");
+  assert.deepEqual(agentArgs({ kind: "loom-pi", cli: "agy", agents, dir: "/w", args: ["--model", "m"] }).args, ["--model", "m"]);
+  assert.throws(() => agentArgs({ kind: "loom-pi", cli: "agy", agents, dir: "/w/lane" }), /no model for agy in \/w\/lane: set agents.agy.model/);
+  const f = fakeHerdr({ workspaces: [{ label: "p", workspace_id: "w1" }] });
+  assert.equal(startInHerdr({ name: "k", dir: "/w/k", label: "p", loomPi: "/h/loom-pi", cli: "agy", piArgs: ["--continue"], herdr: f.herdr }).named, false);
+  assert.deepEqual(f.calls.at(-1), ["pane", "run", "w1:p7", "'/h/loom-pi' '/w/k' --cli agy -- '--continue'"]);
+});
+
+test("--kind agy: plain agy, started by herdr, its folder trusted for the session only", () => {
+  const settings = path.join(tmp("agy-"), "settings.json");
+  assert.equal(agyTrust(settings, "/w/a"), JSON.stringify({ trustedWorkspaces: ["/w/a"] }));
+  fs.writeFileSync(settings, JSON.stringify({ trustedWorkspaces: ["/w"] }));
+  const { args } = agentArgs({ kind: "agy", dir: "/w/a", agySettings: settings, args: ["--model", "m"] });
+  assert.deepEqual(args, ["--settings", JSON.stringify({ trustedWorkspaces: ["/w", "/w/a"] }), "--model", "m"]);
+  const f = fakeHerdr({ workspaces: [{ label: "p", workspace_id: "w1" }] });
+  assert.equal(startInHerdr({ name: "helper", dir: "/w/a", label: "p", loomPi: "l", kind: "agy", piArgs: ["--model", "m"], herdr: f.herdr }).named, true);
+  assert.deepEqual(f.calls.at(-1)!.slice(0, 5), ["agent", "start", "helper", "--kind", "agy"]);
 });
 
 test("--kind claude: the agent's tab gets its compact window and state files in its environment", () => {

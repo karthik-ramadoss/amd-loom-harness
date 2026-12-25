@@ -1,0 +1,98 @@
+// Starting a lane on Claude Code or agy (lib/host/launch.ts, agentscfg.ts, scripts/launch.mjs): the arguments, files and
+// environment each CLI gets, and which CLI a lane runs on. Pure plans; nothing is started.
+//
+//   node --test test/host-launch.test.ts
+
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { test } from "node:test";
+import { resolveConfig } from "../lib/config.ts";
+import { agentsCfg } from "../lib/host/agentscfg.ts";
+import { hostSocket, hostedExtensions, hostedPlan, resumeArgs, sessionFile, writeHosted } from "../lib/host/launch.ts";
+import { parseArgs, plan, resolveCli } from "../scripts/launch.mjs";
+import { tmp } from "./helpers.ts";
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+const agents = agentsCfg({ cli: "claude", claude: { model: "opus", effort: "high", args: ["--dangerously-skip-permissions"] }, agy: { model: "agy-model-name" } });
+
+function planFor(cli: "claude" | "agy", o: { args?: string[]; env?: Record<string, string>; agySettings?: any; stateDir?: string } = {}) {
+  return hostedPlan({ cli, bin: `/bin/${cli}`, root: ROOT, workspace: "/w/lane", stateDir: o.stateDir ?? "/w/lane/.loom-distro", agents, args: o.args ?? [], skills: [path.join(ROOT, "skills", "loom-distro")], env: { XDG_RUNTIME_DIR: "/run/user/1", ...o.env }, agySettings: o.agySettings, node: "/usr/bin/node", pid: 42 });
+}
+
+test("agents config: pi by default, a wrong CLI named, the lane's own arguments before the configured ones", () => {
+  assert.deepEqual(resolveConfig({ workspace: "." }, { cwd: "/w" }).agents, { cli: "pi", claude: { model: "", effort: "", args: [] }, agy: { model: "", effort: "", args: [] } });
+  assert.throws(() => agentsCfg({ cli: "codex" }), /agents.cli is pi, claude or agy, not "codex"/);
+  assert.deepEqual(planFor("claude").args.slice(-5), ["--model", "opus", "--effort", "high", "--dangerously-skip-permissions"]);
+  assert.deepEqual(planFor("claude", { args: ["--model", "haiku", "Read KICKOFF.md"] }).args.slice(-6), ["--effort", "high", "--dangerously-skip-permissions", "--model", "haiku", "Read KICKOFF.md"]);
+});
+
+test("Claude Code: hooks, the MCP server and the prompt on its command line, nothing of the user's touched", () => {
+  const p = planFor("claude");
+  const dir = "/w/lane/.loom-distro/host/claude";
+  assert.deepEqual(p.args.slice(0, 10), ["--mcp-config", `${dir}/mcp.json`, "--allowedTools", "mcp__loom", "--settings", `${dir}/settings.json`, "--append-system-prompt-file", `${dir}/prompt.md`, "--plugin-dir", `${dir}/plugin`]);
+  for (const f of [...Object.keys(p.files), ...Object.keys(p.links)]) assert.ok(f.startsWith("/w/lane/.loom-distro/host/"), f);
+  const { hooks } = JSON.parse(p.files[`${dir}/settings.json`]);
+  assert.deepEqual(Object.keys(hooks).sort(), ["PermissionRequest", "PostToolBatch", "PostToolUse", "PostToolUseFailure", "PreToolUse", "SessionStart", "Stop", "StopFailure", "UserPromptSubmit"]);
+  for (const e of ["SessionStart", "Stop"]) assert.deepEqual(hooks[e][0].hooks.map((h: any) => !!h.asyncRewake), [false, true], `${e} leaves a waiter behind`);
+  assert.match(hooks.PreToolUse[0].hooks[0].command, /'\/usr\/bin\/node' .*host-client\.mjs' hook claude PreToolUse$/);
+  assert.equal(JSON.parse(p.files[`${dir}/mcp.json`]).mcpServers.loom.alwaysLoad, true);
+  assert.equal(p.links[`${dir}/plugin/skills/loom-distro`], path.join(ROOT, "skills", "loom-distro"));
+  assert.deepEqual(p.env, { LOOM_HOST_SOCKET: p.socket, CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: "0", CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "0", CLAUDE_CODE_STOP_HOOK_BLOCK_CAP: "100" });
+  assert.equal(planFor("claude", { env: { CLAUDE_CODE_STOP_HOOK_BLOCK_CAP: "8" } }).env.CLAUDE_CODE_STOP_HOOK_BLOCK_CAP, undefined, "the user's own value wins");
+  assert.throws(() => planFor("claude", { args: ["--settings", "{}"] }), /put yours in .claude\/settings.local.json/);
+});
+
+test("agy: a plugin in the lane's folder, and the user's trust and permissions with the lane's added for the session", () => {
+  const p = planFor("agy", { agySettings: { model: "x", trustedWorkspaces: ["/w"], permissions: { allow: ["command(git status)"], deny: ["command(rm)"] } } });
+  assert.deepEqual(p.args.slice(0, 2), ["--no-server", "--settings"]);
+  assert.deepEqual(JSON.parse(p.args[2]), { trustedWorkspaces: ["/w", "/w/lane"], permissions: { allow: ["command(git status)", "mcp(loomhost_loom/*)"], deny: ["command(rm)"] } });
+  assert.deepEqual(p.args.slice(3), ["--model", "agy-model-name"]);
+  const dir = "/w/lane/.agents/plugins/loomhost";
+  assert.deepEqual(Object.keys(p.files).map((f) => path.relative(dir, f)).sort(), ["hooks.json", "mcp_config.json", "plugin.json", "skills/loom-distro/SKILL.md"]);
+  assert.equal(p.promptFile, `${dir}/rules/AGENTS.md`);
+  assert.equal(JSON.parse(p.files[`${dir}/mcp_config.json`]).mcpServers.loom.timeoutSeconds, 7200);
+  assert.deepEqual(Object.keys(JSON.parse(p.files[`${dir}/hooks.json`]).loom).sort(), ["PostToolUse", "PreInvocation", "PreToolUse", "Stop"]);
+  assert.ok(!planFor("agy", { args: ["--settings", "/my.json"] }).args.includes("--settings=") && planFor("agy", { args: ["--settings", "/my.json"] }).args.filter((a) => a === "--settings").length === 1, "the user's own --settings wins");
+});
+
+test("--continue resumes the lane's own last session on the same CLI, else the CLI's latest", () => {
+  const stateDir = path.join(tmp("hl-"), ".loom-distro");
+  assert.deepEqual(resumeArgs("agy", ["--continue"], stateDir), ["--continue"]);
+  fs.mkdirSync(path.dirname(sessionFile(stateDir)), { recursive: true });
+  fs.writeFileSync(sessionFile(stateDir), JSON.stringify({ cli: "agy", id: "c-7" }));
+  assert.deepEqual(resumeArgs("agy", ["--model", "m", "--continue"], stateDir), ["--resume", "c-7", "--model", "m"]);
+  assert.deepEqual(resumeArgs("claude", ["-c"], stateDir), ["-c"], "another CLI's session");
+  assert.deepEqual(resumeArgs("agy", ["--model", "m"], stateDir), ["--model", "m"], "a fresh start stays fresh");
+});
+
+test("the files are written, stale skill links replaced; the socket path is short", () => {
+  const stateDir = path.join(tmp("hl-"), ".loom-distro");
+  const p = planFor("claude", { stateDir });
+  const stale = path.join(stateDir, "host", "claude", "plugin", "skills", "gone");
+  fs.mkdirSync(path.dirname(stale), { recursive: true });
+  fs.symlinkSync("/nonexistent", stale);
+  writeHosted(p);
+  writeHosted(p);
+  assert.deepEqual(fs.readdirSync(path.dirname(stale)), ["loom-distro"]);
+  assert.ok(fs.existsSync(path.join(path.dirname(stale), "loom-distro", "SKILL.md")));
+  assert.ok(hostSocket(`/very/${"long/".repeat(60)}`, { XDG_RUNTIME_DIR: "/run/user/50116930" }, 4_194_304).length < 100);
+});
+
+test("a hosted lane loads every extension but the ones that are pi's own", () => {
+  const got = hostedExtensions(ROOT).map((f) => path.basename(f));
+  for (const f of ["supervise.ts", "mail.ts", "jobs.ts", "loom-bench.ts", "loom-guard.ts", "compaction.ts"]) assert.ok(got.includes(f), f);
+  for (const f of ["keepwarm.ts", "memshare.ts", "herdr.ts", "dialogs.ts"]) assert.ok(!got.includes(f), f);
+});
+
+test("which CLI: --cli, else agents.cli, else pi; each found by its own variable or on PATH", () => {
+  const files: Record<string, string> = { "/w/loom-distro.json": JSON.stringify({ agents: { cli: "agy" } }) };
+  const at = (args: string[], env: Record<string, string> = { PATH: "/usr/bin" }) => plan(parseArgs(args), env, "/w", { exists: (x: string) => x in files || ["/usr/bin/pi", "/usr/bin/claude", "/usr/bin/agy"].includes(x), home: "/h", read: (f: string) => files[f] });
+  assert.deepEqual([at([]).cli, at([]).cmd], ["agy", "/usr/bin/agy"]);
+  assert.deepEqual([at(["--cli", "claude", "--", "--model", "x"]).cmd, at(["--cli", "claude", "--", "--model", "x"]).args], ["/usr/bin/claude", ["--model", "x"]]);
+  assert.equal(at(["--cli", "pi"]).cmd, "/usr/bin/pi");
+  assert.ok(at(["--cli", "pi"]).args.includes("-e"), "pi's own start as before");
+  assert.equal(resolveCli("claude", { LOOM_CLAUDE_BIN: "/x/claude" }), "/x/claude");
+  assert.throws(() => at([], { PATH: "/none" }), /agy was not found on PATH \(set LOOM_AGY_BIN/);
+  assert.throws(() => parseArgs(["--cli", "codex"]), /--cli is pi, claude, agy, not codex/);
+});

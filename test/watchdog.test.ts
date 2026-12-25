@@ -24,6 +24,8 @@ test("registry: an array, {agents: [...]} or a name map; missing or broken is em
   assert.deepEqual(readRegistry(f), [{ name: "dflash2", kind: "loom-pi", project: "qwen4", dir: "/w/qwen4-dflash2", args: ["--continue"] }]);
   fs.writeFileSync(f, JSON.stringify({ prof: { dir: "/w/lanes/prof" } }));
   assert.deepEqual(readRegistry(f), [{ name: "prof", kind: "loom-pi", project: "lanes", dir: "/w/lanes/prof", args: [] }], "no project: the parent folder, as pane new labels it");
+  fs.writeFileSync(f, JSON.stringify({ agents: [{ name: "k", kind: "loom-pi", cli: "agy", project: "p", dir: "/w/k", args: [] }] }));
+  assert.equal(readRegistry(f)[0].cli, "agy", "restarted on its own CLI");
 });
 
 test("checkFleet: herdr down, an agent exited with its pane open, an agent gone; live agents are fine", () => {

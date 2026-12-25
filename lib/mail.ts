@@ -127,11 +127,14 @@ export function status(id: string, root = mailRoot()): { to?: string; state: "un
   return { to, state: r.read ? "read" : r.delivered ? "delivered" : "posted" };
 }
 
+/** How to answer: a lane on Claude Code or agy ($LOOM_HOSTED) with its tool, which needs no permission there. */
+const reply = (to: string) => (process.env.LOOM_HOSTED ? `loom_post to ["${to}"]` : `loom-pi mail send ${to} "..."`);
+
 /**
  * How a message reads in the recipient's session. Delivery marks it read: asking the agent to acknowledge each one
  * cost a turn per mail (1,931 `loom-pi mail ack` calls, 2026-12-06..10; docs/cost-analysis-2026-12.md, round 2).
  */
-export const formatMail = (m: Mail) => `Mail from ${m.from}${m.urgent ? " (urgent)" : ""} [${m.id}]: ${m.text}${m.refs?.length ? `\nRefs: ${m.refs.join(", ")}` : ""}\n(Reply: loom-pi mail send ${m.from} "...")`;
+export const formatMail = (m: Mail) => `Mail from ${m.from}${m.urgent ? " (urgent)" : ""} [${m.id}]: ${m.text}${m.refs?.length ? `\nRefs: ${m.refs.join(", ")}` : ""}\n(Reply: ${reply(m.from)})`;
 
 /** Several messages as one injection (one turn, not one per mail). */
 export const formatMailBatch = (ms: Mail[]) => (ms.length === 1 ? formatMail(ms[0]) : `${ms.length} messages:\n\n${ms.map(formatMail).join("\n\n")}`);
@@ -226,7 +229,7 @@ export function foldMailSummary(ms: Mail[], cut = 240): string {
     const t = m.text.replace(/\s+/g, " ").trim();
     return `- ${m.from}${m.urgent ? " (urgent)" : ""} [${m.id}]: ${m.urgent || t.length <= cut ? t : `${t.slice(0, cut)}...`}`;
   };
-  return [`Mail while it ran (${ms.length}: ${[...by].map(([f, n]) => `${f} ${n}`).join(", ")}):`, ...ms.map(one), "(Whole messages: loom-pi mail inbox --all. Reply: loom-pi mail send ROLE \"...\")"].join("\n");
+  return [`Mail while it ran (${ms.length}: ${[...by].map(([f, n]) => `${f} ${n}`).join(", ")}):`, ...ms.map(one), "(Whole messages: loom-pi mail inbox --all. Reply: " + reply("ROLE") + ")"].join("\n");
 }
 
 /** Take this role's undelivered mail for a verdict: marked delivered and read, as extensions/mail.ts would. */

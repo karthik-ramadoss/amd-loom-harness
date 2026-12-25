@@ -176,7 +176,7 @@ export async function runHosted(p: HostedPlan, o: { root: string; workspace: str
   const startHost = (restarted: boolean) =>
     new Promise<void>((resolve, reject) => {
       const fd = fs.openSync(log, "a");
-      host = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(o.root, "scripts", "agent-host.mjs"), o.workspace, o.cli, p.socket, p.promptFile], { cwd: o.workspace, env: { ...o.env, ...(restarted ? { LOOM_HOST_RESTARTED: "1" } : {}) }, stdio: ["ignore", fd, fd, "ipc"] });
+      host = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(o.root, "scripts", "agent-host.mjs"), o.workspace, o.cli, p.socket, p.promptFile], { cwd: o.workspace, env: { ...o.env, LOOM_HOSTED: "1", ...(restarted ? { LOOM_HOST_RESTARTED: "1" } : {}) }, stdio: ["ignore", fd, fd, "ipc"] });
       fs.closeSync(fd);
       host.on("message", (m: any) => {
         if (!m?.ready) return;

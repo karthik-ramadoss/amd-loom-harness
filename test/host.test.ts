@@ -17,6 +17,7 @@ import { readEvents } from "../lib/events.ts";
 import { agy, lastText } from "../lib/host/agy.ts";
 import { claude } from "../lib/host/claude.ts";
 import { AgentHost, WAKE_LINE } from "../lib/host/host.ts";
+import { serveHost } from "../lib/host/server.ts";
 import { addRule, post } from "../lib/inbox.ts";
 import { inbox, send } from "../lib/mail.ts";
 import { addItem } from "../lib/workqueue.ts";
@@ -343,5 +344,44 @@ test("a harness tool's calls look the same from both CLIs, and a spilled result 
     assert.deepEqual(seen, [["loom_queue", { action: "list" }], ["loom_queue", { action: "list" }]]);
   } finally {
     mock.timers.reset();
+  }
+});
+
+test("agy's permission prompt has no hook: a quiet tool call's pane is looked at, and an interrupt is found on the tick", async () => {
+  let now = 1_000_000;
+  let looks = 0;
+  const t = await toy({ now: () => now });
+  t.pi().on("ui_prompt_start", (e: any) => void t.seen.push(`prompt:${e.kind}`));
+  t.pi().on("ui_prompt_end", () => void t.seen.push("prompt-end"));
+  const file = path.join(t.dir, "transcript.jsonl");
+  const s = await serveHost(t.host, agy, path.join(t.dir, "h.sock"), { now: () => now, blocked: async () => (looks++, true) });
+  try {
+    const call = { toolCall: { id: "1", name: "run_command", args: { CommandLine: "make" } }, conversationId: "c", transcriptPath: file };
+    const { connect } = await import("node:net");
+    const send = (event: string, payload: any, pids: number[] = []) =>
+      new Promise<any>((resolve) => {
+        const c = connect(path.join(t.dir, "h.sock"), () => c.write(`${JSON.stringify({ hook: event, payload, pids })}\n`));
+        c.on("data", (d) => (c.destroy(), resolve(JSON.parse(String(d)).out)));
+      });
+    s.setCliPid(100);
+    assert.equal(await send("PreInvocation", { invocationNum: 0, lastUserInput: "nested" }, [200, 100]), undefined);
+    assert.equal(t.host.running, false, "another agy started in this folder is not the lane");
+    await send("PreInvocation", { invocationNum: 0, lastUserInput: "go", conversationId: "c", transcriptPath: file }, [100]);
+    await send("PreToolUse", call, [100]);
+    await s.tick();
+    assert.equal(looks, 0, "it may just be running");
+    now += 10_000;
+    await s.tick();
+    await s.tick();
+    assert.equal(looks, 1);
+    assert.ok(t.seen.includes("prompt:permission"));
+    await send("PostToolUse", { ...call, result: "ok" }, [100]);
+    assert.equal(t.seen.at(-2), "prompt-end");
+    fs.writeFileSync(file, `${JSON.stringify({ type: "GENERIC", status: "CANCELED" })}\n`);
+    now += 5000;
+    await s.tick();
+    assert.equal(t.host.running, false, "interrupted");
+  } finally {
+    await s.close();
   }
 });

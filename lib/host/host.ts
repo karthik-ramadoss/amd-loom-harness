@@ -446,7 +446,6 @@ export class AgentHost {
 
   /** The CLI waits on a person (a permission prompt): supervise raises a question when nobody answers it. */
   async dialog(title: string): Promise<void> {
-    this.lastEventAt = this.now();
     if (this.dialogOpen) return;
     this.dialogOpen = true;
     await this.emit("ui_prompt_start", { kind: "permission", title });

@@ -17,6 +17,8 @@ import { type AgentHost, WAKE_LINE } from "./host.ts";
 
 /** Quiet this long in a run, the transcript is read for an interrupt. */
 const QUIET_MS = 4000;
+/** A tool call quiet this long may be waiting for a permission; its pane is looked at this often. */
+const PROMPT_MS = 10_000;
 
 export interface HostServer {
   /** Wake the idle agent through its waiting hook; false when none waits. */
@@ -76,10 +78,12 @@ export async function mcpAnswer(host: AgentHost, m: any, running: Map<unknown, A
   return { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `no method ${m.method}` } };
 }
 
-export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: { log?: (l: string) => void } = {}): Promise<HostServer> {
+export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: { log?: (l: string) => void; blocked?: () => Promise<boolean>; now?: () => number } = {}): Promise<HostServer> {
   let waiter: net.Socket | undefined;
   let transcript: string | undefined;
   let cliPid: number | undefined;
+  let lookedAt = 0;
+  const now = o.now ?? Date.now;
   const open = new Set<net.Socket>();
   // One hook at a time, in the order they came: a Stop must not overtake the last tool's end.
   let last: Promise<unknown> = Promise.resolve();
@@ -134,6 +138,10 @@ export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: 
     },
     tick: async () => {
       if (host.running && transcript && host.quietMs() >= QUIET_MS && adapter.interrupted(tailOf(transcript))) await inOrder(() => host.ended({ stopReason: "aborted" }));
+      if (adapter.promptsUnseen && o.blocked && host.running && host.inCall && host.quietMs() >= PROMPT_MS && now() - lookedAt >= PROMPT_MS) {
+        lookedAt = now();
+        if (await o.blocked().catch(() => false)) await inOrder(() => host.dialog("a tool call (loom-pi pane read shows it)"));
+      }
       await host.tick();
     },
     setCliPid: (pid) => {

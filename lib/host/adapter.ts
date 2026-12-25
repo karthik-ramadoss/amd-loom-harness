@@ -14,6 +14,8 @@ export interface Adapter {
   interrupted(tail: string): boolean;
   /** Where the transcript is, from a hook's payload. */
   transcript(payload: any): string | undefined;
+  /** No hook tells of a permission prompt: the pane is looked at instead. */
+  promptsUnseen: boolean;
   /** Whether an idle agent is woken through a waiting hook (Claude Code's asyncRewake) instead of its input box. */
   waits: boolean;
 }

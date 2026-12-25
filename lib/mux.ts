@@ -12,12 +12,22 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 
-/** The editor box of a pi, Claude or agy pane: the text between the last two rule lines (empty when nothing is typed). */
+/** agy's status line, under its input box. */
+const AGY_FOOTER = /^\s*(?:\? for shortcuts|esc to cancel|Press up to edit queued messages)/m;
+
+/**
+ * The editor box of a pi, Claude or agy pane: the text between the last two rule lines (empty when nothing is typed).
+ * agy lists its running background tasks in one more ruled block under the box: there it is the last one with a prompt.
+ */
 export function paneDraft(screen: string): string | undefined {
   const lines = screen.split("\n");
   const rules = lines.map((l, i) => (/^\s*─{10,}/.test(l) ? i : -1)).filter((i) => i >= 0);
   if (rules.length < 2) return undefined;
-  const [a, b] = rules.slice(-2);
+  let [a, b] = rules.slice(-2);
+  if (AGY_FOOTER.test(lines.slice(b).join("\n"))) for (let i = rules.length - 2; i >= 0; i--) if (/^\s*>(?:\s|$)/.test(lines[rules[i] + 1])) {
+    [a, b] = [rules[i], rules[i + 1]];
+    break;
+  }
   return lines.slice(a + 1, b).map((l, i) => l.replace(i ? /^\s*❯\s?/ : /^\s*(?:❯|>(?=\s|$))\s?/, "").trim()).join("").trim();
 }
 

@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { test } from "node:test";
-import { answerDialog, closePane, dialogKeys, dialogOptions, herdrCall, herdrKeys, herdrSocket, herdrView, isHerdrPaneId, isTmuxTarget, movePane, paneStatus, ping, pingAgent, readPane, renameAgent, sendKeys } from "../lib/mux.ts";
+import { answerDialog, closePane, dialogKeys, dialogOptions, herdrCall, herdrKeys, herdrSocket, herdrView, isHerdrPaneId, isTmuxTarget, movePane, paneDraft, paneStatus, ping, pingAgent, readPane, renameAgent, sendKeys } from "../lib/mux.ts";
 import { fakeHerdr, tmp } from "./helpers.ts";
 
 const RULE = "─".repeat(20);
@@ -192,6 +192,7 @@ test("dialogs: pi's and Claude's options and cursor; yes and no move the cursor 
 const AGY = {
   idle: (draft = "") => `  ▄▀▀      ▀▀▄\n\n${RULE}\n>${draft && ` ${draft}`}\n${RULE}\n? for shortcuts                Gemini 3.8 Flash · low\n`,
   busy: `> Run it\n\n○ Running (sleep 12) (ctrl+o to expand)\n⣷ Running command... 2s\n└ Tip: press f to see the full diff.\n\n${RULE}\n>\n${RULE}\nesc to cancel                  Gemini 3.8 Flash · low\n`,
+  tasks: (draft = "") => `  Waiting for a task.\n\n${RULE}\n>${draft && ` ${draft}`}\n${RULE}\n  ● [23:07:18] bash tools/long_check.sh\n${RULE}\n? for shortcuts\n`,
   permission: `> Run it\n\n⣷ Running command... 2s\nCommand\n${RULE}\nRequesting permission for:\n   env | grep X\n\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with 'env | grep X; which\nagentapi; sleep 12'\n  3. Yes, and always allow (Persist to settings.json)\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\nesc to cancel\n`,
   trust: `Do you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n`,
 };
@@ -216,6 +217,8 @@ test("agy: its input box, its spinner and its dialogs", async () => {
   } finally {
     h.close();
   }
+  assert.equal(paneDraft(AGY.tasks()), "", "its list of background tasks is not a draft");
+  assert.equal(paneDraft(AGY.tasks("half a thought")), "half a thought");
   assert.deepEqual(dialogKeys(AGY.permission, "yes"), { keys: ["enter"], option: "Yes, run command" });
   assert.deepEqual(dialogKeys(AGY.permission, "no"), { keys: ["down", "down", "down", "enter"], option: "No, cancel" });
   assert.deepEqual(dialogKeys(AGY.trust, "no"), { keys: ["down", "enter"], option: "No, exit" });

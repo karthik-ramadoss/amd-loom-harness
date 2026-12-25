@@ -12,23 +12,27 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 
-/** The editor box of a pi or Claude pane: the text between the last two rule lines (empty when nothing is typed). */
+/** The editor box of a pi, Claude or agy pane: the text between the last two rule lines (empty when nothing is typed). */
 export function paneDraft(screen: string): string | undefined {
   const lines = screen.split("\n");
   const rules = lines.map((l, i) => (/^\s*─{10,}/.test(l) ? i : -1)).filter((i) => i >= 0);
   if (rules.length < 2) return undefined;
   const [a, b] = rules.slice(-2);
-  return lines.slice(a + 1, b).map((l) => l.replace(/^\s*❯\s?/, "").trim()).join("").trim();
+  return lines.slice(a + 1, b).map((l, i) => l.replace(i ? /^\s*❯\s?/ : /^\s*(?:❯|>(?=\s|$))\s?/, "").trim()).join("").trim();
 }
 
 /**
- * A pi or Claude screen that is mid-turn (the test the orchestration monitor used on tmux screens). It also overrides
- * herdr's state: herdr 0.9.5 said idle while pi showed Working… (pilot, 2026-12-05); its OSC 7501 support is unreleased.
+ * A pi or Claude screen that is mid-turn (the test the orchestration monitor used on tmux screens), or agy's (a braille
+ * spinner before "Generating...", "Running command..."). It also overrides herdr's state: herdr 0.9.5 said idle while pi
+ * showed Working… (pilot, 2026-12-05); its OSC 7501 support is unreleased.
  */
-const BUSY = /(?:Working|Thinking|Compacting)(?:…|\.\.\.)/;
+const BUSY = /(?:Working|Thinking|Compacting)(?:…|\.\.\.)|^\s*[\u2801-\u28ff] \S.*\.\.\./m;
 
-/** A pi selector dialog waiting on a decision (its footer; seen on pi's "Trust project folder?" prompt). */
-const DIALOG = /↑↓ navigate\s+enter select/;
+/** agy's select dialogs (a permission prompt, "Do you trust the contents of this project?"), by their footer. */
+const AGY_DIALOG = /^\s*↑\/↓ Navigate · /m;
+
+/** A pi or agy selector dialog waiting on a decision (its footer; seen on pi's "Trust project folder?" prompt). */
+const DIALOG = new RegExp(`↑↓ navigate\\s+enter select|${AGY_DIALOG.source}`, "m");
 
 export const isTmuxTarget = (target: string): boolean => /^%\d+$/.test(target);
 
@@ -196,7 +200,8 @@ export async function paneStatus(target: string, o: PingOpts = {}): Promise<Pane
   if (isTmuxTarget(target)) {
     const screen = tmux(["capture-pane", "-p", "-t", target]);
     const title = tmux(["display-message", "-p", "-t", target, "#{pane_title}"]).trim();
-    if (BUSY.test(screen)) return { pane: target, ...(title ? { agent: title } : {}), state: "working" };
+    // agy keeps its spinner while a permission prompt waits.
+    if (BUSY.test(screen) && !AGY_DIALOG.test(screen)) return { pane: target, ...(title ? { agent: title } : {}), state: "working" };
     if (DIALOG.test(screen)) return { pane: target, ...(title ? { agent: title } : {}), state: "blocked" };
     const draft = paneDraft(screen);
     return { pane: target, ...(title ? { agent: title } : {}), state: draft === undefined ? "unknown" : "idle", draft };
@@ -208,7 +213,7 @@ export async function paneStatus(target: string, o: PingOpts = {}): Promise<Pane
   const status = a?.agent_status ?? (await herdrCall("pane.get", { pane_id: pane }, socket)).pane?.agent_status;
   const { read } = await herdrCall("pane.read", { pane_id: pane, source: "visible" }, socket);
   const agent = a?.name || a?.agent;
-  if (BUSY.test(read?.text ?? "")) return { pane, ...(agent ? { agent } : {}), state: "working" };
+  if (BUSY.test(read?.text ?? "") && !AGY_DIALOG.test(read?.text ?? "")) return { pane, ...(agent ? { agent } : {}), state: "working" };
   if (DIALOG.test(read?.text ?? "")) return { pane, ...(agent ? { agent } : {}), state: "blocked" };
   const state: AgentState = ["idle", "working", "blocked", "done"].includes(status) ? status : "unknown";
   return { pane, ...(agent ? { agent } : {}), state, draft: paneDraft(read?.text ?? "") };
@@ -289,29 +294,34 @@ export async function sendKeys(target: string, keys: string[], o: PingOpts = {})
 }
 
 /**
- * The options of the select dialog on a pi or Claude screen and where its cursor is: the lines lined up with the
- * cursor line (pi `→ Trust`, Claude `❯ 1. Yes`). Undefined when no dialog with two or more options is on screen.
+ * The options of the select dialog on a pi, Claude or agy screen and where its cursor is: the lines lined up with the
+ * cursor line (pi `→ Trust`, Claude `❯ 1. Yes`, agy `> 1. Yes`). Undefined when no dialog with two or more options is on
+ * screen.
  */
 export function dialogOptions(screen: string): { options: string[]; cursor: number } | undefined {
   const lines = screen.split("\n");
+  // agy's cursor is a plain ">", which other screens show too: only under its own dialog footer.
+  const cursor = AGY_DIALOG.test(screen) ? /^(\s*)>( +)\S/ : /^(\s*)[→❯›]( +)\S/;
   let ci = -1;
   let m: RegExpExecArray | null = null;
-  for (let i = lines.length - 1; i >= 0 && ci < 0; i--) if ((m = /^(\s*)[→❯›]( +)\S/.exec(lines[i]))) ci = i;
+  for (let i = lines.length - 1; i >= 0 && ci < 0; i--) if ((m = cursor.exec(lines[i]))) ci = i;
   if (ci < 0 || !m) return undefined;
   const col = m[1].length + 1 + m[2].length;
-  const isOption = (l: string) => l.length > col && /^\s*$/.test(l.slice(0, col)) && /\S/.test(l[col]) && !/^[─↑]/.test(l.slice(col));
+  // agy wraps a long numbered option to the left edge: its options are the numbered lines, up to number 1.
+  const nth = cursor.source.includes(">") ? Number(/^\s*>\s+(\d+)\./.exec(lines[ci])?.[1] ?? 0) : 0;
+  const isOption = nth ? (l: string) => /^\s+\d+\. /.test(l) : (l: string) => l.length > col && /^\s*$/.test(l.slice(0, col)) && /\S/.test(l[col]) && !/^[─↑]/.test(l.slice(col));
   // A wrapped option or its description sits deeper: skipped, it neither counts nor ends the list.
   const deeper = (l: string) => /^\s*$/.test(l.slice(0, col + 1)) && /\S/.test(l);
-  const text = (l: string) => l.trim().replace(/^[→❯›]\s*/, "").replace(/^\d+\.\s+/, "");
+  const text = (l: string) => l.trim().replace(/^[→❯›>]\s*/, "").replace(/^\d+\.\s+/, "");
   const up: string[] = [];
-  for (let i = ci - 1; i >= 0; i--) {
+  for (let i = ci - 1; i >= 0 && !(nth && up.length === nth - 1); i--) {
     if (isOption(lines[i])) up.unshift(text(lines[i]));
-    else if (!deeper(lines[i])) break;
+    else if (!nth && !deeper(lines[i])) break;
   }
   const down: string[] = [];
   for (let i = ci + 1; i < lines.length; i++) {
     if (isOption(lines[i])) down.push(text(lines[i]));
-    else if (!deeper(lines[i])) break;
+    else if (!nth && !deeper(lines[i])) break;
   }
   const options = [...up, text(lines[ci]), ...down];
   return options.length >= 2 ? { options, cursor: up.length } : undefined;

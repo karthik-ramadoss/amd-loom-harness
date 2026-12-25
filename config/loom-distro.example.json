@@ -3,6 +3,7 @@
   "model": "my-model",
   "piModel": "anthropic/claude-sonnet-5.5",
   "thinking": "high",
+  "agents": { "cli": "pi", "claude": { "model": "opus", "effort": "high", "args": [] }, "agy": { "model": "agy-model-name", "args": [] } },
   "companions": { "implementer": { "model": "anthropic/claude-haiku-5.5" } },
   "source": ["kit"],
   "protect": ["bench/golden*.json"],

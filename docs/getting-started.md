@@ -39,13 +39,18 @@ loom-pi pane new NAME DIR --herdr-workspace PROJECT
 loom-pi pane ping NAME "Read KICKOFF.md, then start the work queue."
 ```
 
+A lane can run on Claude Code or agy instead of pi: `--cli claude|agy`, or `agents.cli` in its `loom-distro.json`, with
+`agents.claude.model` or `agents.agy.model`. Everything below works the same; docs/agents.md says what differs, and why an
+unattended one needs its permission prompts turned off.
+
 A project's overseer (Claude Code) lives in the same herdr workspace as its agents:
 
 ```sh
 loom-pi pane new qwen4-overseer ~/Projects/loom --herdr-workspace qwen4 --kind claude -- --dangerously-skip-permissions "Read ~/Projects/loom/work/qwen4-35b/OVERSEER.md fully and follow it, starting with First steps."
 ```
 
-With `--kind claude`, herdr starts Claude Code in the new tab and names it; the arguments after `--` go to claude.
+With `--kind claude` (or `agy`), herdr starts that CLI in the new tab, without the harness, and names it; the arguments
+after `--` go to it.
 The folder is trusted for Claude first (`~/.claude.json`), so its folder-trust dialog does not stop the start, and
 the session gets its own id (`--session-id`), so `loom-pi pane relaunch NAME --resume` finds it again.
 It also gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000` (`--compact-window N` to change, 0 to leave it unset), so its

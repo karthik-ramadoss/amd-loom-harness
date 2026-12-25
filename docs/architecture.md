@@ -645,6 +645,10 @@ min(model context window, value), and compaction fires at that window less a sum
 (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers it further). It needs no other variable; `DISABLE_AUTO_COMPACT` or
 `DISABLE_COMPACT` would turn auto-compaction off.
 
+Other agent CLIs (`agents`, `--cli`; docs/agents.md): a lane on Claude Code or agy runs the same extensions in an agent
+host beside the CLI (lib/host/host.ts, pi's extension API for them), with an adapter for its hooks and the tools over MCP.
+`agents.cli` (default pi) and `agents.claude` / `agents.agy` { model, effort, args }.
+
 ## What the worker sees
 
 - `loom_lead` with no arguments lists the candidates in ranked order; a lead locked by the own-ideas rule is shown

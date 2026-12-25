@@ -10,7 +10,7 @@ what worked and what did not, so agents build on each other's results instead of
 
 ## How it works
 
-- **Lanes.** A lane is one pi agent working in one directory on one goal: decode speed, long-context prefill, a
+- **Lanes.** A lane is one agent (pi, or Claude Code or agy) working in one directory on one goal: decode speed, long-context prefill, a
   kernel family, a port to new hardware. It proposes a change, runs it on a GPU, and keeps or rejects it from the
   numbers. Lanes of one project share their GPUs, their mail and their list of closed doors.
 - **Overseers.** Each project has one [Claude Code](https://claude.com/claude-code) session that steers its lanes:
@@ -74,6 +74,7 @@ Each workspace has a `loom-distro.json`; start from `config/loom-distro.example.
 
 - `piModel` (pi `provider/id`) and `thinking`: the model the lane runs on. There is no default; `loom-pi pane new`
   refuses a workspace without one.
+- `agents`: the CLI the lane runs on when it is not pi (`claude` or `agy`), with its model (`docs/agents.md`).
 - `boxes`: the lab machines a lane may use, with their GPUs (`devices`).
 - `extends`: a lane's file can take its project's settings (`"extends": "../loom-distro.json"`) and override only
   what differs.
@@ -85,6 +86,7 @@ them all.
 
 - `docs/getting-started.md`: start a project's agents, open them, watch them, talk to them
 - `docs/supervision.md`: how lanes are kept working, and when the overseer is woken
+- `docs/agents.md`: lanes on Claude Code and agy instead of pi
 - `docs/terminal-mux.md`: herdr and the `loom-pi pane` commands
 - `docs/architecture.md`: how the pieces fit, and every config switch
 - `DESIGN.md`: the design and the evidence behind it

@@ -117,6 +117,27 @@ test("a message over the hooks' limit is cut, and whole in a file", async () => 
   assert.equal(fs.readFileSync(file, "utf-8").length, 20_000);
 });
 
+test("an agent waiting on its own background task is not out of work, but can be woken; after 10 min it is settled", async () => {
+  let now = 1_000_000;
+  let woken = 0;
+  const t = await toy({ wake: () => (woken++, true), now: () => now });
+  await t.host.begun("build it");
+  assert.equal(await t.host.ended({ text: "building", ownTask: true }), undefined);
+  assert.equal(t.host.running, false);
+  assert.ok(!t.seen.includes("agent_settled"));
+  t.msg("stop that", "followUp");
+  assert.equal(woken, 1);
+  await t.host.begun(WAKE_LINE);
+  await t.host.ended({ text: "still building", ownTask: true });
+  now += 9 * 60_000;
+  await t.host.tick();
+  assert.ok(!t.seen.includes("agent_settled"));
+  now += 60_000;
+  await t.host.tick();
+  await t.host.tick();
+  assert.equal(t.seen.filter((e) => e === "agent_settled").length, 1);
+});
+
 test("a tool call a handler refuses ends there; one still open when the run stops is closed", async () => {
   const t = await toy();
   t.pi().on("tool_call", (e: any) => (e.toolName === "bash" && e.input.command === "bad" ? { block: true, reason: "no" } : e.toolName === "bash" ? void (e.input.command = `x; ${e.input.command}`) : undefined));
@@ -190,7 +211,7 @@ for (const cli of ["claude", "agy"] as const) {
       addItem(l.stateDir, "speed up decode");
       await l.says.prompt("start");
       const out = await l.says.stop("I looked around.");
-      assert.equal(out.decision, cli === "claude" ? "block" : "continue");
+      if (cli === "agy") assert.equal(out.decision, "continue");
       assert.match(l.told(out), /q1/);
       assert.equal((await l.host.callTool("c", "loom_ask_user", { question: "tiles of 64 or 128?" })).isError, false);
       assert.deepEqual((await l.says.stop("Waiting.")) ?? {}, {}, "nothing continues a lane that asked");

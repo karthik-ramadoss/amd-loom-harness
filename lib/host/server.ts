@@ -134,7 +134,7 @@ export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: 
     },
     tick: async () => {
       if (host.running && transcript && host.quietMs() >= QUIET_MS && adapter.interrupted(tailOf(transcript))) await inOrder(() => host.ended({ stopReason: "aborted" }));
-      host.maybeWake();
+      await host.tick();
     },
     setCliPid: (pid) => {
       cliPid = pid;

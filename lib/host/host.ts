@@ -32,6 +32,8 @@ const MAX_TEXT = 9500;
 
 /** After the user interrupts, how long a waiting message leaves the input to them. */
 const INTERRUPT_HOLD_MS = 60_000;
+/** An agent that stopped to wait on its own background task is taken as settled after this long. */
+const OWN_TASK_MS = 10 * 60_000;
 /** A wake that started no run is sent again after this long. */
 const REWAKE_MS = 30_000;
 
@@ -68,6 +70,8 @@ export class AgentHost {
   private turnOpen = false;
   /** agent_settled is being decided: what it sends continues the run instead of waking the agent. */
   private settling = false;
+  /** The run stopped, but a background task of the CLI's own will start it again: not settled yet. */
+  private unsettled: { message: any; since: number } | undefined;
   private wokenAt = 0;
   private holdUntil = 0;
   private prompting = false;
@@ -204,6 +208,7 @@ export class AgentHost {
 
   private async begin(): Promise<void> {
     this.running = true;
+    this.unsettled = undefined;
     this.wokenAt = 0;
     this.holdUntil = 0;
     await this.emit("agent_start");
@@ -252,9 +257,10 @@ export class AgentHost {
 
   /**
    * The CLI is about to stop. Returns the message that continues the run (a queued one, or what the supervisor sends on
-   * agent_settled), or undefined when the agent is idle now.
+   * agent_settled), or undefined when the agent is idle now. `ownTask`: it waits on a background task of its own, whose
+   * end starts it again; a message still wakes it, but the supervisor does not take it as out of work.
    */
-  async ended(last: { text?: string; stopReason?: "stop" | "error" | "aborted"; errorMessage?: string } = {}): Promise<string | undefined> {
+  async ended(last: { text?: string; stopReason?: "stop" | "error" | "aborted"; errorMessage?: string; ownTask?: boolean } = {}): Promise<string | undefined> {
     this.lastEventAt = this.now();
     const stopReason = last.stopReason ?? "stop";
     if (stopReason === "aborted") for (const r of this.runs) r.abort();
@@ -269,8 +275,18 @@ export class AgentHost {
       await this.openTurn();
       return next;
     }
-    await this.emit("agent_end", { messages: [message] });
     this.running = false;
+    if (last.ownTask && stopReason === "stop") {
+      this.unsettled = { message, since: this.now() };
+      return undefined;
+    }
+    return this.settle(message, stopReason);
+  }
+
+  /** The run is over: the supervisor decides what is next. Returns the message that continues it, if it sent one. */
+  private async settle(message: any, stopReason: string): Promise<string | undefined> {
+    this.unsettled = undefined;
+    await this.emit("agent_end", { messages: [message] });
     if (stopReason === "aborted") this.holdUntil = this.now() + INTERRUPT_HOLD_MS;
     this.settling = true;
     try {
@@ -298,7 +314,19 @@ export class AgentHost {
     return this.take(["nextTurn"]);
   }
 
-  /** Wake the agent when it is idle and a message asks for a turn; called on every send and on the host's tick. */
+  /** Every 2 s: an agent waiting on its own task too long is settled, and a wake that did not take is tried again. */
+  async tick(): Promise<void> {
+    const u = this.unsettled;
+    if (u && !this.running && this.now() - u.since >= OWN_TASK_MS) {
+      // No hook is waiting for the answer: what the supervisor sends wakes the agent.
+      this.unsettled = undefined;
+      await this.emit("agent_end", { messages: [u.message] });
+      await this.emit("agent_settled", { aborted: false });
+    }
+    this.maybeWake();
+  }
+
+  /** Wake the agent when it is idle and a message asks for a turn. */
   maybeWake(): void {
     const t = this.now();
     if (this.running || this.settling || this.prompting || !this.o.wake || t < this.holdUntil) return;

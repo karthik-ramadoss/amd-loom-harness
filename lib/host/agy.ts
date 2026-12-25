@@ -80,7 +80,7 @@ export const agy: Adapter = {
     if (event === "Stop") {
       const why = String(p.terminationReason ?? "");
       const stopReason = why === "USER_CANCELED" ? "aborted" : why === "ERROR" || p.error ? "error" : "stop";
-      const next = await host.ended({ stopReason, text: lastText(tailOf(String(p.transcriptPath ?? ""))), ...(p.error ? { errorMessage: String(p.error) } : {}) });
+      const next = await host.ended({ stopReason, text: lastText(tailOf(String(p.transcriptPath ?? ""))), ownTask: p.fullyIdle === false, ...(p.error ? { errorMessage: String(p.error) } : {}) });
       return next ? { decision: "continue", reason: next } : {};
     }
     return {};

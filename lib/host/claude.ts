@@ -2,8 +2,8 @@
  * Claude Code as a lane's agent: its hooks turned into the agent host's calls (docs/agents.md). Everything is given on
  * the command line (lib/host/launch.ts), so nothing is written to ~/.claude.
  *
- * Checked against 2.1.308: PostToolBatch's additionalContext reaches the model before its next request; a blocked Stop
- * continues the run; an asyncRewake hook that exits 2 wakes an idle session; updatedInput without a decision rewrites the
+ * Checked against 2.1.308: PostToolBatch's additionalContext reaches the model before its next request; Stop's continues
+ * the run; an asyncRewake hook that exits 2 wakes an idle session; updatedInput without a decision rewrites the
  * command and still asks for permission. There is no hook for an interrupt (Esc) before 2.1.335: the transcript says so.
  */
 
@@ -67,8 +67,8 @@ export const claude: Adapter = {
     }
     if (event === "PostToolBatch") return context(event, await host.nextRequest());
     if (event === "Stop") {
-      const next = await host.ended({ text: p.last_assistant_message });
-      return next ? { decision: "block", reason: next } : undefined;
+      const ownTask = (p.background_tasks ?? []).some((t: any) => t?.status === "running");
+      return context(event, await host.ended({ text: p.last_assistant_message, ownTask }));
     }
     if (event === "StopFailure") {
       await host.ended({ stopReason: "error", text: "", errorMessage: [p.error, p.error_details, p.last_assistant_message].filter(Boolean).join(": ") });

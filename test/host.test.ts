@@ -1,0 +1,326 @@
+// The agent host (lib/host/host.ts): pi's extension API for a lane on Claude Code or agy. A toy extension shows the
+// message rules; then the real supervise, jobs, guard and mail extensions run on it through both CLIs' adapters, fed
+// hook payloads as Claude Code 2.1.308 and agy 1.6.4 sent them. No CLI, no model; timers are mocked.
+//
+//   node --test test/host.test.ts
+
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { mock, test } from "node:test";
+import { Type } from "typebox";
+import guard from "../extensions/loom-guard.ts";
+import jobs from "../extensions/jobs.ts";
+import mail from "../extensions/mail.ts";
+import supervise from "../extensions/supervise.ts";
+import { readEvents } from "../lib/events.ts";
+import { agy, lastText } from "../lib/host/agy.ts";
+import { claude } from "../lib/host/claude.ts";
+import { AgentHost, WAKE_LINE } from "../lib/host/host.ts";
+import { addRule, post } from "../lib/inbox.ts";
+import { inbox, send } from "../lib/mail.ts";
+import { addItem } from "../lib/workqueue.ts";
+import { tmp } from "./helpers.ts";
+
+const flush = async () => {
+  for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r));
+};
+
+/** A host with a toy extension: `pi` to act on, `seen` the events it got. */
+async function toy(o: { wake?: () => boolean; now?: () => number } = {}) {
+  const dir = tmp("host-");
+  const seen: string[] = [];
+  let pi: any;
+  const host = new AgentHost({
+    cwd: dir,
+    stateDir: path.join(dir, ".loom-distro"),
+    ...o,
+    extensions: [
+      (p) => {
+        pi = p;
+        for (const e of ["session_start", "input", "agent_start", "turn_start", "turn_end", "agent_end", "agent_settled", "tool_execution_start", "tool_execution_end", "session_compact"]) p.on(e, (ev: any) => void seen.push(ev.toolName ? `${e}:${ev.toolName}` : ev.source ? `${e}:${ev.source}` : e));
+        p.registerTool({ name: "add", description: "Add", parameters: Type.Object({ a: Type.Number(), b: Type.Optional(Type.Number()) }), execute: async (_i: string, x: any) => ({ content: [{ type: "text", text: String(x.a + (x.b ?? 0)) }] }) });
+        p.registerTool({ name: "boom", description: "Fails", parameters: Type.Object({}), execute: async () => Promise.reject(new Error("no GPU")) });
+      },
+    ],
+  });
+  await host.start();
+  const msg = (content: string, deliverAs: string, triggerTurn = true) => pi.sendMessage({ customType: "x", content }, { deliverAs, triggerTurn });
+  return { host, pi: () => pi, seen, msg, dir };
+}
+
+test("messages follow pi's rules: a steer after the tool calls, a followUp continues the run, nextTurn waits for the next one", async () => {
+  const t = await toy();
+  assert.deepEqual(await t.host.begun("do it"), { inject: undefined });
+  t.msg("steer", "steer");
+  t.msg("after the run", "followUp");
+  t.msg("with the next prompt", "nextTurn", false);
+  assert.equal(await t.host.nextRequest(), "steer");
+  assert.equal(await t.host.nextRequest(), undefined);
+  assert.equal(await t.host.ended({ text: "done" }), "after the run");
+  assert.equal(t.host.running, true, "the followUp continues the run");
+  assert.equal(await t.host.ended({ text: "done" }), undefined);
+  assert.equal(t.host.running, false);
+  assert.equal((await t.host.begun("next")).inject, "with the next prompt");
+  assert.deepEqual(t.seen.slice(0, 5), ["session_start", "input:interactive", "agent_start", "turn_start", "turn_end"]);
+  assert.equal(t.seen.filter((e) => e === "agent_settled").length, 1, "settled once: the continued run had not ended");
+});
+
+test("an idle agent is woken once per message, again when no run came of it, and not over an interrupt", async () => {
+  let now = 1_000_000;
+  let woken = 0;
+  let can = true;
+  const t = await toy({ wake: () => (woken++, can), now: () => now });
+  t.msg("quiet", "followUp", false);
+  assert.equal(woken, 0, "no triggerTurn: it waits for a turn");
+  t.msg("a job ended", "followUp");
+  t.msg("another", "steer");
+  await flush();
+  assert.equal(woken, 1);
+  now += 31_000;
+  t.host.maybeWake();
+  assert.equal(woken, 2, "the first wake started nothing");
+  assert.deepEqual(await t.host.begun(`<task-notification>${WAKE_LINE}`), { inject: "quiet\n\na job ended\n\nanother" });
+  assert.equal(t.seen.includes("input:extension"), true, "a wake-up is not the user typing");
+  await t.host.ended({ stopReason: "aborted" });
+  t.msg("after esc", "followUp");
+  assert.equal(woken, 2, "the user has the input");
+  now += 61_000;
+  can = false;
+  t.host.maybeWake();
+  await flush();
+  t.host.maybeWake();
+  assert.equal(woken, 4, "a wake that could not be done is tried again at once");
+  await t.host.begun("typed");
+  await t.host.ended();
+  assert.deepEqual(await t.host.begun(WAKE_LINE), { empty: true }, "a wake-up whose messages went with the user's prompt");
+});
+
+test("harness tools over MCP: arguments checked and converted, errors as results, tools that are off refused", async () => {
+  const t = await toy();
+  assert.deepEqual(await t.host.callTool("1", "add", { a: "2", b: 3 }), { content: [{ type: "text", text: "5" }], isError: false });
+  const bad = await t.host.callTool("2", "add", { b: 1 });
+  assert.equal(bad.isError, true);
+  assert.match(bad.content[0].text, /invalid arguments for add: .*a/);
+  assert.deepEqual(await t.host.callTool("3", "boom", {}), { content: [{ type: "text", text: "no GPU" }], isError: true });
+  t.pi().setActiveTools(["add"]);
+  assert.deepEqual(t.host.listTools().map((x) => x.name), ["add"]);
+  assert.match((await t.host.callTool("4", "boom", {})).content[0].text, /no tool boom here/);
+});
+
+test("a message over the hooks' limit is cut, and whole in a file", async () => {
+  const t = await toy();
+  t.msg("x".repeat(20_000), "steer");
+  const got = (await t.host.begun("go")).inject!;
+  assert.ok(got.length < 10_000);
+  const file = /read (\S+)\]$/.exec(got)![1];
+  assert.equal(fs.readFileSync(file, "utf-8").length, 20_000);
+});
+
+test("a tool call a handler refuses ends there; one still open when the run stops is closed", async () => {
+  const t = await toy();
+  t.pi().on("tool_call", (e: any) => (e.toolName === "bash" && e.input.command === "bad" ? { block: true, reason: "no" } : e.toolName === "bash" ? void (e.input.command = `x; ${e.input.command}`) : undefined));
+  await t.host.begun("go");
+  assert.deepEqual(await t.host.toolCall("a", "bash", { command: "bad" }), { block: "no" });
+  assert.equal(t.host.inCall, false);
+  assert.deepEqual(await t.host.toolCall("b", "bash", { command: "ok" }), { input: { command: "x; ok" } });
+  await t.host.ended({ stopReason: "aborted" });
+  assert.equal(t.host.inCall, false);
+  assert.equal(t.seen.filter((e) => e === "tool_execution_end:bash").length, 2);
+});
+
+/* ------------------------------------------------------------------------------------------ */
+/* the real extensions, through the adapters                                                    */
+
+/** A lane: the harness's extensions on a host, and `hook` as the CLI would call it. */
+async function lane(cli: "claude" | "agy", config: Record<string, unknown> = {}, extensions = [jobs, guard, supervise, mail]) {
+  const ws = tmp("lane-");
+  fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: ".", supervise: { keepFed: false, neverPark: { enabled: false } }, ...config }));
+  const stateDir = path.join(ws, ".loom-distro");
+  let wakes = 0;
+  const host = new AgentHost({ cwd: ws, stateDir, extensions: extensions as any, wake: () => (wakes++, true) });
+  await host.start();
+  const adapter = { claude, agy }[cli];
+  const transcript = path.join(ws, "transcript.jsonl");
+  const base = cli === "claude" ? { session_id: "s-1", transcript_path: transcript, cwd: ws, permission_mode: "default" } : { conversationId: "c-1", rootConversationId: "c-1", workspacePaths: [ws], transcriptPath: transcript, modelName: "gemini", cwd: ws };
+  const hook = (event: string, p: any = {}) => adapter.hook(host, event, { ...base, ...p }) as Promise<any>;
+  /** What each CLI sends for the same moment. */
+  const says = {
+    prompt: (text: string) => (cli === "claude" ? hook("UserPromptSubmit", { prompt: text }) : hook("PreInvocation", { invocationNum: 0, lastUserInput: text })),
+    next: () => (cli === "claude" ? hook("PostToolBatch", { tool_calls: [] }) : hook("PreInvocation", { invocationNum: 1, lastUserInput: "x" })),
+    bash: (id: string, command: string) => (cli === "claude" ? hook("PreToolUse", { tool_name: "Bash", tool_input: { command, description: "d" }, tool_use_id: id }) : hook("PreToolUse", { toolCall: { id, name: "run_command", args: { CommandLine: command, WaitMsBeforeAsync: 5000 } }, stepIdx: 2 })),
+    edit: (id: string, file: string) => (cli === "claude" ? hook("PreToolUse", { tool_name: "Edit", tool_input: { file_path: file, old_string: "a", new_string: "b" }, tool_use_id: id }) : hook("PreToolUse", { toolCall: { id, name: "edit_file", args: { Path: file, Target: "a", Replacement: "b" } } })),
+    stop: (text: string) => {
+      fs.writeFileSync(transcript, `${JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: text })}\n`);
+      return cli === "claude" ? hook("Stop", { stop_hook_active: false, last_assistant_message: text }) : hook("Stop", { executionNum: 0, terminationReason: "NO_TOOL_CALL", error: "", fullyIdle: true });
+    },
+  };
+  /** The text a hook's answer puts before the model. */
+  const told = (out: any): string => out?.hookSpecificOutput?.additionalContext ?? out?.injectSteps?.[0]?.userMessage ?? out?.reason ?? "";
+  const refused = (out: any): string => out?.hookSpecificOutput?.permissionDecisionReason ?? (out?.decision === "deny" ? out.reason : "");
+  return { ws, stateDir, host, hook, says, told, refused, wakes: () => wakes, events: () => readEvents(stateDir).map((e) => e.type) };
+}
+
+for (const cli of ["claude", "agy"] as const) {
+  test(`${cli}: loom-pi tell reaches a working lane at its next request, and wakes an idle one`, async () => {
+    mock.timers.enable({ apis: ["setInterval"] });
+    try {
+      const l = await lane(cli);
+      await l.says.prompt("start");
+      post(l.stateDir, "use the igpu", { when: "now" });
+      mock.timers.tick(3000);
+      await flush();
+      assert.match(l.told(await l.says.next()), /Message from the user .*use the igpu/);
+      await l.says.stop("ok");
+      assert.equal(l.wakes(), 0);
+      post(l.stateDir, "one more thing", { when: "next" });
+      mock.timers.tick(3000);
+      await flush();
+      assert.equal(l.wakes(), 1);
+      assert.match(l.told(await l.says.prompt(WAKE_LINE)), /one more thing/);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  test(`${cli}: the queue is continued when the lane stops, and a question to the user holds it`, async () => {
+    mock.timers.enable({ apis: ["setInterval"] });
+    try {
+      const l = await lane(cli);
+      addItem(l.stateDir, "speed up decode");
+      await l.says.prompt("start");
+      const out = await l.says.stop("I looked around.");
+      assert.equal(out.decision, cli === "claude" ? "block" : "continue");
+      assert.match(l.told(out), /q1/);
+      assert.equal((await l.host.callTool("c", "loom_ask_user", { question: "tiles of 64 or 128?" })).isError, false);
+      assert.deepEqual((await l.says.stop("Waiting.")) ?? {}, {}, "nothing continues a lane that asked");
+      assert.equal(l.host.running, false);
+      assert.ok(l.events().includes("question"));
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  test(`${cli}: the guard refuses what it refuses on pi: a long sleep, protected files`, async () => {
+    mock.timers.enable({ apis: ["setInterval"] });
+    try {
+      const l = await lane(cli, { protect: ["bench/golden*.json"] });
+      await l.says.prompt("start");
+      assert.match(l.refused(await l.says.bash("t1", "sleep 3600")), /sleep/);
+      assert.match(l.refused(await l.says.edit("t2", path.join(l.ws, "bench", "golden.json"))), /protected/);
+      assert.equal(l.refused(await l.says.bash("t3", "ls")), "");
+      assert.equal(l.refused(await l.says.edit("t4", path.join(l.ws, "kit", "a.py"))), "");
+    } finally {
+      mock.timers.reset();
+    }
+  });
+}
+
+test("mail reaches a lane by its role on any CLI, and loom_post answers", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  const root = tmp("mail-");
+  const env = { ...process.env };
+  Object.assign(process.env, { LOOM_MAIL_ROOT: root, LOOM_MAIL_ROLE: "kernels" });
+  try {
+    const l = await lane("claude");
+    await l.says.prompt("start");
+    send({ from: "system", to: "kernels", text: "the igpu is free", urgent: true }, root);
+    mock.timers.tick(10_000);
+    await flush();
+    assert.match(l.told(await l.says.next()), /Mail from system \(urgent\).*the igpu is free/);
+    send({ from: "kernels", to: "system", text: "seed" }, root); // system has a mailbox
+    const r = await l.host.callTool("p", "loom_post", { to: ["system"], kind: "fact", text: "taking it" });
+    assert.match(r.content[0].text, /posted to system/);
+    assert.ok(inbox("system", {}, root).some((m) => m.text === "[fact] taking it" && m.from === "kernels"));
+  } finally {
+    process.env = env;
+    mock.timers.reset();
+  }
+});
+
+test("the lane's prompt: the harness's sections, the hosted rules and the standing rules; again after a compaction", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const ws = tmp("lane-");
+    fs.mkdirSync(path.join(ws, ".loom-distro"), { recursive: true });
+    addRule(path.join(ws, ".loom-distro"), "seeded sweeps only", () => new Date(Date.now() - 60_000));
+    const host = new AgentHost({ cwd: ws, stateDir: path.join(ws, ".loom-distro"), extensions: [supervise as any] });
+    await host.start();
+    const p = await host.prompt(["# This lane's agent CLI"]);
+    assert.match(p, /^You are Neon/);
+    assert.match(p, /# This lane's agent CLI[\s\S]*<method>[\s\S]*<limits>[\s\S]*<standing_rules>[\s\S]*seeded sweeps only/);
+    await host.begun("go");
+    const out: any = await claude.hook(host, "SessionStart", { source: "compact", session_id: "s" });
+    assert.match(out.hookSpecificOutput.additionalContext, /Standing rules[\s\S]*seeded sweeps only/);
+    assert.equal(await claude.hook(host, "SessionStart", { source: "startup", session_id: "s" }), undefined);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("Claude Code's API error ends the run as an error; a permission prompt nobody answers is a question", async () => {
+  mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.parse("2026-12-24T12:00:00Z") });
+  try {
+    const l = await lane("claude", { supervise: { dialogAfterS: 30, transientBackoff: { enabled: false } } });
+    await l.says.prompt("start");
+    await l.says.bash("t1", "make");
+    await l.hook("PermissionRequest", { tool_name: "Bash", tool_input: { command: "make" } });
+    mock.timers.tick(33_000);
+    await flush();
+    assert.ok(readEvents(l.stateDir).some((e) => e.type === "question" && /permission dialog.*Bash: make/.test(e.text)));
+    await l.hook("StopFailure", { error: "server_error", error_details: "529", last_assistant_message: "API Error" });
+    assert.equal(l.host.running, false);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a subagent's tools are guarded, its turns are not the lane's", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const l = await lane("claude");
+    await l.says.prompt("start");
+    assert.match(l.refused(await l.hook("PreToolUse", { agent_id: "a1", tool_name: "Bash", tool_input: { command: "sleep 3600" }, tool_use_id: "s1" })), /sleep/);
+    assert.equal(await l.hook("Stop", { agent_id: "a1", last_assistant_message: "sub done" }), undefined);
+    assert.equal(l.host.running, true);
+    const g = await lane("agy");
+    await g.says.prompt("start");
+    assert.deepEqual(await g.hook("Stop", { conversationId: "sub", terminationReason: "NO_TOOL_CALL" }), {});
+    assert.equal(g.host.running, true);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("an interrupt is read from the transcript: neither CLI has a hook for it", () => {
+  const line = (o: unknown) => `${JSON.stringify(o)}\n`;
+  const said = line({ type: "assistant", message: { content: [{ type: "text", text: "working" }] } });
+  const esc = line({ type: "user", message: { content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] } });
+  assert.equal(claude.interrupted(`cut off"}\n${said}${esc}`), true);
+  assert.equal(claude.interrupted(`${esc}${said}`), false, "it went on");
+  assert.equal(claude.interrupted(""), false);
+  const step = (type: string, status: string, content = "") => line({ step_index: 2, source: "MODEL", type, status, content });
+  assert.equal(agy.interrupted(step("PLANNER_RESPONSE", "DONE") + step("GENERIC", "CANCELED")), true);
+  assert.equal(agy.interrupted(step("GENERIC", "CANCELED") + step("PLANNER_RESPONSE", "DONE", "hi")), false);
+  assert.equal(lastText(step("PLANNER_RESPONSE", "DONE", "first") + step("PLANNER_RESPONSE", "DONE", "BLOCKED: x") + step("GENERIC", "DONE", "tool")), "BLOCKED: x");
+});
+
+test("a harness tool's calls look the same from both CLIs, and a spilled result replaces the shell's", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const seen: any[] = [];
+    const ext = (pi: any) => {
+      pi.on("tool_call", (e: any) => void seen.push([e.toolName, e.input]));
+      pi.on("tool_result", (e: any) => (e.toolName === "bash" ? { content: [{ type: "text", text: "short" }] } : undefined));
+    };
+    const c = await lane("claude", {}, [ext as any]);
+    await c.hook("PreToolUse", { tool_name: "mcp__loom__loom_queue", tool_input: { action: "list" }, tool_use_id: "1" });
+    assert.deepEqual((await c.hook("PostToolUse", { tool_name: "Bash", tool_input: { command: "make" }, tool_response: { stdout: "long", stderr: "" }, tool_use_id: "2" })).hookSpecificOutput.updatedToolOutput, { stdout: "short", stderr: "", interrupted: false, isImage: false });
+    const a = await lane("agy", {}, [ext as any]);
+    await a.hook("PreToolUse", { toolCall: { id: "1", name: "call_mcp_tool", args: { ServerName: "loomhost_loom", ToolName: "loom_queue", Arguments: { action: "list" } } } });
+    assert.deepEqual(await a.hook("PostToolUse", { toolCall: { id: "2", name: "run_command", args: { CommandLine: "make" } }, result: "long", error: "" }), { overwriteResult: "short" });
+    assert.deepEqual(seen, [["loom_queue", { action: "list" }], ["loom_queue", { action: "list" }]]);
+  } finally {
+    mock.timers.reset();
+  }
+});

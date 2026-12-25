@@ -1,0 +1,62 @@
+// The agent host of one lane session on Claude Code or agy (lib/host/host.ts), started and supervised by the launcher
+// (lib/host/launch.ts): node agent-host.mjs WORKSPACE CLI SOCKET PROMPT_FILE. It writes the lane's prompt to PROMPT_FILE,
+// says {ready} on its IPC channel, and exits 75 when the harness asks for a reload: the launcher starts it again on the
+// new code. Its output is the log (STATE/host/host.log).
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { loadConfig } from "../lib/config.ts";
+import { agy } from "../lib/host/agy.ts";
+import { claude } from "../lib/host/claude.ts";
+import { AgentHost, WAKE_LINE } from "../lib/host/host.ts";
+import { RELOAD_EXIT, hostedExtensions, sessionFile } from "../lib/host/launch.ts";
+import { serveHost } from "../lib/host/server.ts";
+import { ping } from "../lib/mux.ts";
+
+const ROOT = path.resolve(import.meta.dirname, "..");
+const [workspace, cli, socket, promptFile] = process.argv.slice(2);
+const adapter = { claude, agy }[cli];
+if (!adapter) throw new Error(`agent-host: no adapter for ${cli}`);
+const log = (l) => console.error(`${new Date().toISOString()} ${l}`);
+process.on("uncaughtException", (e) => log(`uncaught: ${e?.stack ?? e}`));
+process.on("unhandledRejection", (e) => log(`unhandled: ${e?.stack ?? e}`));
+// The terminal's ctrl+c is the CLI's.
+process.on("SIGINT", () => {});
+
+const cfg = loadConfig(workspace);
+const extensions = [];
+for (const f of hostedExtensions(ROOT)) extensions.push((await import(path.join(ROOT, f))).default);
+
+const pane = process.env.HERDR_PANE_ID ?? process.env.TMUX_PANE;
+let server;
+/** Through the CLI's waiting hook, else a line typed into its input box (never over a draft or a dialog). */
+const wake = async () => {
+  if (server?.wake()) return true;
+  if (adapter.waits || !pane) return false;
+  const why = await ping(pane, WAKE_LINE);
+  if (why) log(`wake: ${why}`);
+  return !why;
+};
+let stopping = false;
+const stop = async (code) => {
+  if (stopping) return;
+  stopping = true;
+  clearInterval(timer);
+  await Promise.race([host.shutdown(), new Promise((r) => setTimeout(r, 3000))]);
+  await server?.close();
+  process.exit(code);
+};
+// The hook that settled the run gets its answer before the reload.
+const host = new AgentHost({ cwd: cfg.workspace, stateDir: cfg.stateDir, extensions, wake, log, onSession: (id) => fs.writeFileSync(sessionFile(cfg.stateDir), JSON.stringify({ cli, id })), onReload: () => void setTimeout(() => void stop(RELOAD_EXIT), 300) });
+const timer = setInterval(() => void server?.tick().catch((e) => log(`tick: ${e?.stack ?? e}`)), 2000);
+
+await host.start(process.env.LOOM_HOST_RESTARTED ? "reload" : "startup");
+const loomRules = cfg.prompt?.appendAgentsLoom === false ? [] : [fs.readFileSync(path.join(ROOT, "config", "AGENTS.loom.md"), "utf-8").trim()];
+fs.writeFileSync(promptFile, await host.prompt([...loomRules, fs.readFileSync(path.join(ROOT, "config", "AGENTS.hosted.md"), "utf-8").trim()]));
+server = await serveHost(host, adapter, socket, { log });
+process.on("SIGTERM", () => void stop(0));
+process.on("SIGHUP", () => void stop(0));
+process.on("message", (m) => m?.cliPid && server.setCliPid(m.cliPid));
+// The launcher is gone, and the session with it.
+process.on("disconnect", () => void stop(0));
+process.send?.({ ready: true });
+log(`ready: ${host.listTools().length} tools for ${cli} in ${cfg.workspace}`);

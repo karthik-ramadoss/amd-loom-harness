@@ -17,6 +17,7 @@ import { type GpuRefusal, registerGpuRefusals } from "./gpulock.ts";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_EXACT_KERNELS } from "./lint.ts";
 import { type LaneCfg, laneCfg } from "./laneisolation.ts";
+import { type AgentsCfg, agentsCfg } from "./host/agentscfg.ts";
 import { DEFAULT_DISMISS_RULES, type DismissCfg } from "./dialogs.ts";
 import { type AdmissionCfg, DEFAULT_ADMISSION } from "./admission.ts";
 
@@ -889,6 +890,12 @@ export interface LoomConfig {
    */
   claudeAgent: { autoCompactWindow: number };
   /**
+   * The agent CLI this workspace's lane runs on (docs/agents.md): cli "pi" (default), "claude" (Claude Code) or "agy"
+   * (Antigravity CLI), unless `loom-pi --cli` names one. claude and agy: { model, effort, args } for that CLI; a new lane
+   * without a model is refused, as with piModel.
+   */
+  agents: AgentsCfg;
+  /**
    * Keeping machine leases alive (`loom-pi lease keep`, lib/leases.ts; nothing configured: it does nothing). list: a
    * command printing the leases held, `MACHINE EXPIRES` per line (ISO time, UTC when it has no zone) or a JSON array of
    * {machine, expires}; listPattern: a regex with named groups machine and expires to read another format; extend: a
@@ -1327,6 +1334,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
     cost: { status: false, prices: {}, ...(raw.cost ?? {}) },
     gpuLocks: { enabled: false, share: false, maxWaitMin: 20, refuse: [], ...(raw.gpuLocks ?? {}) },
     claudeAgent: { autoCompactWindow: 200_000, ...(raw.claudeAgent ?? {}) },
+    agents: agentsCfg(raw.agents),
     leases: { marginMin: 45, extendHours: 2, machines: [], ...(raw.leases ?? {}) },
     cli: { machines: {}, waitChunkS: 600, lockTimeoutMin: 240, ...(raw.cli ?? {}), ...(raw.cli?.fetchDir ? { fetchDir: ex(raw.cli.fetchDir, stateDir) } : {}) },
     boxRun: { maxQueuedPerLane: 2, shortS: 180, deepPreflight: true, lookAhead: true, ...(raw.boxRun ?? {}), screen: { enabled: false, barPct: 0, slackPct: 1, ...(raw.boxRun?.screen ?? {}) }, fill: { enabled: false, idleMin: 2, items: [], ...(raw.boxRun?.fill ?? {}) } },

@@ -38,7 +38,7 @@ const deny = (reason: string) => ({ hookSpecificOutput: { hookEventName: "PreToo
 
 export const claude: Adapter = {
   waits: true,
-  promptsUnseen: false,
+  watchPane: false,
 
   async hook(host: AgentHost, event: string, p: any) {
     // A subagent's own tools go through the guard; its turns are not the lane's.

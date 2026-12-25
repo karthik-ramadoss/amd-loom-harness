@@ -53,7 +53,7 @@ export const lastText = (tail: string): string => String(jsonLines(tail).filter(
 
 export const agy: Adapter = {
   waits: false,
-  promptsUnseen: true,
+  watchPane: true,
 
   async hook(host: AgentHost, event: string, p: any) {
     // A subagent's own tools go through the guard; its turns are not the lane's.

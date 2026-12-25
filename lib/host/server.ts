@@ -10,6 +10,7 @@
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
+import type { AgentState } from "../mux.ts";
 import type { Adapter } from "./adapter.ts";
 import { SERVER } from "./adapter.ts";
 import { tailOf } from "./agy.ts";
@@ -17,8 +18,8 @@ import { type AgentHost, WAKE_LINE } from "./host.ts";
 
 /** Quiet this long in a run, the transcript is read for an interrupt. */
 const QUIET_MS = 4000;
-/** A tool call quiet this long may be waiting for a permission; its pane is looked at this often. */
-const PROMPT_MS = 10_000;
+/** A run quiet this long may wait for a permission, or have ended unseen: its pane is looked at this often. */
+const LOOK_MS = 10_000;
 
 export interface HostServer {
   /** Wake the idle agent through its waiting hook; false when none waits. */
@@ -78,11 +79,12 @@ export async function mcpAnswer(host: AgentHost, m: any, running: Map<unknown, A
   return { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `no method ${m.method}` } };
 }
 
-export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: { log?: (l: string) => void; blocked?: () => Promise<boolean>; now?: () => number } = {}): Promise<HostServer> {
+export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: { log?: (l: string) => void; look?: () => Promise<AgentState>; now?: () => number } = {}): Promise<HostServer> {
   let waiter: net.Socket | undefined;
   let transcript: string | undefined;
   let cliPid: number | undefined;
   let lookedAt = 0;
+  let idleLooks = 0;
   const now = o.now ?? Date.now;
   const open = new Set<net.Socket>();
   // One hook at a time, in the order they came: a Stop must not overtake the last tool's end.
@@ -100,6 +102,7 @@ export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: 
       const foreign = cliPid !== undefined && Array.isArray(m.pids) && m.pids.length > 0 && m.pids[0] !== cliPid;
       if (foreign) out = undefined;
       else {
+        idleLooks = 0;
         transcript = adapter.transcript(m.payload ?? {}) ?? transcript;
         out = await inOrder(() => adapter.hook(host, m.hook, m.payload ?? {}));
       }
@@ -138,9 +141,13 @@ export function serveHost(host: AgentHost, adapter: Adapter, socket: string, o: 
     },
     tick: async () => {
       if (host.running && transcript && host.quietMs() >= QUIET_MS && adapter.interrupted(tailOf(transcript))) await inOrder(() => host.ended({ stopReason: "aborted" }));
-      if (adapter.promptsUnseen && o.blocked && host.running && host.inCall && host.quietMs() >= PROMPT_MS && now() - lookedAt >= PROMPT_MS) {
+      if (adapter.watchPane && o.look && host.running && host.quietMs() >= LOOK_MS && now() - lookedAt >= LOOK_MS) {
         lookedAt = now();
-        if (await o.blocked().catch(() => false)) await inOrder(() => host.dialog("a tool call (loom-pi pane read shows it)"));
+        const state = await o.look().catch(() => "unknown");
+        if (state === "blocked") await inOrder(() => host.dialog("a tool call (loom-pi pane read shows it)"));
+        idleLooks = state === "idle" || state === "done" ? idleLooks + 1 : 0;
+        // An empty input box twice in a row, and no hook between: the run is over.
+        if (idleLooks >= 2) await inOrder(() => host.ended({ stopReason: "aborted" }));
       }
       await host.tick();
     },

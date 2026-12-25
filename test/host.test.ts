@@ -347,14 +347,15 @@ test("a harness tool's calls look the same from both CLIs, and a spilled result 
   }
 });
 
-test("agy's permission prompt has no hook: a quiet tool call's pane is looked at, and an interrupt is found on the tick", async () => {
+test("agy's permission prompt and a declined one have no hook: a quiet run's pane is looked at; an interrupt is in the transcript", async () => {
   let now = 1_000_000;
   let looks = 0;
+  let state: "blocked" | "idle" | "working" = "blocked";
   const t = await toy({ now: () => now });
   t.pi().on("ui_prompt_start", (e: any) => void t.seen.push(`prompt:${e.kind}`));
   t.pi().on("ui_prompt_end", () => void t.seen.push("prompt-end"));
   const file = path.join(t.dir, "transcript.jsonl");
-  const s = await serveHost(t.host, agy, path.join(t.dir, "h.sock"), { now: () => now, blocked: async () => (looks++, true) });
+  const s = await serveHost(t.host, agy, path.join(t.dir, "h.sock"), { now: () => now, look: async () => (looks++, state) });
   try {
     const call = { toolCall: { id: "1", name: "run_command", args: { CommandLine: "make" } }, conversationId: "c", transcriptPath: file };
     const { connect } = await import("node:net");
@@ -377,6 +378,16 @@ test("agy's permission prompt has no hook: a quiet tool call's pane is looked at
     assert.ok(t.seen.includes("prompt:permission"));
     await send("PostToolUse", { ...call, result: "ok" }, [100]);
     assert.equal(t.seen.at(-2), "prompt-end");
+    // Declined: agy goes back to its input box and says nothing.
+    state = "idle";
+    now += 10_000;
+    await s.tick();
+    assert.equal(t.host.running, true, "one look may fall between two steps");
+    now += 10_000;
+    await s.tick();
+    assert.equal(t.host.running, false);
+    state = "working";
+    await send("PreInvocation", { invocationNum: 0, lastUserInput: "again", conversationId: "c", transcriptPath: file }, [100]);
     fs.writeFileSync(file, `${JSON.stringify({ type: "GENERIC", status: "CANCELED" })}\n`);
     now += 5000;
     await s.tick();

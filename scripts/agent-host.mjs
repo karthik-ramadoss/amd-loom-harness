@@ -52,7 +52,7 @@ const timer = setInterval(() => void server?.tick().catch((e) => log(`tick: ${e?
 await host.start(process.env.LOOM_HOST_RESTARTED ? "reload" : "startup");
 const loomRules = cfg.prompt?.appendAgentsLoom === false ? [] : [fs.readFileSync(path.join(ROOT, "config", "AGENTS.loom.md"), "utf-8").trim()];
 fs.writeFileSync(promptFile, await host.prompt([...loomRules, fs.readFileSync(path.join(ROOT, "config", "AGENTS.hosted.md"), "utf-8").trim()]));
-server = await serveHost(host, adapter, socket, { log, ...(pane ? { blocked: async () => (await paneStatus(pane)).state === "blocked" } : {}) });
+server = await serveHost(host, adapter, socket, { log, ...(pane ? { look: async () => (await paneStatus(pane)).state } : {}) });
 process.on("SIGTERM", () => void stop(0));
 process.on("SIGHUP", () => void stop(0));
 process.on("message", (m) => m?.cliPid && server.setCliPid(m.cliPid));

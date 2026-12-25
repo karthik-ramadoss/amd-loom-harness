@@ -19,7 +19,7 @@ loom-pi pane new helper DIR --kind agy         # plain agy without the harness, 
 ```
 
 `cli` is what this workspace's lane runs on when `--cli` does not say. `model`, `effort` and `args` go to that CLI unless
-the command line gives its own after `--`. `pane new` refuses a lane without a model, as it does for `piModel`. Put flags
+the command line gives its own after `--` (`agy models` lists the names agy takes). `pane new` refuses a lane without a model, as it does for `piModel`. Put flags
 that must last in `args`: `loom-pi resume` starts a closed lane again with its model and `args`, not with what was typed
 after `--`.
 

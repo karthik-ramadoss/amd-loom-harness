@@ -64,8 +64,8 @@ usage:
   loom-pi pane new NAME [DIR] [--cli pi|claude|agy] [--herdr-workspace LABEL] [--kind loom-pi|claude|agy [--compact-window N] [--state FILE]...] [-- ARGS]
                               start loom-pi DIR (a lane, on --cli; or with --kind claude or agy, that CLI in DIR
                               without the harness, e.g. the project's overseer; ARGS go to it) as a herdr agent
-                              named NAME, in a tab NAME of the caller's herdr workspace (else LABEL; outside herdr, DIR's parent folder name); pi gets piModel
-                              and thinking from DIR's loom-distro.json unless ARGS give them, and is refused with no
+                              named NAME, in a tab NAME of the caller's herdr workspace (else LABEL; outside herdr,
+                              DIR's parent folder name); pi gets piModel and thinking from DIR's loom-distro.json unless ARGS give them, and is refused with no
                               model; the folder is trusted first; the agent is recorded for list/relaunch/restore;
                               Claude gets CLAUDE_CODE_AUTO_COMPACT_WINDOW (--compact-window, else DIR's
                               claudeAgent.autoCompactWindow, else 200000; 0: unset) and with --state

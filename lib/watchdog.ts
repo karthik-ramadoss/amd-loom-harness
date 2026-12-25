@@ -13,8 +13,10 @@ import * as path from "node:path";
 
 export interface RegisteredAgent {
   name: string;
-  /** "loom-pi" (a lane) or "claude" (an overseer). */
+  /** "loom-pi" (a lane), or "claude" or "agy" (an overseer, a plain session). */
   kind: string;
+  /** A lane's CLI when it is not pi (lib/agents.ts). */
+  cli?: string;
   /** The project: herdr workspace label, mail project, and `<project>-overseer` for alerts. */
   project: string;
   dir: string;
@@ -33,7 +35,7 @@ export function readRegistry(file: string): RegisteredAgent[] {
   const list: any[] = Array.isArray(raw) ? raw : Array.isArray(raw?.agents) ? raw.agents : raw && typeof raw === "object" ? Object.entries(raw).map(([name, v]: [string, any]) => ({ name, ...v })) : [];
   return list
     .filter((a) => a && typeof a.name === "string" && typeof a.dir === "string")
-    .map((a) => ({ name: a.name, kind: String(a.kind ?? "loom-pi"), project: String(a.project ?? a.label ?? path.basename(path.dirname(a.dir))), dir: a.dir, args: Array.isArray(a.args) ? a.args.map(String) : [] }));
+    .map((a) => ({ name: a.name, kind: String(a.kind ?? "loom-pi"), ...(a.cli ? { cli: String(a.cli) } : {}), project: String(a.project ?? a.label ?? path.basename(path.dirname(a.dir))), dir: a.dir, args: Array.isArray(a.args) ? a.args.map(String) : [] }));
 }
 
 /** What herdr shows: its detected agents and its panes (agent field only where an agent runs). */

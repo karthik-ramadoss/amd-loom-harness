@@ -409,5 +409,5 @@ export async function resumeRun(cfg: LoomConfig, d: ResumeDeps, opts: { skipChec
   writePause(cfg.stateDir, { ...rec, phase: "resuming", resumeMessage: message });
   if (queued(cfg.stateDir).length && !running(cfg.stateDir).length) d.startRunner();
   const relaunch = !sessionAlive(cfg.stateDir, now.getTime(), cfg.workspace);
-  return { text: `${message}\n\n${relaunch ? "No session is running here: starting pi again with --continue." : "The running session picks this up within seconds."}${inFlight(cfg.stateDir).length ? `\nTrials in the queue: ${inFlight(cfg.stateDir).map((i) => i.frozen.trial).join(", ")}.` : ""}`, relaunch, resumed: true };
+  return { text: `${message}\n\n${relaunch ? "No session is running here: starting the agent again with --continue." : "The running session picks this up within seconds."}${inFlight(cfg.stateDir).length ? `\nTrials in the queue: ${inFlight(cfg.stateDir).map((i) => i.frozen.trial).join(", ")}.` : ""}`, relaunch, resumed: true };
 }

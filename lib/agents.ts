@@ -10,12 +10,16 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentCli } from "./host/agentscfg.ts";
 
-export type AgentKind = "loom-pi" | "claude";
+/** "loom-pi": a harness lane, on any CLI (AgentEntry.cli). "claude" and "agy": that CLI without the harness. */
+export type AgentKind = "loom-pi" | "claude" | "agy";
 
 export interface AgentEntry {
   name: string;
   kind: AgentKind;
+  /** A lane's CLI when it is not pi (docs/agents.md). */
+  cli?: AgentCli;
   /** The herdr workspace label (the project: qwen4, ds41dual), last seen or launched into. */
   project: string;
   dir: string;
@@ -81,8 +85,8 @@ export function forgetAgent(file: string, name: string): boolean {
   return rest.length !== all.length;
 }
 
-/** herdr's agent kind for a registry kind (loom-pi runs pi). */
-export const herdrKind = (k: AgentKind): string => (k === "loom-pi" ? "pi" : "claude");
+/** herdr's agent kind for a recorded agent: its CLI (a lane runs pi unless it says otherwise). */
+export const herdrKind = (e: Pick<AgentEntry, "kind" | "cli">): string => (e.kind === "loom-pi" ? (e.cli ?? "pi") : e.kind);
 
 const label = (v: HerdrView, workspaceId?: string) => v.workspaces.find((w) => w.workspace_id === workspaceId)?.label;
 
@@ -115,7 +119,7 @@ export interface AgentRow {
 /** One row per live agent (named or not) and per recorded agent that is not live; PROJECT filters by workspace label. */
 export function agentRows(entries: AgentEntry[], v: HerdrView, project?: string): AgentRow[] {
   const rows: AgentRow[] = v.agents.map((a) => ({ name: a.name || "(unnamed)", project: label(v, a.workspace_id) ?? a.workspace_id ?? "?", pane: a.pane_id, state: a.agent_status ?? "unknown", cwd: a.cwd ?? "", kind: a.agent ?? "?" }));
-  for (const e of entries) if (!v.agents.some((a) => a.name === e.name)) rows.push({ name: e.name, project: e.project, pane: "-", state: "gone", cwd: e.dir, kind: herdrKind(e.kind) });
+  for (const e of entries) if (!v.agents.some((a) => a.name === e.name)) rows.push({ name: e.name, project: e.project, pane: "-", state: "gone", cwd: e.dir, kind: herdrKind(e) });
   return rows.filter((r) => !project || r.project === project).sort((a, b) => a.project.localeCompare(b.project) || a.name.localeCompare(b.name));
 }
 
@@ -129,7 +133,7 @@ export type RelaunchPlan = { action: "live"; pane: string } | { action: "adopt";
 export function relaunchPlan(e: AgentEntry, v: HerdrView): RelaunchPlan {
   const named = v.agents.find((a) => a.name === e.name);
   if (named) return { action: "live", pane: named.pane_id };
-  let hit = v.agents.filter((a) => !a.name && a.agent === herdrKind(e.kind) && a.cwd && path.resolve(a.cwd) === path.resolve(e.dir));
+  let hit = v.agents.filter((a) => !a.name && a.agent === herdrKind(e) && a.cwd && path.resolve(a.cwd) === path.resolve(e.dir));
   if (hit.length > 1) {
     const byTab = hit.filter((a) => v.tabs.find((t) => t.tab_id === a.tab_id)?.label === e.name);
     if (byTab.length) hit = byTab;
@@ -138,7 +142,7 @@ export function relaunchPlan(e: AgentEntry, v: HerdrView): RelaunchPlan {
   return hit.length ? { action: "ambiguous", panes: hit.map((a) => a.pane_id) } : { action: "start" };
 }
 
-const SESSION_FLAGS = new Set(["--session-id", "--resume", "-r", "--session", "--fork"]);
+const SESSION_FLAGS = new Set(["--session-id", "--resume", "-r", "--session", "--fork", "--conversation"]);
 
 /** The arguments for starting a recorded agent again: its own, less any session flags, plus a resume when asked. */
 export function relaunchArgs(e: AgentEntry, resume: boolean): string[] {
@@ -150,8 +154,9 @@ export function relaunchArgs(e: AgentEntry, resume: boolean): string[] {
     else args.push(a);
   }
   if (!resume) return args;
-  // pi lanes each have their own folder: its latest session there is the one. Claude overseers share ~/Projects/loom,
-  // so a Claude agent resumes by id when it is known.
-  if (e.kind === "claude" && e.sessionId) return ["--resume", e.sessionId, ...args];
+  // Lanes each have their own folder: the latest session there is the one (a lane on Claude Code or agy resumes the one
+  // its host saw, lib/host/launch.ts). Claude overseers share ~/Projects/loom, so a plain agent resumes by id when it is
+  // known; both CLIs take --resume ID.
+  if (e.kind !== "loom-pi" && e.sessionId) return ["--resume", e.sessionId, ...args];
   return [...args, "--continue"];
 }

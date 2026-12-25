@@ -16,6 +16,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { type AgentCli, type AgentsCfg, has, noModel } from "./host/agentscfg.ts";
 
 /** Runs `herdr ARGS` and returns its parsed `result`; throws with herdr's message otherwise. */
 export type Herdr = (args: string[]) => any;
@@ -54,7 +55,7 @@ export function ensureTrusted(trustFile: string, dir: string): boolean {
 
 /**
  * Trust `dir` for Claude Code (~/.claude.json projects[dir].hasTrustDialogAccepted, as Claude records the dialog's
- * answer) unless it or a folder above it is trusted. Only an existing file is changed (no file: Claude has not been set
+ * answer) unless it or a folder above it, up to its repository's root, is trusted. Only an existing file is changed (no file: Claude has not been set
  * up, and its first run asks more than trust), written whole through a rename. Returns whether it wrote.
  */
 export function ensureClaudeTrusted(claudeJson: string, dir: string): boolean {
@@ -68,7 +69,8 @@ export function ensureClaudeTrusted(claudeJson: string, dir: string): boolean {
   for (let d = path.resolve(dir); ; d = path.dirname(d)) {
     // false is Claude's default for a folder it has seen, not a refusal: a refused dialog exits Claude unrecorded.
     if (projects[d]?.hasTrustDialogAccepted === true) return false;
-    if (path.dirname(d) === d) break;
+    // Trust above a repository does not reach into it: a lane's own clone under a trusted folder still asked (2.1.308).
+    if (path.dirname(d) === d || fs.existsSync(path.join(d, ".git"))) break;
   }
   projects[path.resolve(dir)] = { ...(projects[path.resolve(dir)] ?? {}), hasTrustDialogAccepted: true };
   const tmp = `${claudeJson}.loom-${process.pid}`;
@@ -77,16 +79,34 @@ export function ensureClaudeTrusted(claudeJson: string, dir: string): boolean {
   return true;
 }
 
+/** agy's session-only settings (--settings) that trust `dir`: agy asks per folder, and a folder above it does not count. */
+export function agyTrust(settingsFile: string, dir: string): string {
+  let trusted: string[] = [];
+  try {
+    trusted = JSON.parse(fs.readFileSync(settingsFile, "utf-8")).trustedWorkspaces ?? [];
+  } catch {
+    // no settings yet
+  }
+  return JSON.stringify({ trustedWorkspaces: [...new Set([...trusted, path.resolve(dir)])] });
+}
+
 const flagIn = (args: string[], ...flags: string[]) => args.some((a) => flags.includes(a) || flags.some((f) => f.startsWith("--") && a.startsWith(`${f}=`)));
 
 /**
  * The arguments a new agent starts with. pi: `--model piModel` and `--thinking thinking` from the workspace's
  * loom-distro.json unless given; throws when no model is given or configured (pi would start on its global default).
  * Claude: a fresh `--session-id` unless a session is named, so relaunch --resume finds this session even when several
- * overseers share a folder.
+ * overseers share a folder. A lane on Claude Code or agy (`cli`): as given, the launcher adds its configured model;
+ * throws when there is none. Plain agy: its folder trusted for this session.
  */
-export function agentArgs(o: { kind: "loom-pi" | "claude"; args?: string[]; piModel?: string; thinking?: string; dir: string; uuid?: () => string }): { args: string[]; sessionId?: string } {
+export function agentArgs(o: { kind: "loom-pi" | "claude" | "agy"; cli?: AgentCli; agents?: AgentsCfg; args?: string[]; piModel?: string; thinking?: string; dir: string; agySettings?: string; uuid?: () => string }): { args: string[]; sessionId?: string } {
   const args = [...(o.args ?? [])];
+  if (o.kind === "agy") return { args: o.agySettings && !has(args, "--settings") ? ["--settings", agyTrust(o.agySettings, o.dir), ...args] : args };
+  if (o.kind === "loom-pi" && o.cli && o.cli !== "pi") {
+    const why = o.agents && noModel(o.cli, o.agents, args, o.dir);
+    if (why) throw new Error(why);
+    return { args };
+  }
   if (o.kind === "claude") {
     if (flagIn(args, "--session-id", "--resume", "-r", "--continue", "-c")) return { args };
     const sessionId = (o.uuid ?? randomUUID)();
@@ -107,10 +127,11 @@ const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /**
  * Open the tab and start the agent; returns its pane id. kind "loom-pi" (default): `loomPi DIR -- piArgs`, named once
- * herdr sees it (nameAgent). kind "claude": herdr starts Claude Code in the tab with `piArgs` as its arguments and
- * names it itself (`herdr agent start --kind claude`), e.g. a project's overseer beside its agents.
+ * herdr sees it (nameAgent), with `--cli` when one is given. kind "claude" or "agy": herdr starts that CLI in the tab with
+ * `piArgs` as its arguments and names it itself (`herdr agent start --kind claude`), e.g. a project's overseer beside its
+ * agents.
  */
-export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude"; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
+export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy"; cli?: AgentCli; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
   const herdr = o.herdr ?? herdrCli;
   // herdr's own rule for agent names (herdr --skill): lowercase, unique among live agents.
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(o.name)) throw new Error(`agent name must match [a-z][a-z0-9_-]{0,31} (herdr's rule): ${o.name}`);
@@ -133,11 +154,11 @@ export function startInHerdr(o: { name: string; dir: string; label: string; work
     workspace = r.workspace.workspace_id;
     herdr(["tab", "rename", r.tab.tab_id, o.name]);
   }
-  if (o.kind === "claude") {
-    herdr(["agent", "start", o.name, "--kind", "claude", "--pane", pane, "--timeout", "120000", ...(o.piArgs?.length ? ["--", ...o.piArgs] : [])]);
+  if (o.kind && o.kind !== "loom-pi") {
+    herdr(["agent", "start", o.name, "--kind", o.kind, "--pane", pane, "--timeout", "120000", ...(o.piArgs?.length ? ["--", ...o.piArgs] : [])]);
     return { pane, workspace, label, created: !ws, named: true };
   }
-  const cmd = [sq(o.loomPi), sq(o.dir), ...(o.piArgs?.length ? ["--", ...o.piArgs.map(sq)] : [])].join(" ");
+  const cmd = [sq(o.loomPi), sq(o.dir), ...(o.cli ? ["--cli", o.cli] : []), ...(o.piArgs?.length ? ["--", ...o.piArgs.map(sq)] : [])].join(" ");
   herdr(["pane", "run", pane, cmd]);
   return { pane, workspace, label, created: !ws, named: false };
 }

@@ -62,8 +62,8 @@ async function defaultDeps() {
     /** Start the lane again: in its open pane, else a new tab in its project's herdr workspace; then name it. */
     restart: async (agent, pane) => {
       const piArgs = restartArgs(agent);
-      if (pane) herdrCli(["pane", "run", pane, [sq(loomPi), sq(agent.dir), "--", ...piArgs.map(sq)].join(" ")]);
-      else pane = startInHerdr({ name: agent.name, dir: agent.dir, label: agent.project, loomPi, piArgs }).pane;
+      if (pane) herdrCli(["pane", "run", pane, [sq(loomPi), sq(agent.dir), ...(agent.cli ? ["--cli", agent.cli] : []), "--", ...piArgs.map(sq)].join(" ")]);
+      else pane = startInHerdr({ name: agent.name, dir: agent.dir, label: agent.project, loomPi, piArgs, cli: agent.cli }).pane;
       return nameAgent({ pane, name: agent.name });
     },
     now: () => new Date(),

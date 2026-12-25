@@ -29,12 +29,15 @@ for (const f of hostedExtensions(ROOT)) extensions.push((await import(path.join(
 
 const pane = process.env.HERDR_PANE_ID ?? process.env.TMUX_PANE;
 let server;
+let lastWhy;
 /** Through the CLI's waiting hook, else a line typed into its input box (never over a draft or a dialog). */
 const wake = async () => {
   if (server?.wake()) return true;
   if (adapter.waits || !pane) return false;
   const why = await ping(pane, WAKE_LINE);
-  if (why) log(`wake: ${why}`);
+  // Tried again every few seconds: said once.
+  if (why && why !== lastWhy) log(`wake: ${why}`);
+  lastWhy = why;
   return !why;
 };
 let stopping = false;
@@ -48,6 +51,8 @@ const stop = async (code) => {
 };
 // The hook that settled the run gets its answer before the reload.
 const host = new AgentHost({ cwd: cfg.workspace, stateDir: cfg.stateDir, extensions, wake, log, onSession: (id) => fs.writeFileSync(sessionFile(cfg.stateDir), JSON.stringify({ cli, id })), onReload: () => void setTimeout(() => void stop(RELOAD_EXIT), 300) });
+// agy's opening turn (lib/host/agy.ts OPENING): its end lets the waiting messages through.
+if (process.env.LOOM_HOST_OPENING && !process.env.LOOM_HOST_RESTARTED) host.holdWakes(60_000);
 const timer = setInterval(() => void server?.tick().catch((e) => log(`tick: ${e?.stack ?? e}`)), 2000);
 
 await host.start(process.env.LOOM_HOST_RESTARTED ? "reload" : "startup");

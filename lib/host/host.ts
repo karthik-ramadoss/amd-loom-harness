@@ -246,6 +246,12 @@ export class AgentHost {
     }
   }
 
+  /** No wake for `ms` (0: at once again): the input is somebody else's for now. */
+  holdWakes(ms: number): void {
+    this.holdUntil = this.now() + ms;
+    this.wokenAt = 0;
+  }
+
   /** The current tool calls are done and the model is asked again: returns the steers for it. */
   async nextRequest(): Promise<string | undefined> {
     await this.alive();

@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SERVER } from "./adapter.ts";
 import { type AgentsCfg, has, withDefaults } from "./agentscfg.ts";
-import { AGY_SERVER, PLUGIN } from "./agy.ts";
+import { AGY_SERVER, OPENING, PLUGIN } from "./agy.ts";
 
 /** The host's exit code that asks to be started again on the code now on disk. */
 export const RELOAD_EXIT = 75;
@@ -145,6 +145,7 @@ export function hostedPlan(o: HostedInput): HostedPlan {
   const hook = (event: string) => ({ type: "command", command: run("hook", "agy", event), timeout: 120 });
   const flat = (event: string) => [hook(event)];
   const perTool = (event: string) => [{ matcher: "*", hooks: [hook(event)] }];
+  const opens = !["-p", "--print", "--prompt", "-i", "--prompt-interactive"].some((f) => has(args, f));
   const s = o.agySettings ?? {};
   const settings = {
     // A person who opens the lane's pane sees what it thinks, live and in full (/thinking on; "medium" folds thoughts and
@@ -157,8 +158,8 @@ export function hostedPlan(o: HostedInput): HostedPlan {
   return {
     cmd: o.bin,
     // --no-server: the hooks and the MCP server must run in this session's environment, not in a shared server's.
-    args: ["--no-server", ...(has(args, "--settings") ? [] : ["--settings", JSON.stringify(settings)]), ...args],
-    env: { LOOM_HOST_SOCKET: socket },
+    args: ["--no-server", ...(has(args, "--settings") ? [] : ["--settings", JSON.stringify(settings)]), ...(opens ? ["-i", OPENING] : []), ...args],
+    env: { LOOM_HOST_SOCKET: socket, ...(opens ? { LOOM_HOST_OPENING: "1" } : {}) },
     files: {
       [path.join(dir, "plugin.json")]: json({ name: PLUGIN }),
       [path.join(dir, "hooks.json")]: json({ loom: { PreInvocation: flat("PreInvocation"), Stop: flat("Stop"), PreToolUse: perTool("PreToolUse"), PostToolUse: perTool("PostToolUse") } }),
@@ -206,7 +207,7 @@ export async function runHosted(p: HostedPlan, o: { root: string; workspace: str
   const startHost = (restarted: boolean) =>
     new Promise<void>((resolve, reject) => {
       const fd = fs.openSync(log, "a");
-      host = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(o.root, "scripts", "agent-host.mjs"), o.workspace, o.cli, p.socket, p.promptFile], { cwd: o.workspace, env: { ...o.env, LOOM_HOSTED: "1", ...(restarted ? { LOOM_HOST_RESTARTED: "1" } : {}) }, stdio: ["ignore", fd, fd, "ipc"] });
+      host = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(o.root, "scripts", "agent-host.mjs"), o.workspace, o.cli, p.socket, p.promptFile], { cwd: o.workspace, env: { ...o.env, ...p.env, LOOM_HOSTED: "1", ...(restarted ? { LOOM_HOST_RESTARTED: "1" } : {}) }, stdio: ["ignore", fd, fd, "ipc"] });
       fs.closeSync(fd);
       host.on("message", (m: any) => {
         if (!m?.ready) return;

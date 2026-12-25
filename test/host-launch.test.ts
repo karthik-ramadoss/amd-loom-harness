@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { resolveConfig } from "../lib/config.ts";
 import { agentsCfg } from "../lib/host/agentscfg.ts";
+import { OPENING } from "../lib/host/agy.ts";
 import { hostSocket, hostedExtensions, hostedPlan, resumeArgs, sessionFile, unseenByAgy, writeHosted } from "../lib/host/launch.ts";
 import { parseArgs, plan, resolveCli } from "../scripts/launch.mjs";
 import { tmp } from "./helpers.ts";
@@ -48,7 +49,9 @@ test("agy: a plugin in the lane's folder, and the user's trust and permissions w
   const p = planFor("agy", { agySettings: { model: "x", trustedWorkspaces: ["/w"], permissions: { allow: ["command(git status)"], deny: ["command(rm)"] } } });
   assert.deepEqual(p.args.slice(0, 2), ["--no-server", "--settings"]);
   assert.deepEqual(JSON.parse(p.args[2]), { showThinking: true, verbosity: "high", trustedWorkspaces: ["/w", "/w/lane"], permissions: { allow: ["command(git status)", "mcp(loomhost_loom/*)"], deny: ["command(rm)"] } });
-  assert.deepEqual(p.args.slice(3), ["--model", "agy-model-name"]);
+  assert.deepEqual(p.args.slice(3), ["-i", OPENING, "--model", "agy-model-name"]);
+  assert.equal(p.env.LOOM_HOST_OPENING, "1");
+  assert.ok(!planFor("agy", { args: ["-p", "hi"] }).args.includes(OPENING), "a one-shot run waits for the tools itself");
   const own = JSON.parse(planFor("agy", { agySettings: { showThinking: false, verbosity: "low" } }).args[2]);
   assert.deepEqual([own.showThinking, own.verbosity], [false, "low"], "the user's own choice");
   const dir = "/w/lane/.agents/plugins/loomhost";

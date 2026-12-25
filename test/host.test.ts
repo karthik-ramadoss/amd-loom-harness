@@ -14,7 +14,7 @@ import jobs from "../extensions/jobs.ts";
 import mail from "../extensions/mail.ts";
 import supervise from "../extensions/supervise.ts";
 import { readEvents } from "../lib/events.ts";
-import { agy, lastText } from "../lib/host/agy.ts";
+import { OPENING, agy, lastText } from "../lib/host/agy.ts";
 import { claude } from "../lib/host/claude.ts";
 import { AgentHost, WAKE_LINE } from "../lib/host/host.ts";
 import { isForeign, serveHost } from "../lib/host/server.ts";
@@ -405,4 +405,20 @@ test("whose hook: the lane's CLI, started directly or by a wrapper; not another 
   assert.equal(isForeign([p(9), p(8, true), p(7), p(6, true), p(5), p(1)], 5), true, "started from the lane's own shell");
   assert.equal(isForeign([p(9), p(8, true), p(1)], 5), true, "opened by hand elsewhere with this lane's environment");
   assert.equal(isForeign([], 5), false, "no /proc to read");
+});
+
+test("agy's opening turn is not the lane's: messages wait for its end, then the first real turn gets them", async () => {
+  let now = 1_000_000;
+  let woken = 0;
+  const t = await toy({ now: () => now, wake: () => (woken++, true) });
+  t.host.holdWakes(60_000);
+  t.msg("your handoff: ...", "followUp");
+  assert.deepEqual(await agy.hook(t.host, "PreInvocation", { invocationNum: 0, lastUserInput: OPENING }), {});
+  assert.equal(woken, 0);
+  assert.deepEqual(await agy.hook(t.host, "Stop", { terminationReason: "NO_TOOL_CALL", lastUserInput: OPENING }), {});
+  assert.deepEqual([t.host.running, t.seen.includes("agent_start"), t.seen.includes("agent_settled")], [false, false, false]);
+  now += 1500;
+  await t.host.tick();
+  assert.equal(woken, 1);
+  assert.deepEqual(await agy.hook(t.host, "PreInvocation", { invocationNum: 0, lastUserInput: WAKE_LINE }), { injectSteps: [{ userMessage: "your handoff: ..." }] });
 });

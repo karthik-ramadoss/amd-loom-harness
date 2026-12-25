@@ -69,6 +69,9 @@ What each CLI is given:
   agy looks for AGENTS.md and skills only up to the lane's git repository; the plugin brings those from further up
   (`AGENTS.md` or `CLAUDE.md` of the folders above, and `skillsDir`), which pi and Claude Code read themselves.
 
+agy starts its MCP servers with the first message of a session, and that turn has none of their tools. So an agy lane
+opens with a short turn of its own ("reply READY"), and messages wait for its end.
+
 The host restarts on `loom-pi reload` (the new code) and after a crash (an `incident` event). Its log is
 `STATE/host/host.log`; `loom-pi DIR --cli X --dry-run` prints what would run.
 

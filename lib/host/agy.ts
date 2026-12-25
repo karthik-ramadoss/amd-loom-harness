@@ -3,7 +3,8 @@
  * MCP server and the lane's prompt are a plugin in the workspace (.agents/plugins/loomhost, lib/host/launch.ts).
  *
  * Checked against 1.6.4: PreInvocation's injectSteps reach the model before its next request, a Stop answered "continue"
- * goes on, and `{}` leaves agy's own permission prompt in place. It has no hook for an interrupt (Esc), a permission
+ * goes on, and `{}` leaves agy's own permission prompt in place. It starts its MCP servers with the first message, and that
+ * turn has none of their tools, however long its hooks take; so a lane opens with a turn of its own (OPENING). It has no hook for an interrupt (Esc), a permission
  * prompt or a compaction, and nothing outside its input box wakes it.
  */
 
@@ -14,6 +15,9 @@ import type { AgentHost } from "./host.ts";
 /** The workspace plugin's folder name; agy calls its MCP server `<plugin>_<server>`. */
 export const PLUGIN = "loomhost";
 export const AGY_SERVER = `${PLUGIN}_${SERVER}`;
+
+/** The first message of a session, given with agy's -i: the harness's tools are there from the next turn on. */
+export const OPENING = "[loom] This lane is starting. Reply READY and nothing else; your work comes in the next message.";
 
 const NAMES: Record<string, string> = { run_command: "bash", read_file: "read", view_file: "read", edit_file: "edit", write_file: "write", grep_search: "grep", list_dir: "ls", list_directory: "ls", file_search: "find" };
 
@@ -72,6 +76,11 @@ export const agy: Adapter = {
       return r.text ? { overwriteResult: r.text } : r.note ? { overwriteResult: `${result}\n${r.note}` } : {};
     }
     if (sub) return {};
+    if (String(p.lastUserInput ?? "").includes(OPENING)) {
+      // Not a run of the lane's: messages wait for its end.
+      if (event === "Stop") host.holdWakes(1000);
+      return {};
+    }
     if (event === "PreInvocation") {
       // 0: a prompt started this run. Later ones follow tool results, or a Stop that was continued.
       if (Number(p.invocationNum ?? 0) > 0) return inject(await host.nextRequest());

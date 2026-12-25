@@ -125,8 +125,10 @@ export function hostedPlan(o: HostedInput): HostedPlan {
   const perTool = (event: string) => [{ matcher: "*", hooks: [hook(event)] }];
   const s = o.agySettings ?? {};
   const settings = {
-    // A person who opens the lane's pane sees what it thinks, unless their own settings say no.
+    // A person who opens the lane's pane sees what it thinks, live and in full (/thinking on; "medium" folds thoughts and
+    // tool calls into summaries), unless their own settings say otherwise.
     showThinking: s.showThinking ?? true,
+    verbosity: s.verbosity ?? "high",
     trustedWorkspaces: [...new Set([...(s.trustedWorkspaces ?? []), o.workspace])],
     permissions: { ...(s.permissions ?? {}), allow: [...new Set([...(s.permissions?.allow ?? []), `mcp(${AGY_SERVER}/*)`])] },
   };

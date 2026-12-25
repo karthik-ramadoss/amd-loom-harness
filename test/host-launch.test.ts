@@ -47,9 +47,10 @@ test("Claude Code: hooks, the MCP server and the prompt on its command line, not
 test("agy: a plugin in the lane's folder, and the user's trust and permissions with the lane's added for the session", () => {
   const p = planFor("agy", { agySettings: { model: "x", trustedWorkspaces: ["/w"], permissions: { allow: ["command(git status)"], deny: ["command(rm)"] } } });
   assert.deepEqual(p.args.slice(0, 2), ["--no-server", "--settings"]);
-  assert.deepEqual(JSON.parse(p.args[2]), { showThinking: true, trustedWorkspaces: ["/w", "/w/lane"], permissions: { allow: ["command(git status)", "mcp(loomhost_loom/*)"], deny: ["command(rm)"] } });
+  assert.deepEqual(JSON.parse(p.args[2]), { showThinking: true, verbosity: "high", trustedWorkspaces: ["/w", "/w/lane"], permissions: { allow: ["command(git status)", "mcp(loomhost_loom/*)"], deny: ["command(rm)"] } });
   assert.deepEqual(p.args.slice(3), ["--model", "agy-model-name"]);
-  assert.equal(JSON.parse(planFor("agy", { agySettings: { showThinking: false } }).args[2]).showThinking, false, "the user's own choice");
+  const own = JSON.parse(planFor("agy", { agySettings: { showThinking: false, verbosity: "low" } }).args[2]);
+  assert.deepEqual([own.showThinking, own.verbosity], [false, "low"], "the user's own choice");
   const dir = "/w/lane/.agents/plugins/loomhost";
   assert.deepEqual(Object.keys(p.files).map((f) => path.relative(dir, f)).sort(), ["hooks.json", "mcp_config.json", "plugin.json", "skills/loom-distro/SKILL.md"]);
   assert.equal(p.promptFile, `${dir}/rules/AGENTS.md`);

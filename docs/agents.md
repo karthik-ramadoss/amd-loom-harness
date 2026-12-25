@@ -63,7 +63,8 @@ What each CLI is given:
   folder's trust in `~/.claude.json` with `pane new`. A lane's own `--settings` is refused, because its hooks are there:
   use `.claude/settings.local.json`. Its thinking is shown (`showThinkingSummaries`).
 - agy: a plugin in the lane's folder, `.agents/plugins/loomhost/` (excluded from git), and a session-only `--settings` with
-  your trusted folders and permissions plus the lane's, and its thinking shown (`showThinking`, unless yours is off). It runs with `--no-server`: a shared server would run the hooks in
+  your trusted folders and permissions plus the lane's, and its thinking shown in full (`showThinking`,
+  which is `/thinking on`, and `verbosity: "high"`, unless you set your own). It runs with `--no-server`: a shared server would run the hooks in
   another session's environment. agy opened by hand in that folder loads the plugin, which then does nothing.
 
 The host restarts on `loom-pi reload` (the new code) and after a crash (an `incident` event). Its log is

@@ -30,7 +30,7 @@ function workspace(config: Record<string, unknown> = {}) {
 
 test("tell: a message per moment (by default with the next wake-up), and a rule that is also steered in", () => {
   const w = workspace();
-  assert.equal(w.cli("tell", "new", "weights", "are", "ready").out, "queued for the agent's next wake-up (at once if it is running or waiting on nothing)");
+  assert.equal(w.cli("tell", "new", "weights", "are", "ready").out, "queued for the agent's next wake-up (the next turn boundary if it is running, at once if it waits on nothing)");
   assert.equal(w.cli("tell", "--next", "rebase first").out, "queued for when the current run ends");
   assert.equal(w.cli("tell", "--now", "stop the bench").out, "queued for the next turn boundary");
   assert.equal(w.cli("tell", "--after", "commit first").out, "queued for when the current queue item is finished");

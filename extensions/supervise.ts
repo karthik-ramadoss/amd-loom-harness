@@ -352,10 +352,12 @@ export default function (piBase: ExtensionAPI) {
       writeBlock(cfg.stateDir, { ...blocked, staleReported: true });
       emitEvent(cfg, "stalled", `${formatBlock(blocked)} (over ${staleMin} min)`);
     }
-    // "wake" messages ride on the agent's next wake-up while it waits on a trial or job (lib/inbox.ts wakeDue).
-    const busy = ctxRef?.isIdle?.() === false || !!ctxRef?.hasPendingMessages?.();
+    // "wake" messages ride on the agent's next wake-up while it waits on a trial or job (lib/inbox.ts wakeDue). A running
+    // agent gets them at its next turn boundary, like mail: as a follow-up they waited for the run's end, 10-75 min.
+    const midRun = ctxRef?.isIdle?.() === false;
+    const busy = midRun || !!ctxRef?.hasPendingMessages?.();
     const waiting = !!blocked || inFlight(cfg.stateDir).length > 0 || workerJobs(store).length > 0 || trackJobsRunning(cfg).length > 0;
-    for (const m of take(cfg.stateDir, ["wake"], (x) => wakeDue(x, { idle: !busy, waiting, maxHoldMin: cfg.supervise.wakeMaxHoldMin }))) send("loom-inbox", formatMessage(m), "followUp");
+    for (const m of take(cfg.stateDir, ["wake"], (x) => wakeDue(x, { idle: !busy, waiting, maxHoldMin: cfg.supervise.wakeMaxHoldMin }))) send("loom-inbox", formatMessage(m), midRun ? "steer" : "followUp");
     // An "after" message for an agent that is idle with no item in progress has nothing left to wait for.
     if (ctxRef?.isIdle?.() && !activeItem(items(cfg.stateDir))) for (const m of take(cfg.stateDir, ["after"])) send("loom-inbox", formatMessage(m), "followUp");
     // A reload requested while the agent is idle, once the cache is cold anyway (reloadDue): now is a safe moment.

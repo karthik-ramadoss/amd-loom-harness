@@ -42,6 +42,8 @@ export interface StepRequest {
 export interface StepResult {
   /** Exit code of the command; transports map their own failures onto box-run's codes (lib/boxrun.ts describeExit). */
   rc: number;
+  /** The command itself ran: `rc` is its own, not a refusal before it (a preflight, a lock, a queue limit). */
+  ran?: boolean;
   /** The log tail (at most about 16k chars). */
   tail: string;
   /** Local copies of `results`, by the name asked for. */

@@ -121,12 +121,14 @@ export async function runSubmission(d: SubmitRunDeps, item: QueueItem): Promise<
           async () => {
             const res = await runStep(step, candArm, tpl, { pairs, offset });
             got = parsePairs(res.tail, { metrics: r.bench.metrics, offset, at: new Date(now()).toISOString() });
+            // A check the bench makes along the way (LOOM_GATE, e.g. golden answers) that fails is the candidate's test.
+            if (parseGates(res.tail).some((g) => !g.pass)) return { r: res, fail: { step, arm: "candidate" as const, rc: res.rc, tail: res.tail, gateFailed: true } };
             const ok = res.rc === 0 && got.rounds.length > 0;
             return { r: res, ...(ok ? {} : { fail: { step, arm: "candidate" as const, rc: res.rc === 0 ? 1 : res.rc, tail: res.rc === 0 ? `${res.tail}\n(${step} printed no LOOM_PAIR lines)` : res.tail } }) };
           },
           async () => {
             const c = await runStep(step, champArm, tpl, { pairs: 1, offset: 0 });
-            return c.rc === 0 && parsePairs(c.tail, { metrics: r.bench.metrics }).rounds.length > 0;
+            return c.rc === 0 && parsePairs(c.tail, { metrics: r.bench.metrics }).rounds.length > 0 && parseGates(c.tail).every((g) => g.pass);
           },
         ),
     };
@@ -154,7 +156,7 @@ export async function runSubmission(d: SubmitRunDeps, item: QueueItem): Promise<
     if (!s.ok) return { ...failed(s), rounds, uncalibrated };
     rounds.push(...b.get().rounds);
     misordered += b.get().misordered;
-    j = judgeLook(rounds, cfg, r, floors, nextLook(looks, rounds.length) === undefined);
+    j = judgeLook(rounds, cfg, r, floors, nextLook(looks, rounds.length) === undefined, { fix: !!input.fix });
     log(`${trial}: look ${look.look}, ${rounds.length} pairs: ${j.state} (${j.why})\n`);
     if (j.state !== "continue") break;
   }

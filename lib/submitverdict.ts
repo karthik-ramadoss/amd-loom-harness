@@ -39,7 +39,8 @@ export interface LookJudgment {
  * keep.noiseFloorPct and the estimate is up); anything open continues to the next look, and is inconclusive after the last.
  * maxRegressPct vetoes only a confident regression (the interval's best end below -maxRegressPct), never one noisy row.
  */
-export function judgeLook(rounds: Round[], cfg: LoomConfig, r: Recipe, floors: Record<string, number>, last: boolean): LookJudgment {
+/** `fix`: a correctness fix (loom_submit fix): kept when no primary is slower beyond keep.maxRegressPct, gain or not. */
+export function judgeLook(rounds: Round[], cfg: LoomConfig, r: Recipe, floors: Record<string, number>, last: boolean, o: { fix?: boolean } = {}): LookJudgment {
   const up = upFor(r);
   const conf = last ? 0.95 : 0.99;
   const all = decide(rounds, benchCfg(cfg, r, false), conf, floors, up);
@@ -55,6 +56,12 @@ export function judgeLook(rounds: Round[], cfg: LoomConfig, r: Recipe, floors: R
   if (regress) return { state: "regress", decided: all, why: `${regress[0]} down ${fmtPct(regress[1].deltaPct)} [${fmtPct(regress[1].ciLowPct)}, ${fmtPct(regress[1].ciHighPct)}], confidently more than keep.maxRegressPct ${r.keep.maxRegressPct}%` };
   if (rounds.length < 3) return { state: last ? "inconclusive" : "continue", decided: all, why: `only ${rounds.length} pair(s)` };
   if (pc.every(([, c]) => c.verdict === "better")) return { state: "keep", decided: all, why: pc.map(([k, c]) => `${k} ${fmtPct(c.deltaPct)} [${fmtPct(c.ciLowPct)}, ${fmtPct(c.ciHighPct)}]`).join(", ") };
+  if (o.fix) {
+    const slow = pc.filter(([k, c]) => !Number.isFinite(c.ciLowPct) || oriented(k, up(k) ? c.ciLowPct : c.ciHighPct) < -r.keep.maxRegressPct);
+    const shown = pc.map(([k, c]) => `${k} ${fmtPct(c.deltaPct)} [${fmtPct(c.ciLowPct)}, ${fmtPct(c.ciHighPct)}]`).join(", ");
+    if (!slow.length) return { state: "keep", decided: all, why: `fix, not slower than keep.maxRegressPct ${r.keep.maxRegressPct}%: ${shown}` };
+    return { state: last ? "inconclusive" : "continue", decided: all, why: `fix: ${slow.map(([k]) => k).join(", ")} may still be slower than keep.maxRegressPct ${r.keep.maxRegressPct}%: ${shown}` };
+  }
   const open = pc.find(([, c]) => c.verdict === "inconclusive");
   if (open) return { state: last ? "inconclusive" : "continue", decided: all, why: p.reason };
   // A flat primary whose floor is the machine's resolution (calibrated above keep.noiseFloorPct), with the estimate up and

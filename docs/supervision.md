@@ -104,9 +104,9 @@ reads, two cron watchers polling every 10 minutes.
   (HERDR_PANE_ID or TMUX_PANE), the digest reads it with lib/mux.ts `paneStatus` and flags `DIALOG (the pane waits
   on a decision)` when it is blocked. A pane that cannot be read is skipped; lanes without a heartbeat are not read.
   This replaces the hand-written watch scripts overseers re-armed 167 times.
-- Delivery never interrupts a tool call: `--now` arrives at the next turn boundary (pi's steer); the default waits for
+- Delivery never interrupts a tool call: `--now` arrives at the next turn boundary (pi's steer); `--next` waits for
   the run to end; `--after` waits until the current queue item is finished; `--wake` rides on the agent's next wake-up
-  while it waits on a trial or job (at once if it is running or waiting on nothing, and after
+  while it waits on a trial or job (at the next turn boundary if it is running, at once if it waits on nothing, and after
   `supervise.wakeMaxHoldMin`, 120, in any case). Use `--wake` for notes and rules that can wait: waking an idle agent
   re-sends its whole context uncached, about $1 at Neon's ~350k, and one broadcast to every lane cost that per lane.
   Non-urgent mail (`loom-pi mail send` without `--urgent`) to an agent's inbox goes as `--wake`. Text typed into a pane

@@ -51,10 +51,11 @@ usage:
                               back into an overseer's context after a compaction or resume
   loom-pi tell [--now | --next | --after | --wake | --rule] TEXT
                               message the running agent without touching its pane: with its next wake-up while it
-                              waits on a trial or job, else when its run ends (default, --wake: waking an idle agent
-                              re-sends its whole context), at the next turn boundary (--now: only when it changes what
-                              the agent is doing now), when its run ends even if it waits (--next), after the current
-                              queue item (--after); --rule adds a standing rule it keeps after every compaction
+                              waits on a trial or job, else at its next turn boundary (default, --wake: waking an idle
+                              agent re-sends its whole context), at the next turn boundary even if it waits (--now:
+                              only when it changes what the agent is doing now), when its run ends even if it waits
+                              (--next), after the current queue item (--after); --rule adds a standing rule it keeps
+                              after every compaction
   loom-pi pane state|read|ping TARGET [--json] [--lines N] [TEXT]
                               another agent's pane, under tmux (%N) or herdr (pane id or agent name): state shows the
                               agent, idle/working/blocked and any draft; read prints the screen; ping types TEXT and
@@ -748,7 +749,7 @@ async function doTell(opts, cwd) {
   // Default wake: an overseer's untagged note woke an idle lane at once (2026-12-06..10: 45 cold re-sends from tells).
   const when = o["--now"] ? "now" : o["--after"] ? "after" : o["--next"] ? "next" : "wake";
   inbox.post(cfg.stateDir, msg, { when });
-  console.log({ now: "queued for the next turn boundary", next: "queued for when the current run ends", after: "queued for when the current queue item is finished", wake: "queued for the agent's next wake-up (at once if it is running or waiting on nothing)" }[when]);
+  console.log({ now: "queued for the next turn boundary", next: "queued for when the current run ends", after: "queued for when the current queue item is finished", wake: "queued for the agent's next wake-up (the next turn boundary if it is running, at once if it waits on nothing)" }[when]);
 }
 
 async function doQueue(opts, cwd) {

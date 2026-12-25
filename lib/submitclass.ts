@@ -19,6 +19,8 @@ export interface StepFailure {
   arm: "candidate" | "champion";
   /** The step's exit code; -1: the harness could not run it at all (a lock it never got, a transport error). */
   rc: number;
+  /** The command itself ran (StepResult.ran): 3 to 8 are then its own exit codes, not the harness's refusals. */
+  ran?: boolean;
   tail: string;
   /** A gate that ran and said fail (LOOM_GATE pass false), as opposed to one that crashed. */
   gateFailed?: boolean;
@@ -55,14 +57,14 @@ export function classify(f: StepFailure): Classified {
   if (f.rc === 95) return { cls: "halt", why: `${what} is on the box's DENY list (a person decides)` };
   if (f.rc === -1) return { cls: "infra", why: `the harness could not run ${what}` };
   if (f.rc === 255 || sshDropped(f.tail)) return { cls: "infra", why: `lost the connection during ${what}` };
-  if (f.rc === 7 || f.rc === 96 || f.rc === 97 || BUSY.test(f.tail)) return { cls: "infra", why: `the box could not take ${what} now (busy, foreign GPU work, memory, disk or heat)` };
+  if ((f.rc === 7 && !f.ran) || f.rc === 96 || f.rc === 97 || BUSY.test(f.tail)) return { cls: "infra", why: `the box could not take ${what} now (busy, foreign GPU work, memory, disk or heat)` };
   if (f.arm === "champion") return { cls: "infra", why: `the champion's own ${f.step} failed (exit ${f.rc})` };
-  if (f.rc === 3 || f.rc === 4 || f.rc === 6) {
+  if (!f.ran && (f.rc === 3 || f.rc === 4 || f.rc === 6)) {
     const named = preflightPaths(f.tail);
     const mine = named.filter((p) => touches(p, f.changed ?? []));
     return mine.length ? { cls: "compile", why: `the preflight refused ${mine.join(", ")}, which this change touched` } : { cls: "infra", why: `the preflight refused ${named.join(", ") || "a script"} outside this change` };
   }
-  if (f.rc === 5) return { cls: "compile", why: `${what}: its dry run failed` };
+  if (f.rc === 5 && !f.ran) return { cls: "compile", why: `${what}: its dry run failed` };
   const timedOut = f.rc === 124 || f.rc === 137;
   if (f.step === "stage" || f.step === "check" || f.step === "build") return { cls: "compile", why: `${what} ${timedOut ? "timed out" : `failed (exit ${f.rc})`}` };
   if (f.step === "profile") return { cls: "infra", why: `profile failed (exit ${f.rc}); it only informs` };
@@ -71,7 +73,7 @@ export function classify(f: StepFailure): Classified {
   // screen, bench, gate: the champion decides whose fault it is.
   if (f.controlOk === undefined) return { cls: "control", why: `${what} failed; checking the champion` };
   if (!f.controlOk) return { cls: "infra", why: `${what} fails on the champion too` };
-  if (f.gateFailed) return { cls: "test", why: `gate ${f.step === "gate" ? "" : `${f.step} `}failed on the candidate and passes on the champion` };
+  if (f.gateFailed) return { cls: "test", why: f.step === "gate" ? "gate failed on the candidate and passes on the champion" : `a check in the ${f.step} (LOOM_GATE) failed on the candidate and passes on the champion` };
   return { cls: "runtime", why: `${what} ${timedOut ? "timed out" : `crashed (exit ${f.rc})`} on the candidate; the champion runs` };
 }
 

@@ -123,8 +123,9 @@ export function recipeSession(d: SessionDeps, r: Recipe, o: { trial: string; dir
     for (;;) {
       const { r: res, fail } = await run();
       if (!fail) return { ok: true, r: res };
-      let c = classify({ ...fail, changed: o.changed });
-      if (c.cls === "control") c = classify({ ...fail, changed: o.changed, controlOk: control ? await control() : false });
+      const f = { ...fail, ...(res.ran ? { ran: true } : {}), changed: o.changed };
+      let c = classify(f);
+      if (c.cls === "control") c = classify({ ...f, controlOk: control ? await control() : false });
       if (c.cls === "control") c = { cls: "infra", why: c.why };
       if (c.cls === "infra" && s.retries < r.retries) {
         s.retries++;

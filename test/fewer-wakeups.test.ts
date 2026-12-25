@@ -111,6 +111,25 @@ test("job_status waits by default (jobs.defaultWaitS); any wait returns at once,
   }
 });
 
+test("job_status never waits on a running implementer: its report wakes the worker", async () => {
+  const ws = tmp("ws-");
+  const x = await jobsExtension(ws, () => false, { jobs: { defaultWaitS: 30 } });
+  const store = new JobStore(path.join(ws, ".loom-distro", "jobs"));
+  try {
+    store.start({ name: "companion-implementer-abc123", cmd: "sleep 30", cwd: ws });
+    for (const wait of [undefined, 1800]) {
+      const t0 = Date.now();
+      const r = await x.tools.job_status.execute("id", { name: "companion-implementer-abc123", wait }, undefined, undefined, x.ctx);
+      assert.ok(Date.now() - t0 < 2000, "answered at once");
+      assert.match(r.content[0].text, /companion-implementer-abc123.*running/s);
+      assert.match(r.content[0].text, /Not waiting: the implementer's report arrives as a message/);
+    }
+  } finally {
+    await store.stop("companion-implementer-abc123");
+    await x.stop();
+  }
+});
+
 test("a job the agent stopped, or saw end cleanly in a listing, brings no message of its own; a failure still does", async () => {
   const ws = tmp("ws-");
   const x = await jobsExtension(ws, () => false, {}, false);

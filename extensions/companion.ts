@@ -10,7 +10,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type Companion, execute, formatDone, prepare, resolveCompanions, saveBrief } from "../lib/companion.ts";
+import { type Companion, IMPLEMENT_JOB, execute, formatDone, prepare, resolveCompanions, saveBrief } from "../lib/companion.ts";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
 import { gpuRunCommand } from "../lib/gpulock.ts";
 import { track as findTrack, trackOf } from "../lib/tracks.ts";
@@ -26,7 +26,6 @@ const text = (t: string, details: unknown = {}) => ({ content: [{ type: "text" a
 const MAX_PER_SESSION = 60;
 const MAX_IMPLEMENT_PER_SESSION = 200;
 /** Jobs named companion-* deliver their answer's head as a loom-companion message (extensions/jobs.ts). */
-const IMPLEMENT_JOB = "companion-implementer-";
 
 /** The brief's harness part: where the implementer works, and how GPU work is run here. */
 function implementBrief(cfg: LoomConfig, task: string): string {

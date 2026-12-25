@@ -255,9 +255,13 @@ export function denyLines(script: string, tag: string, when: Date): string {
 
 export const denyAppendScript = (sr: NonNullable<BoxConfig["safeRun"]>, lines: string) => `printf %s ${sq(lines)} >> ${sr.locks}/DENY`;
 
-/** What an exit code of the box runner means, for the job's last line. */
-export function describeExit(rc: number): string {
+/**
+ * What an exit code of the box runner means, for the job's last line. `ran`: the command itself ran, so 3 to 8 are its
+ * own exit codes, not the harness's refusals before it (the box runner's own 95 to 99 keep their meaning).
+ */
+export function describeExit(rc: number, ran = false): string {
   if (rc === 0) return "done";
+  if (ran && rc >= 3 && rc <= 8) return `failed (exit ${rc})`;
   if (rc === 99) return "HALTED the box (all GPU work stops until a person clears it: loom-pi gpu halt-clear)";
   if (rc === 98) return "refused: the box is halted";
   if (rc === 95) return "refused by the box's DENY list";

@@ -19,8 +19,9 @@ if (!adapter) throw new Error(`agent-host: no adapter for ${cli}`);
 const log = (l) => console.error(`${new Date().toISOString()} ${l}`);
 process.on("uncaughtException", (e) => log(`uncaught: ${e?.stack ?? e}`));
 process.on("unhandledRejection", (e) => log(`unhandled: ${e?.stack ?? e}`));
-// The terminal's ctrl+c is the CLI's.
+// The terminal's ctrl+c is the CLI's, and its hangup (the pane closed) the launcher's: it ends the CLI, then this host.
 process.on("SIGINT", () => {});
+process.on("SIGHUP", () => {});
 
 const cfg = loadConfig(workspace);
 const extensions = [];
@@ -54,7 +55,6 @@ const loomRules = cfg.prompt?.appendAgentsLoom === false ? [] : [fs.readFileSync
 fs.writeFileSync(promptFile, await host.prompt([...loomRules, fs.readFileSync(path.join(ROOT, "config", "AGENTS.hosted.md"), "utf-8").trim()]));
 server = await serveHost(host, adapter, socket, { log, ...(pane ? { look: async () => (await paneStatus(pane)).state } : {}) });
 process.on("SIGTERM", () => void stop(0));
-process.on("SIGHUP", () => void stop(0));
 process.on("message", (m) => m?.cliPid && server.setCliPid(m.cliPid));
 // The launcher is gone, and the session with it.
 process.on("disconnect", () => void stop(0));

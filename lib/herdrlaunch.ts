@@ -55,8 +55,9 @@ export function ensureTrusted(trustFile: string, dir: string): boolean {
 
 /**
  * Trust `dir` for Claude Code (~/.claude.json projects[dir].hasTrustDialogAccepted, as Claude records the dialog's
- * answer) unless it or a folder above it, up to its repository's root, is trusted. Only an existing file is changed (no file: Claude has not been set
- * up, and its first run asks more than trust), written whole through a rename. Returns whether it wrote.
+ * answer) unless it or a folder above it, up to its repository's root, is trusted. Only an existing file is changed (no
+ * file: Claude has not been set up, and its first run asks more than trust), written whole through a rename. Returns
+ * whether it wrote.
  */
 export function ensureClaudeTrusted(claudeJson: string, dir: string): boolean {
   let data: any;

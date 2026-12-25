@@ -242,14 +242,14 @@ test("mail reaches a lane by its role on any CLI, and loom_post answers", async 
   mock.timers.enable({ apis: ["setInterval"] });
   const root = tmp("mail-");
   const env = { ...process.env };
-  Object.assign(process.env, { LOOM_MAIL_ROOT: root, LOOM_MAIL_ROLE: "kernels" });
+  Object.assign(process.env, { LOOM_MAIL_ROOT: root, LOOM_MAIL_ROLE: "kernels", LOOM_HOSTED: "1" });
   try {
     const l = await lane("claude");
     await l.says.prompt("start");
     send({ from: "system", to: "kernels", text: "the igpu is free", urgent: true }, root);
     mock.timers.tick(10_000);
     await flush();
-    assert.match(l.told(await l.says.next()), /Mail from system \(urgent\).*the igpu is free/);
+    assert.match(l.told(await l.says.next()), /Mail from system \(urgent\).*the igpu is free\n\(Reply: loom_post to \["system"\]\)/);
     send({ from: "kernels", to: "system", text: "seed" }, root); // system has a mailbox
     const r = await l.host.callTool("p", "loom_post", { to: ["system"], kind: "fact", text: "taking it" });
     assert.match(r.content[0].text, /posted to system/);

@@ -14,11 +14,11 @@ export function formatLaunchResults(results) {
   for (const r of results) {
     const tag = `${r.verdict.toUpperCase().padEnd(13)} @${r.caseName}#${r.launchIndex} -> @${r.kernel} (${r.durationMs}ms)`;
     const extras = [];
-    if (r.witnesses.length) extras.push(...r.witnesses.map((w) => w.kind === "buffer_size" ? `${w.kind}:${w.param} off=${w.offsetBytes}+${w.viewBytes}B>${w.tensorBytes}B` : w.kind === "empty_grid" ? `${w.kind}:${w.detail}` : `${w.kind}:${w.code} ${w.compilerLine}`));
+    if (r.witnesses.length) extras.push(...r.witnesses.map((w) => w.kind === "empty_grid" ? `${w.kind}:${w.detail}` : `${w.kind}:${w.code} ${w.compilerLine}`));
     if (r.remainingAssumptions.length) extras.push(`except(${r.remainingAssumptions.length}): ${r.remainingAssumptions.join("; ")}`);
+    if (r.bufferExtent) extras.push(`may_reach=${r.bufferExtent.mayReachBytes}B>extent=${r.bufferExtent.storageExtentBytes}B`);
     if (r.unknownReason) extras.push(`reason=${r.unknownReason}${r.compilerLine ? ` (${r.compilerLine})` : ""}`);
     if (r.uncheckedBuffers.length) extras.push(`unchecked=[${r.uncheckedBuffers.join("; ")}]`);
-    if (r.notes.length) extras.push(`notes=[${r.notes.join("; ")}]`);
     lines.push(extras.length ? `${tag} | ${extras.join(" | ")}` : tag);
   }
   return lines.join("\n");

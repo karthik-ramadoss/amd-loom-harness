@@ -202,6 +202,46 @@ test("loom_note kind: lever emits concluded tied by lever name or named job/tag 
   }
 });
 
+test("concluded ignores plain-word/short names and matches shortened tags with _ and - equivalent", async () => {
+  const { ws, remote, sd } = fakeWorld("shadow");
+  fs.writeFileSync(path.join(remote, "a.sh"), "echo ok\n");
+  const cfg = loadConfig(ws);
+  const jobsExt = await mountExt("../extensions/jobs.ts", ws);
+  const compExt = await mountExt("../extensions/compaction.ts", ws);
+  try {
+    // Plain-word and short job names.
+    await jobsExt.tools.job_start.execute("1", { name: "bench", cmd: `bash ${remote}/a.sh`, box: "dualbox", device: "igpu" }, undefined, undefined, { cwd: ws });
+    await jobsExt.tools.job_start.execute("2", { name: "test", cmd: `bash ${remote}/a.sh`, box: "dualbox", device: "igpu" }, undefined, undefined, { cwd: ws });
+    await jobsExt.tools.job_start.execute("3", { name: "g1", cmd: `bash ${remote}/a.sh`, box: "dualbox", device: "igpu" }, undefined, undefined, { cwd: ws });
+    const { JobStore } = await import("../lib/jobs.ts");
+    const store = new JobStore(path.join(sd, "jobs"));
+    for (let i = 0; i < 300 && ["bench", "test", "g1"].some((n) => !store.status(n) || store.status(n)?.state === "running"); i++) await new Promise((r) => setTimeout(r, 50));
+
+    // Direct runBoxStep with lane prefix + underscore + random -m....... suffix, plus a plain-word tag.
+    await runBoxStep(cfg, "dualbox", { tag: "lane-x-prefill_v2-m1a2b3c4", cmd: `bash ${remote}/a.sh`, priority: "trial", device: "igpu", who: "lane-x" }, { test: true });
+    await runBoxStep(cfg, "dualbox", { tag: "lane-x-bench-m9z8y7x6", cmd: `bash ${remote}/a.sh`, priority: "trial", device: "igpu", who: "lane-x" }, { test: true });
+
+    const props = readRdnaEvents(sd).events.filter((e) => e.type === "proposed") as any[];
+    const rPrefill = props.find((p) => p.tag === "lane-x-prefill_v2-m1a2b3c4")!.runId;
+    const rBenchTag = props.find((p) => p.tag === "lane-x-bench-m9z8y7x6")!.runId;
+
+    // 1. Plain words "bench", "test" and short "g1" must NOT match any run.
+    await compExt.tools.loom_note.execute("n1", { kind: "lever", lever: "plain-words", outcome: "rejected", text: "ran bench test g1, flat -0.1%" }, undefined, undefined, { cwd: ws });
+    // 2. Shortened tag without lane prefix and -m....... suffix, with '-' instead of '_', MUST match rPrefill.
+    await compExt.tools.loom_note.execute("n2", { kind: "lever", lever: "short-tag", outcome: "kept", gainPct: 2.0, text: "+2.0% in prefill-v2 run" }, undefined, undefined, { cwd: ws });
+    // 3. Full tag of plain-word run DOES match because the full tag is >= 5 chars with '-' and digits.
+    await compExt.tools.loom_note.execute("n3", { kind: "lever", lever: "full-tag", outcome: "rejected", text: "regression on lane-x-bench-m9z8y7x6" }, undefined, undefined, { cwd: ws });
+
+    const concluded = readRdnaEvents(sd).events.filter((e) => e.type === "concluded") as any[];
+    assert.deepEqual(concluded[0].runs, [], "plain words bench/test and short g1 must not tie runs");
+    assert.deepEqual(concluded[1].runs, [{ runId: rPrefill, how: "named" }]);
+    assert.deepEqual(concluded[2].runs, [{ runId: rBenchTag, how: "named" }]);
+  } finally {
+    await jobsExt.shutdown();
+    await compExt.shutdown();
+  }
+});
+
 test("direct runBoxStep (without job_start) emits proposed, leased, released, measured joined by one runId", async () => {
   const { ws, remote, sd } = fakeWorld("shadow");
   fs.writeFileSync(path.join(remote, "direct.sh"), "echo ok\n");

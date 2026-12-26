@@ -27,7 +27,7 @@ export interface RdnaEventBase {
 
 export type RdnaProposedEvent = RdnaEventBase & {
   runId: string; type: "proposed"; route: RdnaRoute; source: "job_start" | "runBoxStep";
-  jobName?: string; tag?: string; box?: string; targetSet?: string[];
+  jobName?: string; tag?: string; who?: string; box?: string; targetSet?: string[];
   leaseExpected: boolean; stage?: string; lever?: string; priority?: string; roofPctBefore?: number;
 };
 export type RdnaLeasedEvent = RdnaEventBase & {
@@ -177,34 +177,54 @@ export function rdnaOnClear(stateDir: string, gpu: string, h: HolderLike, heldS:
   });
 }
 
+const normId = (s: string) => s.toLowerCase().replace(/_/g, "-");
+const isSpecific = (s: string) => s.length >= 5 && /[\d-]/.test(s);
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const mentions = (hay: string, tok?: string) => !!tok && tok.length >= 2 && new RegExp(`(?<![A-Za-z0-9_-])${esc(tok)}(?![A-Za-z0-9_-])`).test(hay);
 
-/** Record a concluded lever outcome, tied only by exact lever name or named job/tag in the note's text. */
+function runNames(e: RdnaProposedEvent, wsTag: string): string[] {
+  const out = new Set<string>();
+  const add = (s?: string) => { if (!s) return; const n = normId(s); if (isSpecific(n)) out.add(n); };
+  add(e.jobName);
+  add(e.tag);
+  if (e.tag) {
+    let c = normId(e.tag).replace(/-m[a-z0-9]{7}$/, "");
+    const prefixes = [e.who, ...(e.who?.split("/") ?? []), wsTag].filter((x): x is string => !!x).map(normId);
+    for (const w of prefixes) while (c.startsWith(`${w}-`)) c = c.slice(w.length + 1);
+    add(c);
+  }
+  return [...out];
+}
+
+const mentionsAny = (hayNorm: string, names: string[]) =>
+  names.some((n) => new RegExp(`(?<![a-z0-9-])${esc(n)}(?![a-z0-9-])`).test(hayNorm));
+
+/** Record a concluded lever outcome, tied only by exact lever name or specific named job/tag in the note's text. */
 export function emitConcluded(stateDir: string, n: { noteId: string; lever: string; outcome: string; gainPct?: number; stage?: string; text: string }): boolean | undefined {
   return guardRdna(stateDir, () => {
     if (!isRdnaShadow(stateDir)) return false;
     const norm = n.lever.trim().toLowerCase();
+    const hayNorm = normId(n.text);
+    const wsTag = path.basename(path.dirname(path.resolve(stateDir)));
     const seen = new Set<string>();
     const runs: Array<{ runId: string; how: "lever" | "named" }> = [];
     for (const e of readRdnaEvents(stateDir).events) {
       if (e.type !== "proposed" || seen.has(e.runId)) continue;
       seen.add(e.runId);
       if (norm && e.lever && e.lever.trim().toLowerCase() === norm) runs.push({ runId: e.runId, how: "lever" });
-      else if (mentions(n.text, e.jobName) || mentions(n.text, e.tag)) runs.push({ runId: e.runId, how: "named" });
+      else if (mentionsAny(hayNorm, runNames(e, wsTag))) runs.push({ runId: e.runId, how: "named" });
     }
     return emitRdnaEvent<RdnaConcludedEvent>(stateDir, { type: "concluded", noteId: n.noteId, lever: n.lever, outcome: n.outcome, gainPct: typeof n.gainPct === "number" ? n.gainPct : undefined, stage: n.stage, runs }) ?? false;
   });
 }
 
 /** Step tracker for runBoxStep (pre-lock propose when direct, plus measured in done). */
-export function rdnaStep(stateDir: string, box: string, req: { tag: string; stage?: string; lever?: string; priority?: string }, devices?: string[]) {
+export function rdnaStep(stateDir: string, box: string, req: { tag: string; who?: string; stage?: string; lever?: string; priority?: string }, devices?: string[]) {
   const runId = guardRdna(stateDir, () => (isRdnaShadow(stateDir) ? (process.env.LOOM_RDNA_RUN_ID || newRunId()) : undefined));
   let proposed = !!process.env.LOOM_RDNA_RUN_ID;
   const propose = () => guardRdna(stateDir, () => {
     if (!runId || proposed) return;
     proposed = true;
-    emitProposed(stateDir, { runId, route: "safeRun", source: "runBoxStep", tag: req.tag, box, targetSet: devices ? devices.map((d) => `${box}:${d}`) : [box], leaseExpected: true, stage: req.stage, lever: req.lever, priority: req.priority });
+    emitProposed(stateDir, { runId, route: "safeRun", source: "runBoxStep", tag: req.tag, who: req.who, box, targetSet: devices ? devices.map((d) => `${box}:${d}`) : [box], leaseExpected: true, stage: req.stage, lever: req.lever, priority: req.priority });
   });
   const measure = (exitCode: number, verdict: string, ran: boolean, waitS: number, gpuS: number) => guardRdna(stateDir, () => {
     if (!runId) return;

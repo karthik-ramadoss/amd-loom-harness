@@ -4,9 +4,10 @@
  * Hashing only `.loom` source misses that distinct sources can compile to byte-identical
  * HSACOs, while hashing only the HSACO misses that the same binary under another launch
  * geometry, binding plan, toolchain version, compiler flags, or host program is another
- * execution. Any missing or unknown part marks the key `"incomplete"` with `key: null`,
- * and `keysMatch` always returns `false` for incomplete keys so unknown identity never
- * silently matches across runs.
+ * execution. Every part of the key must be known (or explicitly `NOT_APPLICABLE`); any
+ * missing or unknown part — including inside nested objects or arrays — marks the key
+ * `"incomplete"` with `key: null`, and `keysMatch` always returns `false` so unknown
+ * identity never silently matches across runs.
  */
 
 import { createHash } from "node:crypto";
@@ -24,6 +25,10 @@ export const unknownPart = (reason?: string): UnknownPart =>
 export const isUnknown = (v: unknown): v is UnknownPart =>
   Boolean(v && typeof v === "object" && (v as UnknownPart).unknown === true);
 
+/** Explicit hashed marker for a key part that genuinely does not apply to this execution. */
+export const NOT_APPLICABLE = "not_applicable" as const;
+export type NotApplicable = typeof NOT_APPLICABLE;
+
 export type MaybeKnown<T> = T | UnknownPart | undefined | null;
 
 export const hashBytes = (data: Uint8Array | string): string =>
@@ -32,14 +37,14 @@ export const hashBytes = (data: Uint8Array | string): string =>
 export const hashArtifactFile = (filePath: string): string =>
   hashBytes(fs.readFileSync(filePath));
 
-/** Deterministic canonical JSON with sorted object keys and omitted `undefined` properties. */
+/** Deterministic canonical JSON with sorted object keys. Only called on fully known values. */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new Error(`non-finite number in canonical identity: ${value}`);
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v === undefined ? null : v)).join(",")}]`;
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
   if (typeof value === "object") {
     const rec = value as Record<string, unknown>;
     const parts: string[] = [];
@@ -53,16 +58,16 @@ export function canonicalJson(value: unknown): string {
 }
 
 export interface BindingDescriptor {
-  readonly name?: string;
-  readonly kind: string;
-  readonly dtype?: string;
-  readonly shape?: readonly number[];
-  readonly stride?: readonly number[];
-  readonly alignmentBytes?: number;
-  readonly byteOffset?: number;
-  readonly byteLength?: number;
-  readonly addressSpace?: string;
-  readonly scalarValue?: string | number | boolean;
+  readonly name?: MaybeKnown<string>;
+  readonly kind: MaybeKnown<string>;
+  readonly dtype?: MaybeKnown<string>;
+  readonly shape?: MaybeKnown<readonly MaybeKnown<number>[]>;
+  readonly stride?: MaybeKnown<readonly MaybeKnown<number>[]>;
+  readonly alignmentBytes?: MaybeKnown<number>;
+  readonly byteOffset?: MaybeKnown<number>;
+  readonly byteLength?: MaybeKnown<number>;
+  readonly addressSpace?: MaybeKnown<string>;
+  readonly scalarValue?: MaybeKnown<string | number | boolean>;
 }
 
 export interface LaunchGeometryInput {
@@ -113,14 +118,15 @@ export interface ExecutionKeyInput {
   readonly launch?: MaybeKnown<LaunchGeometryInput>;
   readonly bindings?: MaybeKnown<readonly BindingDescriptor[]>;
   readonly toolchain?: MaybeKnown<ToolchainIdentityInput>;
-  readonly workloadKey?: IdentityKey;
+  readonly workloadKey?: MaybeKnown<IdentityKey | NotApplicable>;
   readonly hostProgramSha256?: MaybeKnown<string>;
   readonly syncGraphDigest?: MaybeKnown<string>;
-  readonly resourceAllocation?: MaybeKnown<Record<string, unknown>>;
+  readonly resourceAllocation?: MaybeKnown<Record<string, unknown> | NotApplicable>;
   readonly alignmentClass?: MaybeKnown<string>;
   readonly timingMethod?: MaybeKnown<string>;
   readonly harnessVersion?: MaybeKnown<string>;
-  readonly comparisonProtocol?: MaybeKnown<Record<string, unknown>>;
+  /** Optional: required only when reusing a comparison verdict across runs. */
+  readonly comparisonProtocol?: MaybeKnown<Record<string, unknown> | NotApplicable>;
 }
 
 export type IdentityKeyKind = "rdna.workload_key.v1" | "rdna.execution_key.v1";
@@ -138,43 +144,55 @@ export interface IdentityKey {
 }
 
 const isMissing = (v: unknown): boolean => v === undefined || v === null || isUnknown(v);
+const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v > 0;
+const isNonNegInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 
-function checkNonEmptyStr(v: unknown, path: string, unknowns: string[]): string | undefined {
-  if (isMissing(v) || typeof v !== "string" || v.trim().length === 0) {
-    unknowns.push(path);
-    return undefined;
+function normDim(v: unknown): [number, number, number] | UnknownPart {
+  if (Array.isArray(v) && v.length === 3 && v.every(isPosInt)) return [v[0], v[1], v[2]];
+  if (v && typeof v === "object" && !isUnknown(v)) {
+    const d = v as Partial<Dim3>;
+    if (isPosInt(d.x) && isPosInt(d.y) && isPosInt(d.z)) return [d.x, d.y, d.z];
   }
-  return v;
+  return UNKNOWN;
 }
 
-function normDim(v: unknown, path: string, unknowns: string[]): [number, number, number] | undefined {
-  if (isMissing(v)) {
+/** Walk the entire canonical tree so no nested unknown, null, undefined, empty string, or NaN can slip into a hash. */
+function walkUnknowns(value: unknown, path: string, unknowns: string[]): void {
+  if (value === undefined || value === null || isUnknown(value)) {
     unknowns.push(path);
-    return undefined;
+    return;
   }
-  if (Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === "number" && Number.isInteger(n) && n > 0)) {
-    return [v[0], v[1], v[2]];
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) unknowns.push(path);
+    return;
   }
-  if (v && typeof v === "object") {
-    const d = v as Partial<Dim3>;
-    if (
-      typeof d.x === "number" && Number.isInteger(d.x) && d.x > 0 &&
-      typeof d.y === "number" && Number.isInteger(d.y) && d.y > 0 &&
-      typeof d.z === "number" && Number.isInteger(d.z) && d.z > 0
-    ) {
-      return [d.x, d.y, d.z];
+  if (typeof value === "string") {
+    if (value.trim().length === 0) unknowns.push(path);
+    return;
+  }
+  if (typeof value === "boolean") return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) walkUnknowns(value[i], `${path}[${i}]`, unknowns);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      walkUnknowns(v, path ? `${path}.${k}` : k, unknowns);
     }
+    return;
   }
   unknowns.push(path);
-  return undefined;
 }
 
 function finishKey(
   kind: IdentityKeyKind,
   canonical: Record<string, unknown>,
-  unknowns: string[],
+  extraUnknowns: string[],
   artifactSha256?: string | null,
 ): IdentityKey {
+  const unknowns = [...extraUnknowns];
+  walkUnknowns(canonical, "", unknowns);
   const unknownParts = [...new Set(unknowns)].sort();
   if (unknownParts.length > 0) {
     return { kind, status: "incomplete", key: null, unknownParts, ...(artifactSha256 !== undefined ? { artifactSha256 } : {}), canonical };
@@ -189,141 +207,154 @@ const WORKLOAD_FIELDS: ReadonlyArray<keyof WorkloadKeyInput> = [
   "concurrentWorkload", "topology", "placement", "deviceIds", "powerState", "driver", "sdk",
 ];
 
-/** Build a content-addressed workload key; any omitted or unknown field disables reuse across runs. */
+/** Build a content-addressed workload key; any omitted or nested unknown field disables reuse across runs. */
 export function buildWorkloadKey(input: WorkloadKeyInput): IdentityKey {
-  const unknowns: string[] = [];
   const canonical: Record<string, unknown> = {};
-  for (const field of WORKLOAD_FIELDS) {
-    const v = input[field];
-    if (isMissing(v) || (typeof v === "string" && v.trim().length === 0)) {
-      unknowns.push(field);
-    } else if (typeof v === "number" && !Number.isFinite(v)) {
-      unknowns.push(field);
-    } else {
-      canonical[field] = v;
-    }
-  }
-  return finishKey("rdna.workload_key.v1", canonical, unknowns);
+  for (const field of WORKLOAD_FIELDS) canonical[field] = input[field];
+  return finishKey("rdna.workload_key.v1", canonical, []);
 }
 
-/** Build a content-addressed execution key binding finalized artifact bytes to launch, bindings, and toolchain. */
+function normalizeBinding(b: unknown): unknown {
+  if (isMissing(b) || typeof b !== "object" || Array.isArray(b)) return UNKNOWN;
+  const src = b as BindingDescriptor;
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (v !== undefined) clean[k] = v;
+  }
+  clean.kind = isNonEmptyStr(src.kind) ? src.kind : UNKNOWN;
+  if (clean.kind === "buffer") {
+    clean.dtype = isNonEmptyStr(src.dtype) ? src.dtype : UNKNOWN;
+    if (Array.isArray(src.shape) && src.shape.length > 0) {
+      const dims: unknown[] = [];
+      for (let i = 0; i < src.shape.length; i++) dims.push(isNonNegInt(src.shape[i]) ? src.shape[i] : UNKNOWN);
+      clean.shape = dims;
+    } else {
+      clean.shape = UNKNOWN;
+    }
+    clean.alignmentBytes = isPosInt(src.alignmentBytes) ? src.alignmentBytes : UNKNOWN;
+    clean.byteOffset = isNonNegInt(src.byteOffset) ? src.byteOffset : UNKNOWN;
+  } else if (clean.kind === "scalar") {
+    const sv = src.scalarValue;
+    const svOk = (typeof sv === "number" && Number.isFinite(sv)) || typeof sv === "boolean" || isNonEmptyStr(sv);
+    clean.scalarValue = svOk ? sv : UNKNOWN;
+  }
+  return clean;
+}
+
+const REQUIRED_EXECUTION_CONTEXT = [
+  "hostProgramSha256",
+  "syncGraphDigest",
+  "resourceAllocation",
+  "alignmentClass",
+  "timingMethod",
+  "harnessVersion",
+] as const;
+
+/** Build a content-addressed execution key binding finalized artifact bytes to launch, bindings, toolchain, and host context. */
 export function buildExecutionKey(input: ExecutionKeyInput): IdentityKey {
-  const unknowns: string[] = [];
+  const extraUnknowns: string[] = [];
   const canonical: Record<string, unknown> = {};
   let artifactSha256: string | null = null;
 
   // 1. Finalized artifact participants
-  if (isMissing(input.artifacts) || !Array.isArray(input.artifacts) || input.artifacts.length === 0) {
-    unknowns.push("artifacts");
+  if (!Array.isArray(input.artifacts) || input.artifacts.length === 0) {
+    canonical.artifacts = UNKNOWN;
   } else {
-    const normArts: Array<Record<string, unknown>> = [];
+    const normArts: unknown[] = [];
     let allHashesKnown = true;
-    input.artifacts.forEach((a, i) => {
-      const target = checkNonEmptyStr(a.target, `artifacts[${i}].target`, unknowns);
-      const sha = checkNonEmptyStr(a.sha256, `artifacts[${i}].sha256`, unknowns);
-      const format = a.format !== undefined ? checkNonEmptyStr(a.format, `artifacts[${i}].format`, unknowns) : undefined;
-      if (!sha) allHashesKnown = false;
-      normArts.push({ target, sha256: sha, ...(format !== undefined ? { format } : {}), ...(a.role !== undefined ? { role: a.role } : {}) });
-    });
+    for (let i = 0; i < input.artifacts.length; i++) {
+      const a = input.artifacts[i];
+      if (isMissing(a) || typeof a !== "object") {
+        allHashesKnown = false;
+        normArts.push(UNKNOWN);
+        continue;
+      }
+      if (!isNonEmptyStr(a.target) || !isNonEmptyStr(a.sha256) || (a.format !== undefined && !isNonEmptyStr(a.format))) {
+        allHashesKnown = false;
+      }
+      normArts.push({
+        target: a.target,
+        sha256: a.sha256,
+        ...(a.format !== undefined ? { format: a.format } : {}),
+        ...(a.role !== undefined ? { role: a.role } : {}),
+      });
+    }
     canonical.artifacts = normArts;
     if (allHashesKnown) {
-      artifactSha256 = normArts.length === 1 ? (normArts[0].sha256 as string) : hashBytes(canonicalJson(normArts));
+      artifactSha256 =
+        normArts.length === 1
+          ? ((normArts[0] as Record<string, unknown>).sha256 as string)
+          : hashBytes(canonicalJson(normArts));
     }
   }
 
   // 2. Entry points
-  if (isMissing(input.entryPoints) || !Array.isArray(input.entryPoints) || input.entryPoints.length === 0) {
-    unknowns.push("entryPoints");
+  if (!Array.isArray(input.entryPoints) || input.entryPoints.length === 0) {
+    canonical.entryPoints = UNKNOWN;
   } else {
-    const eps: string[] = [];
-    input.entryPoints.forEach((e, i) => {
-      const s = checkNonEmptyStr(e, `entryPoints[${i}]`, unknowns);
-      if (s) eps.push(s.replace(/^@/, ""));
-    });
+    const eps: unknown[] = [];
+    for (let i = 0; i < input.entryPoints.length; i++) {
+      const e = input.entryPoints[i];
+      eps.push(typeof e === "string" ? e.replace(/^@/, "") : e);
+    }
     canonical.entryPoints = eps;
   }
 
   // 3. Launch geometry
-  if (isMissing(input.launch) || typeof input.launch !== "object") {
-    unknowns.push("launch");
+  if (isMissing(input.launch) || typeof input.launch !== "object" || Array.isArray(input.launch)) {
+    canonical.launch = UNKNOWN;
   } else {
     const l = input.launch;
-    const workgroupSize = normDim(l.workgroupSize, "launch.workgroupSize", unknowns);
-    const grid = normDim(l.grid, "launch.grid", unknowns);
-    const waveOk = !isMissing(l.waveSize) && typeof l.waveSize === "number" && Number.isInteger(l.waveSize) && l.waveSize > 0;
-    if (!waveOk) unknowns.push("launch.waveSize");
-    canonical.launch = { workgroupSize, grid, waveSize: waveOk ? l.waveSize : undefined };
+    canonical.launch = {
+      workgroupSize: normDim(l.workgroupSize),
+      grid: normDim(l.grid),
+      waveSize: isPosInt(l.waveSize) ? l.waveSize : UNKNOWN,
+    };
   }
 
-  // 4. Bindings / arguments
-  if (isMissing(input.bindings) || !Array.isArray(input.bindings)) {
-    unknowns.push("bindings");
+  // 4. Bindings / arguments (buffers require dtype, shape, alignmentBytes, byteOffset; scalars require scalarValue)
+  if (!Array.isArray(input.bindings)) {
+    canonical.bindings = UNKNOWN;
   } else {
-    const normBindings: Array<Record<string, unknown>> = [];
-    input.bindings.forEach((b, i) => {
-      if (isMissing(b) || typeof b !== "object") {
-        unknowns.push(`bindings[${i}]`);
-        return;
-      }
-      const clean: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(b)) {
-        if (v === undefined) continue;
-        if (isUnknown(v)) unknowns.push(`bindings[${i}].${k}`);
-        else clean[k] = v;
-      }
-      if (typeof clean.kind !== "string" || !clean.kind) unknowns.push(`bindings[${i}].kind`);
-      normBindings.push(clean);
-    });
+    const normBindings: unknown[] = [];
+    for (let i = 0; i < input.bindings.length; i++) normBindings.push(normalizeBinding(input.bindings[i]));
     canonical.bindings = normBindings;
   }
 
   // 5. Toolchain version & compiler flags
-  if (isMissing(input.toolchain) || typeof input.toolchain !== "object") {
-    unknowns.push("toolchain");
+  if (isMissing(input.toolchain) || typeof input.toolchain !== "object" || Array.isArray(input.toolchain)) {
+    canonical.toolchain = UNKNOWN;
   } else {
     const tc = input.toolchain;
-    const sdkVersion = checkNonEmptyStr(tc.sdkVersion, "toolchain.sdkVersion", unknowns);
-    const target = checkNonEmptyStr(tc.target, "toolchain.target", unknowns);
-    const format = checkNonEmptyStr(tc.format, "toolchain.format", unknowns);
-    let flags: readonly string[] | undefined;
-    if (isMissing(tc.flags) || !Array.isArray(tc.flags) || !tc.flags.every((f) => typeof f === "string")) {
-      unknowns.push("toolchain.flags");
-    } else {
-      flags = [...tc.flags];
+    let flags: unknown = UNKNOWN;
+    if (Array.isArray(tc.flags)) {
+      const arr: unknown[] = [];
+      for (let i = 0; i < tc.flags.length; i++) arr.push(typeof tc.flags[i] === "string" ? tc.flags[i] : UNKNOWN);
+      flags = arr;
     }
-    canonical.toolchain = { sdkVersion, target, format, flags };
+    canonical.toolchain = { sdkVersion: tc.sdkVersion, target: tc.target, format: tc.format, flags };
   }
 
-  // 6. Optional workload key & host/comparison context
-  if (input.workloadKey !== undefined) {
-    if (input.workloadKey.kind !== "rdna.workload_key.v1" || input.workloadKey.status !== "complete" || !input.workloadKey.key) {
-      const parts = input.workloadKey.unknownParts.length ? input.workloadKey.unknownParts : [""];
-      for (const p of parts) unknowns.push(p ? `workload.${p}` : "workload");
-    } else {
-      canonical.workloadKey = input.workloadKey.key;
-    }
+  // 6. Required workload key & host/execution context (omitted = unknown; pass NOT_APPLICABLE when not applicable)
+  if (input.workloadKey === NOT_APPLICABLE) {
+    canonical.workloadKey = NOT_APPLICABLE;
+  } else if (isMissing(input.workloadKey)) {
+    canonical.workloadKey = UNKNOWN;
+  } else if (typeof input.workloadKey !== "object" || input.workloadKey.kind !== "rdna.workload_key.v1") {
+    extraUnknowns.push("workloadKey");
+  } else if (input.workloadKey.status !== "complete" || !isNonEmptyStr(input.workloadKey.key)) {
+    const parts = input.workloadKey.unknownParts.length ? input.workloadKey.unknownParts : [""];
+    for (const p of parts) extraUnknowns.push(p ? `workloadKey.${p}` : "workloadKey");
+  } else {
+    canonical.workloadKey = input.workloadKey.key;
   }
 
-  const optionalKeys = [
-    "hostProgramSha256",
-    "syncGraphDigest",
-    "resourceAllocation",
-    "alignmentClass",
-    "timingMethod",
-    "harnessVersion",
-    "comparisonProtocol",
-  ] as const;
-  for (const k of optionalKeys) {
-    if (input[k] === undefined) continue;
-    const v = input[k];
-    if (v === null || isUnknown(v) || (typeof v === "string" && v.trim().length === 0)) {
-      unknowns.push(k);
-    } else {
-      canonical[k] = v;
-    }
-  }
+  for (const k of REQUIRED_EXECUTION_CONTEXT) canonical[k] = input[k];
 
-  return finishKey("rdna.execution_key.v1", canonical, unknowns, artifactSha256);
+  // 7. comparisonProtocol stays optional (needed only when reusing a comparison verdict)
+  if (input.comparisonProtocol !== undefined) canonical.comparisonProtocol = input.comparisonProtocol;
+
+  return finishKey("rdna.execution_key.v1", canonical, extraUnknowns, artifactSha256);
 }
 
 /** True iff both keys have the same kind, are complete, and share the same digest. Incomplete keys never match. */

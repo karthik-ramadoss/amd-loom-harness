@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { buildOffline } from "../lib/rdna/build.ts";
 import { readCompileReport } from "../lib/rdna/evidence.ts";
 import {
+  NOT_APPLICABLE,
   UNKNOWN,
   buildExecutionKey,
   buildWorkloadKey,
@@ -56,6 +57,13 @@ function baseExec(overrides: Partial<ExecutionKeyInput> = {}): ExecutionKeyInput
       { name: "out", kind: "buffer", dtype: "f32", shape: [32], alignmentBytes: 16, byteOffset: 0, byteLength: 128 },
     ],
     toolchain: { sdkVersion: "0.3.0", target: "amdgpu:gfx1151", format: "amdgpu-hsaco", flags: ["--compile-report=details"] },
+    workloadKey: NOT_APPLICABLE,
+    hostProgramSha256: NOT_APPLICABLE,
+    syncGraphDigest: NOT_APPLICABLE,
+    resourceAllocation: NOT_APPLICABLE,
+    alignmentClass: "16B",
+    timingMethod: "hal-dispatch",
+    harnessVersion: "0.1.0",
     ...overrides,
   };
 }
@@ -132,7 +140,7 @@ test("any unknown part marks the key incomplete, names the missing part, and nev
   const execWithBadWl = buildExecutionKey(baseExec({ workloadKey: badWl }));
   assert.equal(execWithBadWl.status, "incomplete");
   assert.equal(execWithBadWl.key, null);
-  assert.deepEqual(execWithBadWl.unknownParts, ["workload.driver", "workload.powerState"]);
+  assert.deepEqual(execWithBadWl.unknownParts, ["workloadKey.driver", "workloadKey.powerState"]);
 });
 
 test("launchFromEvidence bridges static and dynamic-grid fixtures into complete vs incomplete keys", () => {
@@ -161,7 +169,7 @@ test("launchFromEvidence bridges static and dynamic-grid fixtures into complete 
   // Passing an execution key where a workload key is expected cannot silently complete.
   const wrongKind = buildExecutionKey(baseExec({ workloadKey: kStat }));
   assert.equal(wrongKind.status, "incomplete");
-  assert.deepEqual(wrongKind.unknownParts, ["workload"]);
+  assert.deepEqual(wrongKind.unknownParts, ["workloadKey"]);
   assert.equal(keysMatch(wrongKind, wrongKind), false);
 });
 
@@ -217,4 +225,125 @@ test("distinct sources yielding byte-identical HSACOs compose through buildOffli
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("omitted execution-key parts yield incomplete keys while explicit not_applicable completes; comparisonProtocol stays optional", () => {
+  const full = (): ExecutionKeyInput => ({
+    ...baseExec(),
+    workloadKey: buildWorkloadKey(baseWorkload()),
+    hostProgramSha256: hashBytes("host-v1"),
+    syncGraphDigest: hashBytes("sync-v1"),
+    resourceAllocation: { ringBytes: 4096 },
+    alignmentClass: "16B",
+    timingMethod: "hal-dispatch",
+    harnessVersion: "0.1.0",
+  });
+
+  const complete = buildExecutionKey(full());
+  assert.equal(complete.status, "complete");
+
+  const requiredFields = [
+    "workloadKey",
+    "hostProgramSha256",
+    "syncGraphDigest",
+    "resourceAllocation",
+    "alignmentClass",
+    "timingMethod",
+    "harnessVersion",
+  ] as const;
+  for (const field of requiredFields) {
+    const omitted = full();
+    delete (omitted as Record<string, unknown>)[field];
+    const k1 = buildExecutionKey(omitted);
+    const k2 = buildExecutionKey(omitted);
+    assert.equal(k1.status, "incomplete", `omitting ${field} must mark key incomplete`);
+    assert.equal(k1.key, null);
+    assert.ok(k1.unknownParts.includes(field), `unknownParts should name ${field}, got ${k1.unknownParts}`);
+    assert.equal(keysMatch(k1, k2), false, `two runs omitting ${field} must never match`);
+  }
+
+  // Explicit NOT_APPLICABLE completes and hashes differently from a real value.
+  const naHost = buildExecutionKey({ ...full(), hostProgramSha256: NOT_APPLICABLE });
+  assert.equal(naHost.status, "complete");
+  assert.equal(keysMatch(complete, naHost), false);
+  const naWlAndRes = buildExecutionKey({ ...full(), workloadKey: NOT_APPLICABLE, resourceAllocation: NOT_APPLICABLE });
+  assert.equal(naWlAndRes.status, "complete");
+  assert.equal(keysMatch(complete, naWlAndRes), false);
+
+  // comparisonProtocol may stay omitted, but if explicitly supplied with an unknown part it fails.
+  const withProto = buildExecutionKey({ ...full(), comparisonProtocol: { pairs: 4 } });
+  assert.equal(withProto.status, "complete");
+  assert.equal(keysMatch(complete, withProto), false);
+  const badProto = buildExecutionKey({ ...full(), comparisonProtocol: { pairs: UNKNOWN } });
+  assert.equal(badProto.status, "incomplete");
+  assert.deepEqual(badProto.unknownParts, ["comparisonProtocol.pairs"]);
+});
+
+test("nested unknowns, nulls, and undefined array entries are caught by path and never match", () => {
+  const w1 = buildWorkloadKey({ ...baseWorkload(), shape: { seq: UNKNOWN as unknown as number } });
+  const w2 = buildWorkloadKey({ ...baseWorkload(), shape: { seq: UNKNOWN as unknown as number } });
+  assert.equal(w1.status, "incomplete");
+  assert.deepEqual(w1.unknownParts, ["shape.seq"]);
+  assert.equal(keysMatch(w1, w2), false);
+
+  const wArr = buildWorkloadKey({ ...baseWorkload(), seedSet: [1234, undefined as unknown as number] });
+  assert.equal(wArr.status, "incomplete");
+  assert.deepEqual(wArr.unknownParts, ["seedSet[1]"]);
+
+  const full: ExecutionKeyInput = {
+    ...baseExec(),
+    workloadKey: buildWorkloadKey(baseWorkload()),
+    hostProgramSha256: hashBytes("host-v1"),
+    syncGraphDigest: hashBytes("sync-v1"),
+    resourceAllocation: { ring: UNKNOWN, slots: [1, undefined, null] },
+    alignmentClass: "16B",
+    timingMethod: "hal-dispatch",
+    harnessVersion: "0.1.0",
+  };
+  const e1 = buildExecutionKey(full);
+  const e2 = buildExecutionKey(full);
+  assert.equal(e1.status, "incomplete");
+  assert.deepEqual(e1.unknownParts, [
+    "resourceAllocation.ring",
+    "resourceAllocation.slots[1]",
+    "resourceAllocation.slots[2]",
+  ]);
+  assert.equal(keysMatch(e1, e2), false);
+});
+
+test("buffer and scalar bindings require their semantic fields to be known", () => {
+  const baseFull = (bindings: ExecutionKeyInput["bindings"]): ExecutionKeyInput => ({
+    ...baseExec({ bindings }),
+    workloadKey: buildWorkloadKey(baseWorkload()),
+    hostProgramSha256: hashBytes("host-v1"),
+    syncGraphDigest: hashBytes("sync-v1"),
+    resourceAllocation: { ringBytes: 4096 },
+    alignmentClass: "16B",
+    timingMethod: "hal-dispatch",
+    harnessVersion: "0.1.0",
+  });
+
+  const bufCases: Array<[string, Record<string, unknown>, string]> = [
+    ["missing dtype", { kind: "buffer", shape: [32], alignmentBytes: 16, byteOffset: 0 }, "bindings[0].dtype"],
+    ["missing shape", { kind: "buffer", dtype: "f16", alignmentBytes: 16, byteOffset: 0 }, "bindings[0].shape"],
+    ["missing alignmentBytes", { kind: "buffer", dtype: "f16", shape: [32], byteOffset: 0 }, "bindings[0].alignmentBytes"],
+    ["missing byteOffset", { kind: "buffer", dtype: "f16", shape: [32], alignmentBytes: 16 }, "bindings[0].byteOffset"],
+    ["unknown in shape", { kind: "buffer", dtype: "f16", shape: [32, UNKNOWN], alignmentBytes: 16, byteOffset: 0 }, "bindings[0].shape[1]"],
+  ];
+  for (const [label, b, expectedPath] of bufCases) {
+    const k = buildExecutionKey(baseFull([b as never]));
+    assert.equal(k.status, "incomplete", `${label} must be incomplete`);
+    assert.ok(k.unknownParts.includes(expectedPath), `${label}: expected ${expectedPath} in ${k.unknownParts}`);
+  }
+
+  const badScalar = buildExecutionKey(baseFull([{ kind: "scalar", name: "n" }]));
+  assert.equal(badScalar.status, "incomplete");
+  assert.deepEqual(badScalar.unknownParts, ["bindings[0].scalarValue"]);
+
+  // Zero and false are valid known scalar values (never confused with missing).
+  const okScalars = buildExecutionKey(baseFull([
+    { kind: "scalar", name: "n", scalarValue: 0 },
+    { kind: "scalar", name: "flag", scalarValue: false },
+  ]));
+  assert.equal(okScalars.status, "complete");
 });

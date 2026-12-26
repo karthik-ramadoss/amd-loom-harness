@@ -37,9 +37,9 @@ which idea gets tried next, so the helpers feed one ranked queue, and that queue
 
 ## The parts
 
-**Worker.** The pi agent that writes kernels and runs trials (`loom_try`, `loom_profile`, `loom_lead`, `loom_note`).
-It stays the author of its changes; the rest of the system only decides what it sees first. Its own ideas come first
-on a hot spot until it is stuck (docs/creativity.md).
+**Worker.** The agent (pi, or Claude Code or agy: docs/agents.md) that writes kernels and runs trials (`loom_try`,
+`loom_profile`, `loom_lead`, `loom_note`). It stays the author of its changes; the rest of the system only decides
+what it sees first. Its own ideas come first on a hot spot until it is stuck (docs/creativity.md).
 
 **Implementer** (`loom_implement`, extensions/companion.ts; `implement.enabled`, on by default). Once the worker has
 decided a change, it hands it over with a brief (goal and mechanism, files and functions, the change, constraints,
@@ -624,11 +624,12 @@ is refused, with an infra event, when loom-compile on that PATH or $LOOM_VENV/bi
 a different hrx-loom than the configured venv (lib/sdkcheck.ts).
 Agents in herdr (docs/terminal-mux.md): lib/mux.ts is the one place that types into, reads and drives panes (tmux `%N`
 or herdr pane id, `w5:pA` included, or agent name); `ping` reports an agent mid-turn as busy, not as an error. `loom-pi
-pane new` (lib/herdrlaunch.ts) starts pi on the workspace's `piModel` and `thinking` (refused with no model), in the
-caller's herdr workspace, Claude with its folder pre-trusted and its own session id, and records every agent in
-`~/.cache/loom-harness/agents.json` (lib/agents.ts). `pane list|close|rename|move|keys|answer|relaunch|restore` work
-from that registry and herdr's `agent.list`, reconciled on every read; relaunch and restore never start a live agent
-twice and name an unnamed one again instead. Overseers' cheat sheet: claude/skills/loom-overseer/SKILL.md.
+pane new` (lib/herdrlaunch.ts) starts pi on the workspace's `piModel` and `thinking`, or with `--cli` / `agents.cli` Claude
+Code or agy on `agents.<cli>` (refused with no model), in the caller's herdr workspace, Claude with its folder
+pre-trusted and its own session id, and records every agent in `~/.cache/loom-harness/agents.json` (lib/agents.ts).
+`pane list|close|rename|move|keys|answer|relaunch|restore` work from that registry and herdr's `agent.list`,
+reconciled on every read; relaunch and restore never start a live agent twice and name an unnamed one again instead.
+Overseers' cheat sheet: claude/skills/loom-overseer/SKILL.md.
 Overseer state (lib/overseerstate.ts, templates/overseer/): a Claude Code overseer keeps OVERSEER_STATE.md (user rules,
 goals, lanes, decisions, open questions, merge state, machines, one-off next checks; template
 templates/overseer/OVERSEER_STATE.md). A SessionStart hook with matcher `compact|resume` (Claude Code's sources:
@@ -647,8 +648,14 @@ min(model context window, value), and compaction fires at that window less a sum
 `DISABLE_COMPACT` would turn auto-compaction off.
 
 Other agent CLIs (`agents`, `--cli`; docs/agents.md): a lane on Claude Code or agy runs the same extensions in an agent
-host beside the CLI (lib/host/host.ts, pi's extension API for them), with an adapter for its hooks and the tools over MCP.
-`agents.cli` (default pi) and `agents.claude` / `agents.agy` { model, effort, args, bin }.
+host beside the CLI. `agents.cli` (default pi) and `agents.claude` / `agents.agy` { model, effort, args, bin }.
+- lib/host/host.ts: the part of pi's extension API the extensions use, with the message queue and the idle state.
+- lib/host/claude.ts, lib/host/agy.ts (lib/host/adapter.ts): each CLI's hooks as pi's events, and messages as hook answers.
+- lib/host/server.ts: the host's unix socket, for the hooks and for the tools over MCP.
+- lib/host/launch.ts: what each CLI is started with, and the host's restart on a reload or a crash.
+- scripts/agent-host.mjs is the host process; scripts/host-client.mjs the hook command, the MCP server and the idle
+  waiter. config/AGENTS.hosted.md is added to such a lane's prompt.
+- Not loaded there, because they work on pi's own requests or terminal: keepwarm, memshare, herdr, dialogs.
 
 ## What the worker sees
 

@@ -9,6 +9,7 @@ docs/architecture.md; this page is only the how.
 
 You need:
 - **Node.js** and **pi** 1.5 or newer (`pi --version`), with your model provider set up in `~/.pi/agent/models.json`.
+- For lanes or overseers on **Claude Code** or **agy** (Antigravity CLI): that CLI on your PATH, signed in.
 - **This repo**, and `bin/loom-pi` on your PATH (or call it by its full path), e.g.
   `ln -s ~/Projects/loom-harness/bin/loom-pi ~/.local/bin/loom-pi`.
 - **herdr** 0.9.5 or newer (`herdr --version`). Start its server once: running `herdr` starts it and attaches you.
@@ -39,9 +40,14 @@ loom-pi pane new NAME DIR --herdr-workspace PROJECT
 loom-pi pane ping NAME "Read KICKOFF.md, then start the work queue."
 ```
 
-A lane can run on Claude Code or agy instead of pi: `--cli claude|agy`, or `agents.cli` in its `loom-distro.json`, with
-`agents.claude.model` or `agents.agy.model`. Everything below works the same; docs/agents.md says what differs, and why an
-unattended one needs its permission prompts turned off.
+A lane can run on Claude Code or agy instead of pi:
+
+```sh
+loom-pi pane new NAME DIR --cli claude      # or agy; or set agents.cli in DIR's loom-distro.json
+```
+
+Its model is `agents.claude.model` or `agents.agy.model`. Everything below works the same. docs/agents.md says what differs,
+how to move a running lane, how to set when it compacts, and why an unattended one needs its permission prompts turned off.
 
 A project's overseer (Claude Code) lives in the same herdr workspace as its agents:
 
@@ -50,7 +56,7 @@ loom-pi pane new qwen4-overseer ~/Projects/loom --herdr-workspace qwen4 --kind c
 ```
 
 With `--kind claude` (or `agy`), herdr starts that CLI in the new tab, without the harness, and names it; the arguments
-after `--` go to it.
+after `--` go to it. (`--cli` is the other thing: a lane, with the harness, on that CLI.)
 The folder is trusted for Claude first (`~/.claude.json`), so its folder-trust dialog does not stop the start, and
 the session gets its own id (`--session-id`), so `loom-pi pane relaunch NAME --resume` finds it again.
 It also gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000` (`--compact-window N` to change, 0 to leave it unset), so its
@@ -213,17 +219,18 @@ loom-pi pause --reason "TEXT"   # in the workspace: it checkpoints and writes a 
 loom-pi resume                  # checks what changed while paused, then continues
 ```
 
-To restart an agent: quit it in its pane (`ctrl+c` twice), then `loom-pi pane relaunch NAME --resume` (same folder,
+To restart an agent: quit it in its pane (`ctrl+c` twice), then `loom-pi pane relaunch NAME --resume` (same folder, CLI,
 model, name and mail role, its last session), or plain `loom-pi DIR -- --continue` in the same pane. After an OOM or a
 herdr restart, `loom-pi pane restore` brings back every recorded agent of the project you are in (`--all`: every
-project), resumed; an agent that is still live is left alone, and one herdr brought back unnamed is named again. `loom-pi reload` loads new harness code into
-running agents at a safe moment.
+project), resumed; an agent that is still live is left alone, and one herdr brought back unnamed is named again.
+`loom-pi reload` loads new harness code into running agents at a safe moment (for a lane on Claude Code or agy, into its
+agent host).
 
 A watchdog from outside herdr notices when herdr's server dies or an agent is gone (2026-12-08: an OOM kill took herdr
 and three projects down unnoticed). `loom-pi watchdog --once` looks now; `loom-pi watchdog install` prints the systemd
 --user commands for a timer every 2 minutes and for herdr's server in its own OOM-protected unit (it installs nothing).
 Each new problem is an incident event in the lane's workspace and a ping to `<project>-overseer`; with `--restart` a
-dead lane starts again with `--continue`. It reads the agent registry (`~/.cache/loom-harness/agents.json`).
+dead lane starts again on its own CLI with `--continue`. It reads the agent registry (`~/.cache/loom-harness/agents.json`).
 
 Machine leases are kept alive the same way. Put your lab tool's commands in a workspace's loom-distro.json, for
 example `"leases": {"list": "mylab leases --json", "extend": "mylab extend {machine} --hours {hours}"}` (the list

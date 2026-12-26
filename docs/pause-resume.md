@@ -1,6 +1,7 @@
 # Pause and resume
 
-Status: design (2026-11-23), not built.
+Status: the design (2026-11-23) of `loom-pi pause` and `loom-pi resume` (lib/pause.ts). Both work for lanes on Claude Code
+and agy too (docs/agents.md); there the harness does not compact at step 4, because those CLIs do that themselves.
 
 ## What exists today, and why it is not enough
 

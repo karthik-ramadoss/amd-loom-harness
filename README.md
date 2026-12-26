@@ -2,17 +2,18 @@
 
 A harness for porting and optimizing [Loom](https://loom-fun.github.io/loom-dev/) model kernels with coding agents.
 
-It runs a fleet of [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) agents, each optimizing one
-part of a model port on real hardware (AMD Strix Halo and Radeon GPUs today), for hours at a time and with little
+It runs a fleet of coding agents ([pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent),
+[Claude Code](https://claude.com/claude-code) or agy, the Antigravity CLI, chosen per agent), each optimizing one part of a
+model port on real hardware (AMD Strix Halo and Radeon GPUs today), for hours at a time and with little
 human attention. Every change is measured: it is built, benchmarked against the current best in paired runs, checked
 for correctness, and kept only when the measurement says it is better. The harness keeps the record of what was tried,
 what worked and what did not, so agents build on each other's results instead of repeating them.
 
 ## How it works
 
-- **Lanes.** A lane is one agent (pi, or Claude Code or agy) working in one directory on one goal: decode speed, long-context prefill, a
-  kernel family, a port to new hardware. It proposes a change, runs it on a GPU, and keeps or rejects it from the
-  numbers. Lanes of one project share their GPUs, their mail and their list of closed doors.
+- **Lanes.** A lane is one agent working in one directory on one goal: decode speed, long-context prefill, a kernel
+  family, a port to new hardware. It proposes a change, runs it on a GPU, and keeps or rejects it from the numbers.
+  Lanes of one project share their GPUs, their mail and their list of closed doors, whatever CLI each runs on.
 - **Overseers.** Each project has one [Claude Code](https://claude.com/claude-code) session that steers its lanes:
   it sets the backlog, answers questions and moves work between lanes. The harness wakes it only when something needs
   a decision.
@@ -39,7 +40,8 @@ What keeps the fleet working without a person:
 ## Install
 
 You need Node.js, [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) 1.5 or newer with your model
-provider set up, and [herdr](https://github.com/herdrdev/herdr) 0.9.5 or newer.
+provider set up, and [herdr](https://github.com/herdrdev/herdr) 0.9.5 or newer. For lanes on Claude Code or agy, that CLI
+too, signed in.
 
 ```sh
 git clone https://github.com/loom-fun/loom-harness.git
@@ -47,7 +49,7 @@ cd loom-harness && npm install
 ln -s "$PWD/bin/loom-pi" ~/.local/bin/loom-pi
 ```
 
-`loom-pi` is the command-line tool: it starts pi with the harness loaded and drives the fleet. For overseers, install
+`loom-pi` is the command-line tool: it starts an agent with the harness loaded and drives the fleet. For overseers, install
 their cheat sheet for Claude Code:
 
 ```sh
@@ -58,7 +60,7 @@ cp -r claude/skills/loom-overseer ~/.claude/skills/
 
 ```sh
 loom-pi init                                     # in a workspace directory: writes loom-distro.json
-loom-pi pane new my-lane . --herdr-workspace my-project
+loom-pi pane new my-lane . --herdr-workspace my-project   # on pi; --cli claude or --cli agy for another CLI
 loom-pi pane ping my-lane "Read KICKOFF.md, then start the work queue."
 loom-pi pane list                                # every agent: project, pane, state, folder
 loom-pi digest --wait --project my-project       # wait until something needs you (3 h heartbeat)

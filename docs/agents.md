@@ -18,10 +18,22 @@ loom-pi pane new helper DIR --kind agy         # plain agy without the harness, 
 }
 ```
 
-`cli` is what this workspace's lane runs on when `--cli` does not say. `model`, `effort` and `args` go to that CLI unless
-the command line gives its own after `--` (`agy models` lists the names agy takes). `pane new` refuses a lane without a model, as it does for `piModel`. Put flags
-that must last in `args`; `bin` names a wrapper script that runs the CLI (default the CLI itself, on PATH): `loom-pi resume` starts a closed lane again with its model and `args`, not with what was typed
-after `--`.
+- `cli` is what this workspace's lane runs on when `--cli` does not say.
+- `model`, `effort` and `args` go to that CLI unless the command line gives its own after `--`. `agy models` lists the
+  names agy takes. `pane new` refuses a lane without a model, as it does for `piModel`.
+- Flags that must last belong in `args`: `loom-pi resume` starts a closed lane again with its model and `args`, not with
+  what was typed after `--`.
+- `bin` names a wrapper script that runs the CLI (default: the CLI itself, on PATH).
+
+**Compaction.** The CLI compacts by itself. For Claude Code, set the size in the lane's `.claude/settings.local.json`:
+
+```json
+{ "autoCompactWindow": 600000 }
+```
+
+It then compacts a little below that (at about 570k), and without the setting only near the model's own limit.
+`claudeAgent.autoCompactWindow` (200k by default) is for plain sessions and overseers (`--kind claude`), not for lanes. agy
+has no such setting that we know of.
 
 **Permissions.** pi asks for none; Claude Code and agy do. Only the harness's own tools are allowed in advance, so a
 lane left alone stops at its first shell command. The prompt raises a `question` event, and `loom-pi pane answer NAME
@@ -57,7 +69,24 @@ hooks into pi's events and the extensions' messages into the hooks' answers.
 A woken agent shows a line starting `[loom]`; the message itself is in that turn's context. A message over 9,500
 characters is cut there and whole in `STATE/host/messages/`.
 
-What each CLI is given:
+### The tools over MCP
+
+The extensions register their tools with the host, and the MCP server `loom` hands them to the CLI with the same names
+and parameters as on pi (`loom_submit`, `job_start`, `loom_note`, `loom_post`, ...). It is a bridge without logic of its
+own: stdio on the CLI's side, the host's socket on the other.
+
+- They are allowed without a prompt, and Claude Code loads them all at the start. Claude Code calls them
+  `mcp__loom__NAME`; in agy the server is `loomhost_loom`.
+- A call may take long (`job_status` waits up to an hour): agy's limit of 3 minutes per call is raised to 2 hours.
+- When the host restarts, the bridge connects again by itself. A call that was under way ends with an error that says to
+  check what it did before calling again.
+- A tool that is switched off for the lane is not offered; a call to it says that `loom-distro.json` may have it off.
+- pi's own tools are not served: the CLI has its own for reading, editing and the shell, and the guard checks those
+  through the hooks.
+- The socket is private to the user, one per launcher. Without it (the CLI opened by hand in a lane's folder) the hooks
+  and the server do nothing.
+
+### What each CLI is given
 
 - Claude Code: everything on its command line, from `STATE/host/claude/`. Nothing is written to `~/.claude`, except the
   folder's trust in `~/.claude.json` with `pane new`. A lane's own `--settings` is refused, because its hooks are there:
@@ -76,11 +105,29 @@ opens with a short turn of its own ("reply READY"), and messages wait for its en
 The host restarts on `loom-pi reload` (the new code) and after a crash (an `incident` event). Its log is
 `STATE/host/host.log`; `loom-pi DIR --cli X --dry-run` prints what would run.
 
+## Moving a lane to another CLI
+
+The conversation does not carry over. The folder, notes, queue, jobs and mail do, so let the lane write a handoff first:
+
+```sh
+cd DIR
+loom-pi pause --reason "moving to Claude Code: put everything a new session needs in the handoff"
+loom-pi status                       # until it says paused
+# set "agents" in loom-distro.json
+loom-pi bless --no-reload            # accept the changed config
+loom-pi pane close NAME && loom-pi pane new NAME DIR --herdr-workspace PROJECT
+loom-pi resume --skip-checks         # the new session gets the handoff
+```
+
+Going back is the same with `"cli": "pi"`; `-- --continue` on `pane new` then picks up the old pi conversation.
+
+Use this version's `loom-pi` for such lanes. An older checkout's `tell`, `mail` and `digest` reach them, but its `pane`
+commands misread agy's screen and cannot start them again.
+
 ## What differs from a pi lane
 
-- Compaction is the CLI's own: the harness neither asks for a checkpoint first nor chooses the moment, and the
-  `compaction` settings do nothing. Claude Code gets the harness's state and the standing rules again afterwards. No
-  auto-compact window is set for a lane (`claudeAgent.autoCompactWindow` is for `--kind claude`).
+- Compaction is the CLI's own (above): the harness neither asks for a checkpoint first nor chooses the moment, and the
+  `compaction` settings do nothing. Claude Code gets the harness's state and the standing rules again afterwards.
 - `keepWarm`, `agent.location: "local"` and `dismissDialogs` work on pi's own requests and dialogs, and do nothing here.
 - agy needs herdr or tmux: outside them nothing can wake it, and messages wait for its next turn.
 - A background command of the CLI's own is not a job of the harness. The lane is not taken as out of work while one runs,
@@ -88,4 +135,5 @@ The host restarts on `loom-pi reload` (the new code) and after a crash (an `inci
 - `loom-pi headless`, companions, the implementer and the research rounds run on pi or `claude -p` as before, whatever the
   lane runs on.
 
-Checked against Claude Code 2.1.308 and agy 1.6.4 (2026-12-24).
+Checked against Claude Code 2.1.308 and agy 1.6.4 (2026-12-25), in lanes of both that ran for a day. Not yet seen in real
+use: agy compacting, a watchdog restart of such a lane, and lanes in plain tmux (without herdr).

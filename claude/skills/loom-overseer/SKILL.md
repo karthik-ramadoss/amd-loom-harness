@@ -19,10 +19,10 @@ loom-pi pane wait TARGET [--until idle]  # one agent's state change
 loom-pi pane new NAME DIR                # pi lane in your herdr workspace on DIR's piModel/thinking (-- ARGS to override)
 loom-pi pane new NAME DIR --cli claude|agy   # the same lane on Claude Code or agy (agents.<cli>.model; docs/agents.md); tell, mail, digest as usual
 loom-pi pane new NAME DIR --kind claude [--state FILE] -- --dangerously-skip-permissions "PROMPT"   # another Claude session (compact window 200k)
-loom-pi pane answer TARGET yes|no|esc    # a pi or Claude select dialog
+loom-pi pane answer TARGET yes|no|esc    # a select dialog of pi, Claude Code or agy
 loom-pi pane keys TARGET ctrl+c esc enter down   # herdr key names (tmux C-c, Escape, Enter are translated)
 loom-pi pane rename TARGET NAME | move TARGET WORKSPACE | close TARGET
-loom-pi pane relaunch NAME [--resume]    # same folder, model, name; never beside a live copy
+loom-pi pane relaunch NAME [--resume]    # same folder, CLI, model, name; never beside a live copy
 loom-pi pane restore [--all]             # after an OOM or herdr restart: this project's agents (or all), resumed
 ```
 

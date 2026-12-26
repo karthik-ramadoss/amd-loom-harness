@@ -294,3 +294,27 @@ test("each refusal disappears and becomes proven when that one number is fixed",
     assert.equal(after.verdict, "proven", `${caseName} must become proven after changing ${from} -> ${to}`);
   }
 });
+
+import { runLaunchCheckCli } from "../tools/rdna-launch-check.mjs";
+
+test("rdna-launch-check CLI returns exit codes 0, 1, 2, 3 and supports --case and --json", async () => {
+  const run = makeSimRunner();
+  const usage = await runLaunchCheckCli([], run);
+  assert.equal(usage.exitCode, 2);
+
+  const ok = await runLaunchCheckCli([CASES_PATH, "--case", "ok_copy64", "--json"], run);
+  assert.equal(ok.exitCode, 0);
+  assert.equal(JSON.parse(ok.stdout)[0].verdict, "proven");
+
+  const except = await runLaunchCheckCli([CASES_PATH, "--case", "ok_gather_buffer_assume"], run);
+  assert.equal(except.exitCode, 0);
+  assert.match(except.stdout, /PROVEN_EXCEPT/);
+
+  const ref = await runLaunchCheckCli([CASES_PATH, "--case", "bad_row_short"], run);
+  assert.equal(ref.exitCode, 1);
+  assert.match(ref.stdout, /REFUSED.*buffer_size/);
+
+  const unk = await runLaunchCheckCli([CASES_PATH, "--case", "unknown_dynamic_buffer_offset"], run);
+  assert.equal(unk.exitCode, 3);
+  assert.match(unk.stdout, /UNKNOWN.*unchecked_buffer/);
+});

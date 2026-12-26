@@ -5,9 +5,10 @@ from pathlib import Path
 
 _WEIGHT_EXTS = (".gguf", ".safetensors", ".bin", ".irpa", ".hset")
 _SKIP_EXTS = (".md", ".txt", ".log", ".jsonl")
-_BLOCK = re.compile(r"^(kernel|command)\.def\b[^\n]*?@([\w.$-]+)\s*[\[(<{][\s\S]*?^\}[ \t]*$\n?", re.M)
-_SKIP_LINE = re.compile(r"kernel\.decl\b")
-_UNSAFE = re.compile(r"prep|pack|inplace|vision|image", re.I)
+_BLOCK = re.compile(r"^(kernel|command)\.def\b[^\n}]*?@([\w.$-]+)\s*[\[(<{][^\n}]*\n(?:(?:[ \t][^\n]*|//[^\n]*|(?:\} launch\(|\) \{)[^\n}]*|)\n)*?\}[ \t]*(?:\n|\Z)", re.M)
+_INNER_DEF = re.compile(r"^[ \t]+(?:\}[ \t]*)?(?:func|config|template|global(?:\.[\w-]+)*)\.def\b", re.M)
+_SKIP_LINE = re.compile(r"^[ \t]*kernel\.decl\b(?:(?!//|(?<![@.\w])[a-zA-Z_]\w*\.[a-zA-Z_]\w*)[^{};=\n])*(?://[^\n]*)?$")
+_UNSAFE = re.compile(r"prep|pack|inplace|vis|image", re.I)
 
 def _find_tool(override=None):
     sb, venv, n = os.environ.get("LOOM_SERVE_BIN"), os.environ.get("LOOM_VENV"), "loom-import-cxx"
@@ -64,7 +65,7 @@ def _strip_loom(card, prog):
 
 def _split_loom(text):
     nat = {}
-    rest = _BLOCK.sub(lambda m: nat.setdefault((m[1], m[2]), []).append(m[0]) or "", text)
+    rest = _BLOCK.sub(lambda m: m[0] if _INNER_DEF.search(m[0]) else (nat.setdefault((m[1], m[2]), []).append(m[0]) or ""), text)
     return nat, "\n".join(l.rstrip() for l in rest.splitlines()
                           if l.strip() and not l.lstrip().startswith("//") and not _SKIP_LINE.match(l))
 
@@ -79,15 +80,15 @@ def _prog_libs(pdir, card, prog):
     return {relp(r): rd(r) for r in libs_raw if isinstance(r, str) and r.endswith(".loom")}
 
 def _check_strict(la, lb):
-    why = []
+    why, hdr = [], lambda b: re.sub(r'"(?:\\.|[^"\\])*"|[ \t]*//[^\n]*', lambda m: m[0] if m[0][0] == '"' else "", b).split("{", 1)[0]
     for f in sorted(set(la) | set(lb)):
         (na, ra), (nb, rb) = _split_loom(la.get(f, "")), _split_loom(lb.get(f, ""))
         if ra != rb:
             why.append(f"{f}: other code")
         for k in sorted(k for k in set(na) | set(nb) if na.get(k) != nb.get(k)):
-            if _UNSAFE.search(k[1]):
+            if _UNSAFE.search(f) or _UNSAFE.search(k[1]):
                 why.append(f"{f}: {k[0]}.def @{k[1]} (prepares weights / vision)")
-            if k[0] == "command" and k in na and not ({b.split("{", 1)[0] for b in na[k]} <= {b.split("{", 1)[0] for b in nb.get(k, ())}):
+            if k[0] == "command" and k in na and not ({hdr(b) for b in na[k]} <= {hdr(b) for b in nb.get(k, ())}):
                 why.append(f"{f}: command.def @{k[1]} header changed")
     return "; ".join(why[:4]) + (f" (+{len(why) - 4})" if len(why) > 4 else "") if why else None
 

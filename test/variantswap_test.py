@@ -164,6 +164,8 @@ class VariantSwapTests(unittest.TestCase):
             ("prep_kernel", {"prep_k": "kernel.def @prep_weights() {\n  %0 = arith.constant 9 : i32\n  return\n}\n"}, "prep"),
             ("pack_new_kernel", {"extra_libs": {"program/pk.loom": "kernel.def @pack_w() {\n  return\n}\n"}}, "pack"),
             ("vision_new_kernel", {"extra_libs": {"program/v.loom": "kernel.def @vision_enc() {\n  return\n}\n"}}, "vision"),
+            ("vis_block_name", {"extra_libs": {"program/k3.loom": "kernel.def @nc_vis_resize_norm() {\n  return\n}\n"}}, "vis"),
+            ("vis_file_name", {"extra_libs": {"program/kernel/nc_vision.loom": "kernel.def @k_enc() {\n  return\n}\n"}}, "vision"),
             ("deploy_diff", {"deploy": '{"devices":[0,1]}'}, "deploy_d1.json"),
             ("missing_lib", {"missing_lib": True}, "missing"),
             ("weights", {"weight": b"Z" * 1024}, "m.gguf"),
@@ -178,6 +180,50 @@ class VariantSwapTests(unittest.TestCase):
                 r = self.vs.check_swappable(a, bad)
                 self.assertFalse(r["ok"], f"{label} should be refused, got {r}")
                 self.assertIn(expect, r["reason"].lower(), f"{label}: {r['reason']}")
+
+    def test_strict_block_odd_cases(self):
+        cases = [
+            ("one line", "kernel.def @x() {}\nfunc.def @h() {\n  a %d\n}\n", False),
+            ("comment after }", "kernel.def @x() {\n  k\n} // end\nfunc.def @h() {\n  a %d\n}\n", False),
+            ("one line, indented", "command.def @x() {}\n  func.def @h() {\n    a %d\n  }\nkernel.def @y() {\n  k\n}\n", False),
+            ("constant between", "kernel.def @x() {}\nconfig.def @c = %d : i32\nfunc.def @h() {\n  a\n}\n", False),
+            ("launch in one line", "kernel.def @x() {\n  k\n} launch(%%a) {}\nfunc.def @h() {\n  a %d\n}\n", False),
+            ("body (allowed)", "kernel.def @x() {\n  k %d\n}\nfunc.def @h() {\n  a\n}\n", True),
+            ("args over lines (allowed)", "command.def @x(%%a: buffer,\n    %%b: buffer) {\n  k %d\n}\n", True),
+            ("two parts (allowed)", "kernel.def @x() {\n  k\n} launch(%%a,\n    %%b) {\n  k %d\n}\n", True),
+            ("indented func.def", "kernel.def @x() {\n  k\n  }\n  func.def @h() {\n    a %d\n}\n", False),
+            ("indented config.def", "kernel.def @x() {\n  k\n  }\n  config.def @c = %d : i32\n}\n", False),
+            ("indented template.def", "kernel.def @x() {\n  k\n  }\n  template.def<@f> @t() {\n    a %d\n}\n", False),
+            ("indented global.def", "kernel.def @x() {\n  k\n  }\n  global.rodata.def @g = utf8(\"%d\")\n}\n", False),
+            ("decl second op braces", "kernel.decl @k() launch(buffer) func.def public @ctrl() { return %d }\n", False),
+            ("decl second op plain", "kernel.decl @k() launch(buffer) config.def @c = %d : i32\n", False),
+            ("decl with {", "kernel.decl @k() { %d\n", False),
+            ("decl with }", "kernel.decl @k() } %d\n", False),
+            ("decl with comment (allowed)", "kernel.decl @k.v%d(%%x: index) // func.def {}\nkernel.def @x() {\n  k %d\n}\n", True),
+        ]
+        for label, tmpl, allow in cases:
+            with self.subTest(label=label):
+                n = tmpl.count("%d")
+                err = self.vs._check_strict({"f": tmpl % ((1,) * n)}, {"f": tmpl % ((2,) * n)})
+                if allow:
+                    self.assertIsNone(err, f"{label} should pass, got {err}")
+                else:
+                    self.assertIsNotNone(err, f"{label} should be refused")
+                    self.assertIn("other code", err.lower())
+        # Comment containing '{' must not truncate command.def header comparison.
+        cmd_a = "command.def @step( // {\n    %a: buffer, %b: buffer) {\n  return\n}\n"
+        cmd_b = "command.def @step( // {\n    %b: buffer, %a: buffer) {\n  return\n}\n"
+        err = self.vs._check_strict({"f": cmd_a}, {"f": cmd_b})
+        self.assertIsNotNone(err)
+        self.assertIn("header changed", err.lower())
+        self.assertIsNone(self.vs._check_strict(
+            {"f": "command.def @step( // v1\n    %a: buffer) {\n  k 1\n}\n"},
+            {"f": "command.def @step( // v2\n    %a: buffer) {\n  k 2\n}\n"},
+        ))
+        # _UNSAFE matches package-relative path, not the outer directory path.
+        pa = _make_pkg(self.root, "vis_outer_a")
+        pb = _make_pkg(self.root, "vis_outer_b", kernel="kernel.def @k() {\n  %0 = arith.constant 9 : i32\n  return\n}\nfunc.def @after_k() {\n  return\n}\n")
+        self.assertTrue(self.vs.check_swappable(pa, pb)["ok"])
 
     def test_resolve_sources_converts_cxx_fresh_into_tmp_dir(self):
         pkg = _make_pkg(self.root, "cxx_pkg")

@@ -4,10 +4,18 @@
  * Primary `decision` is the first firing rule in priority order; every firing rule is also recorded in `fired[]`.
  */
 
-import { matchPriorAttempts, reopenReason, type ClosedDoor, type HeldNow } from "../closeddoors.ts";
-import { leverFamily, stemsMatch, type LeverFamily, type RuleState } from "../levernotes.ts";
-import { boundFor, type LeverClass, type Opportunity } from "../opportunity.ts";
-import { canonicalJson, hashBytes, keysMatch, type IdentityKey } from "./identity.ts";
+import * as os from "node:os";
+import * as path from "node:path";
+import { scriptsOf } from "../boxrun.ts";
+import { heldNow, matchPriorAttempts, readClosedDoors, reopenReason, type ClosedDoor, type HeldNow } from "../closeddoors.ts";
+import { sdkVersion } from "../conditions.ts";
+import type { LoomConfig } from "../config.ts";
+import { Ledger } from "../ledger.ts";
+import { kernelStem, leverFamily, leverRows, roofFor, ruleState, stemsMatch, type LeverFamily, type RuleState } from "../levernotes.ts";
+import { boundFor, opportunityMap, type LeverClass, type Opportunity } from "../opportunity.ts";
+import { readState } from "../state.ts";
+import { emitDecided, guardRdna, isRdnaShadow, readRdnaEvents, resolveTargetSet } from "./events.ts";
+import { canonicalJson, hashArtifactFile, hashBytes, keysMatch, type IdentityKey } from "./identity.ts";
 
 export const MIN_DECIDE_TIMEOUT_S = 300;
 export const CONDITION_KEYS = ["champion", "sdk", "split", "cacheRegime", "acceptancePolicy", "target"] as const;
@@ -184,4 +192,74 @@ export function decide(proposal: DecideProposal, known: DecideKnown, now: number
   if (fired.length) return { decision: fired[0].rule, fired, reasons: uniq([...fired.flatMap((f) => f.reasons), ...reopenNotes]), evidenceIds: uniq(fired.flatMap((f) => f.evidenceIds)), assumptions: uniq(assumptions), reopenWhen: uniq(reopenWhen) };
   if (unknownReasons.length) return { decision: "unknown", fired: [], reasons: uniq([...unknownReasons, ...reopenNotes]), evidenceIds: [], assumptions: [], reopenWhen: [] };
   return { decision: "allow", fired: [], reasons: uniq([...reopenNotes, "checked: no repeat, headroom above bar, no active closed door or family review"]), evidenceIds: known.bound?.id ? [known.bound.id] : [], assumptions: uniq(clearAssumptions), reopenWhen: uniq(clearReopenWhen) };
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* thin shadow wrapper (file I/O stays here, never inside decide)                              */
+
+function commandKeyFor(cmd: string, cwd: string, targetSet?: string[]): { commandKey: string | null; unreadableScripts: string[] } {
+  const hashes: Record<string, string | null> = {};
+  const unreadableScripts: string[] = [];
+  for (const s of scriptsOf(cmd)) {
+    const abs = s.startsWith("~/") ? path.join(os.homedir(), s.slice(2)) : path.resolve(cwd, s);
+    try { hashes[s] = hashArtifactFile(abs); } catch { hashes[s] = null; unreadableScripts.push(s); }
+  }
+  return { commandKey: commandRepeatKey(cmd, hashes, targetSet), unreadableScripts };
+}
+
+function priorRunsFromEvents(stateDir: string, excludeRunId?: string): PriorRunRecord[] {
+  const byId = new Map<string, PriorRunRecord>();
+  for (const e of readRdnaEvents(stateDir).events) {
+    if (!e.runId || e.runId === excludeRunId) continue;
+    if (e.type === "decided" && e.commandKey) byId.set(e.runId, { runId: e.runId, status: "running", commandKey: e.commandKey });
+    else if (e.type === "measured") {
+      const r = byId.get(e.runId);
+      if (r) r.status = e.exitCode === 0 ? "succeeded" : "failed";
+    } else if (e.type === "cancelled") {
+      const r = byId.get(e.runId);
+      if (r) r.status = "cancelled";
+    }
+  }
+  return [...byId.values()];
+}
+
+/** Gather `known` from workspace files, call pure `decide`, and emit shadow `decided` for runs asking >= 5 min. */
+export function rdnaDecideJob(
+  cfg: LoomConfig,
+  evStateDir: string,
+  p: { runId: string; cmd: string; cwd?: string; timeoutS?: number; lever?: string; box?: string; device?: string; locked?: boolean; now?: number },
+): DecideResult | undefined {
+  return guardRdna(evStateDir, () => {
+    if (!isRdnaShadow(evStateDir) || typeof p.timeoutS !== "number" || p.timeoutS < MIN_DECIDE_TIMEOUT_S) return undefined;
+    const now = p.now ?? Date.now();
+    const targetSet = resolveTargetSet(evStateDir, p.box, p.device, p.locked);
+    const { commandKey, unreadableScripts } = commandKeyFor(p.cmd, p.cwd ?? cfg.workspace, targetSet);
+    const ledger = new Ledger(cfg.ledgerPath);
+    const champ = readState(cfg.stateDir).champion?.label;
+    const sdk = cfg.venv ? sdkVersion(cfg.venv) : undefined;
+    const target = targetSet?.length ? targetSet.join("+") : undefined;
+    const curConds: MeasureConditions = { ...(champ ? { champion: champ } : {}), ...(sdk ? { sdk } : {}), ...(target ? { target } : {}) };
+    const f = p.lever ? leverFamily(p.lever) : undefined;
+    const roof = f ? roofFor(ledger, f.stems.length ? f : { stems: kernelStem(p.lever!) ? [kernelStem(p.lever!)!] : [], prefix: f.prefix }, champ) : undefined;
+    const opportunities = opportunityMap(cfg, ledger);
+    const bound: BoundEvidence | undefined = roof || opportunities.length ? { id: roof?.from ?? "opportunity-map", roofPctBefore: roof?.pct, roofFrom: roof?.from, opportunities } : undefined;
+    const doors: DoorWithConditions[] = readClosedDoors(cfg).map((door) => ({ door, conditions: door.held?.sdk ? { sdk: door.held.sdk } : undefined }));
+    const concludedLevers: LeverOutcomeRecord[] = leverRows(ledger).map((e) => ({ id: e.id, ts: e.ts, lever: e.lever!, family: e.family, text: e.reason, outcome: e.outcome ?? "open" }));
+    const res = decide(
+      { runId: p.runId, cmd: p.cmd, commandKey, unreadableScripts, lever: p.lever, targetSet, conditions: curConds },
+      {
+        priorRuns: priorRunsFromEvents(evStateDir, p.runId),
+        bound,
+        bars: { roofHeadroomPct: cfg.leverRules.roofHeadroomPct, e2eBoundPct: cfg.noiseFloorPct, familyRejects: cfg.leverRules.familyRejects, familyWindowH: cfg.leverRules.familyWindowH },
+        ruleState: ruleState(cfg, ledger, now),
+        concludedLevers,
+        doors,
+        heldNow: heldNow(cfg),
+        workspace: path.basename(cfg.workspace),
+      },
+      now,
+    );
+    emitDecided(evStateDir, { runId: p.runId, decision: res.decision, fired: res.fired, reasons: res.reasons, evidenceIds: res.evidenceIds, assumptions: res.assumptions, reopenWhen: res.reopenWhen, timeoutS: p.timeoutS, ...(commandKey ? { commandKey } : {}) });
+    return res;
+  });
 }

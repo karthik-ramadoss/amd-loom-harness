@@ -1437,8 +1437,8 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
           const firstIndex = rounds.length % 2 === 0 ? rounds.length + 1 : rounds.length; // start trial-first
           const confirmTimeout = stageTimeoutMs(cfg, "confirm");
           const runConfirmArm = async (target: string, arm: "champ" | "trial", pair?: number): Promise<PerfResult> => {
-            const extra = warm ? { url: warm.url(arm) } : {};
-            const r = await runTemplate(perfCmd, { pkg: target, ...extra }, confirmTimeout, seedEnv(pair));
+            const envExtra = { ...(warm ? { LOOM_PERF_URL: warm.urls[arm] } : {}), ...seedEnv(pair) };
+            const r = await runTemplate(perfCmd, { pkg: target }, confirmTimeout, envExtra);
             const j = lastJson(r.stdout);
             if (r.code !== 0 || !j) return { ok: false, detail: `perf produced no metrics: ${tailText(r.stderr || r.stdout, 300)}` };
             return { ok: true, metrics: Object.fromEntries(Object.entries(j).filter(([, v]) => typeof v === "number")) as Record<string, number> };

@@ -7,10 +7,8 @@
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
-import { kernelStem, leverFamily, roofFor } from "../lib/levernotes.ts";
-import { Ledger } from "../lib/ledger.ts";
-import { readState } from "../lib/state.ts";
 import { isRdnaShadow, rdnaOnJobFinished, rdnaOnJobStart, rdnaOnJobStop } from "../lib/rdna/events.ts";
+import { roofBefore } from "../lib/rdna/roof.ts";
 import { idleMachines } from "../lib/runnerfair.ts";
 import { JobStore, checkTmpSpace, formatJob, jobEta, selectJobsForStatus } from "../lib/jobs.ts";
 import { gpuRunCommand } from "../lib/gpulock.ts";
@@ -209,10 +207,7 @@ export default function (piBase: ExtensionAPI) {
       const locked = !!(p.gpu && !p.box && cfg?.gpuLocks.enabled);
       if (locked) cmd = gpuRunCommand(HARNESS_ROOT, "local", { purpose: `job ${p.name}`, who: "worker job" }, cmd);
       const evCfg = p.box ? cfg : w.cfg;
-      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, {
-        name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, stage: p.stage, lever: p.lever, priority: p.priority,
-        roofPctBefore: p.lever ? (() => { const f = leverFamily(p.lever); const s = !f.stems.length ? kernelStem(p.lever) : undefined; return roofFor(new Ledger(w.cfg.ledgerPath), f.stems.length ? f : { stems: s ? [s] : [], prefix: f.prefix }, readState(w.cfg.stateDir).champion?.label)?.pct; })() : undefined,
-      }) : undefined;
+      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, stage: p.stage, lever: p.lever, priority: p.priority, roofPctBefore: roofBefore(w.cfg, p.lever) }) : undefined;
       const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, ...(rdnaRunId ? { env: { LOOM_RDNA_RUN_ID: rdnaRunId } } : {}), memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir });
       traceEmit("job_start", { name: p.name, cmd: p.cmd.slice(0, 300), pid: m.pid, gpu: !!p.gpu, box: p.box, ...(w.track ? { track: w.track } : {}) });
       // The local agent's requests are held for a GPU job on this machine only.

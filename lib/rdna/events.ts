@@ -27,7 +27,7 @@ export interface RdnaEventBase {
 
 export type RdnaProposedEvent = RdnaEventBase & {
   runId: string; type: "proposed"; route: RdnaRoute; source: "job_start" | "runBoxStep";
-  jobName?: string; tag?: string; specId?: string; box?: string; targetSet?: string[];
+  jobName?: string; tag?: string; box?: string; targetSet?: string[];
   leaseExpected: boolean; stage?: string; lever?: string; priority?: string; roofPctBefore?: number;
 };
 export type RdnaLeasedEvent = RdnaEventBase & {
@@ -53,9 +53,7 @@ export type RdnaConcludedEvent = RdnaEventBase & {
   stage?: string; runs: Array<{ runId: string; how: "lever" | "named" }>;
 };
 export type RdnaDegradedEvent = RdnaEventBase & { type: "degraded"; reason: string };
-/** Reserved in types only for later phases (nothing emits these in R1). */
-export type RdnaReservedEvent = RdnaEventBase & { runId: string; type: "compiled" | "decided" | "qualified" };
-export type RdnaEvent = RdnaProposedEvent | RdnaLeasedEvent | RdnaReleasedEvent | RdnaMeasuredEvent | RdnaCancelledEvent | RdnaConcludedEvent | RdnaDegradedEvent | RdnaReservedEvent;
+export type RdnaEvent = RdnaProposedEvent | RdnaLeasedEvent | RdnaReleasedEvent | RdnaMeasuredEvent | RdnaCancelledEvent | RdnaConcludedEvent | RdnaDegradedEvent;
 
 const id = (p: string) => `${p}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
 export const newRunId = (): string => id("r");
@@ -169,7 +167,7 @@ export function rdnaOnClear(stateDir: string, gpu: string, h: HolderLike, heldS:
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const mentions = (hay: string, tok?: string) => !!tok && tok.length >= 2 && new RegExp(`(?<![A-Za-z0-9_-])${esc(tok)}(?![A-Za-z0-9_-])`).test(hay);
 
-/** Record a concluded lever outcome, tied only by exact lever name or named job/tag/spec id in the note's text. */
+/** Record a concluded lever outcome, tied only by exact lever name or named job/tag in the note's text. */
 export function emitConcluded(stateDir: string, n: { noteId: string; lever: string; outcome: string; gainPct?: number; stage?: string; text: string }): boolean {
   if (!isRdnaShadow(stateDir)) return false;
   const norm = n.lever.trim().toLowerCase();
@@ -179,7 +177,7 @@ export function emitConcluded(stateDir: string, n: { noteId: string; lever: stri
     if (e.type !== "proposed" || seen.has(e.runId)) continue;
     seen.add(e.runId);
     if (norm && e.lever && e.lever.trim().toLowerCase() === norm) runs.push({ runId: e.runId, how: "lever" });
-    else if (mentions(n.text, e.jobName) || mentions(n.text, e.tag) || mentions(n.text, e.specId)) runs.push({ runId: e.runId, how: "named" });
+    else if (mentions(n.text, e.jobName) || mentions(n.text, e.tag)) runs.push({ runId: e.runId, how: "named" });
   }
   return emitRdnaEvent<RdnaConcludedEvent>(stateDir, { type: "concluded", noteId: n.noteId, lever: n.lever, outcome: n.outcome, gainPct: typeof n.gainPct === "number" ? n.gainPct : undefined, stage: n.stage, runs });
 }

@@ -16,6 +16,7 @@ import { loadConfig } from "../lib/config.ts";
 import { recordNote } from "../lib/compaction.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { RDNA_EVENT_VERSION, isRawSshCommand, rdnaDegradedCount, rdnaEventsFile, readRdnaEvents } from "../lib/rdna/events.ts";
+import { roofBefore } from "../lib/rdna/roof.ts";
 import { runBoxStep } from "../lib/transport-saferun.ts";
 import { tmp } from "./helpers.ts";
 
@@ -75,6 +76,9 @@ test("job_start box: (safeRun) joins proposed, leased, released, measured by one
   // Record a ceiling note BEFORE job_start so roofFor knows the target's pre-run %-of-roof.
   const cfg = loadConfig(ws);
   recordNote(new Ledger(cfg.ledgerPath), { kind: "ceiling", target: "g_moe_gu_le16", ceilingPct: 96.4, text: "measured roof", evidence: "microbench 241 GB/s" });
+  assert.equal(roofBefore(cfg, "@g_moe_gu_le16"), 96.4);
+  assert.equal(roofBefore(cfg, "g_moe_gu_le16"), 96.4);
+  assert.equal(roofBefore(cfg, "unrelated-lever"), undefined);
 
   const { tools, shutdown } = await mountExt("../extensions/jobs.ts", ws);
   try {

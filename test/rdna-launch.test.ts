@@ -318,3 +318,21 @@ test("rdna-launch-check CLI returns exit codes 0, 1, 2, 3 and supports --case an
   assert.equal(unk.exitCode, 3);
   assert.match(unk.stdout, /UNKNOWN.*unchecked_buffer/);
 });
+
+test("checkFileLaunches strips check.case blocks before loom-link so an unrelated broken check.case does not fail linking", async () => {
+  const dir = tmp("rdna-launch-strip-");
+  const badFile = path.join(dir, "mixed.loom");
+  fs.writeFileSync(
+    badFile,
+    CASES_SRC + `\ncheck.case @unrelated_broken {\n  %x = check.generate.fill value(0) : tensor<1xi32>\n  check.expect.exact actual(%x) expected(%x) : tensor<1xi32>\n  check.return\n}\n`,
+  );
+  const baseRun = makeSimRunner();
+  const run: Runner = async (cmd, args, opts) => {
+    if (cmd === "loom-link" && fs.readFileSync(args[0], "utf-8").includes("check.expect.exact")) {
+      return { code: 1, stdout: "", stderr: "error [PARSE/006]: unknown op 'check.expect.exact'", timedOut: false };
+    }
+    return baseRun(cmd, args, opts);
+  };
+  const [res] = await checkFileLaunches({ sourcePath: badFile, caseName: "ok_copy64" }, run);
+  assert.equal(res.verdict, "proven");
+});

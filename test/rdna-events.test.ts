@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { loadConfig } from "../lib/config.ts";
 import { recordNote } from "../lib/compaction.ts";
+import { gpuStatus, release, tryAcquire } from "../lib/gpulock.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { RDNA_EVENT_VERSION, isRawSshCommand, rdnaDegradedCount, rdnaEventsFile, readRdnaEvents } from "../lib/rdna/events.ts";
 import { roofBefore } from "../lib/rdna/roof.ts";
@@ -243,5 +244,59 @@ test("failure behavior: unknown event version, broken lines, and unwritable fold
     assert.equal(r.rc, 0, "job still runs when rdna-admission folder is unwritable");
     assert.match(r.out, /still-runs/);
     assert.equal(rdnaDegradedCount(sd), 1, "at most one degraded mark per process across all failed appends");
+  }
+});
+
+test("every shadow hook is guarded: throwing roof lookup, event folder and emitConcluded never stop job_start, release or loom_note", async () => {
+  // 1. Broken state.json ("null") makes roofBefore throw inside job_start; job_start must still run the job.
+  {
+    const { ws, remote, sd } = fakeWorld("shadow");
+    fs.mkdirSync(sd, { recursive: true });
+    fs.writeFileSync(path.join(sd, "state.json"), "null");
+    fs.writeFileSync(path.join(remote, "ok.sh"), "echo survived-roof-throw\n");
+    const { tools, shutdown } = await mountExt("../extensions/jobs.ts", ws);
+    try {
+      const res = await tools.job_start.execute("1", { name: "guard-job1", cmd: `bash ${remote}/ok.sh`, box: "dualbox", device: "igpu", lever: "@g_moe_gu_le16" }, undefined, undefined, { cwd: ws });
+      assert.match(res.content[0].text, /started guard-job1/);
+      const { JobStore } = await import("../lib/jobs.ts");
+      const store = new JobStore(path.join(sd, "jobs"));
+      for (let i = 0; i < 300 && (!store.status("guard-job1") || store.status("guard-job1")?.state === "running"); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.equal(store.status("guard-job1")?.state, "done");
+      assert.equal(rdnaDegradedCount(sd), 1);
+    } finally {
+      await shutdown();
+    }
+  }
+
+  // 2. Unwritable event folder during acquire + release: lock still acquires, releases cleanly and logs to gpu-locks.log.
+  {
+    const { ws, sd } = fakeWorld("shadow");
+    loadConfig(ws);
+    fs.mkdirSync(sd, { recursive: true });
+    fs.writeFileSync(path.join(sd, "rdna-admission"), "not a directory");
+    const acq = tryAcquire(sd, "dualbox:igpu", { who: "lane-a", purpose: "test", priority: "trial", timing: true });
+    assert.equal(acq.ok, true);
+    assert.equal(release(sd, "dualbox:igpu", acq.id), true);
+    assert.equal(gpuStatus(sd, "dualbox").holders.length, 0);
+    const lockLog = fs.readFileSync(path.join(sd, "gpu-locks.log"), "utf-8");
+    assert.match(lockLog, /"event":"release"/);
+    assert.equal(rdnaDegradedCount(sd), 1);
+  }
+
+  // 3. Malformed proposed row (non-string lever) makes emitConcluded throw inside loom_note; loom_note still records the note.
+  {
+    const { ws, sd } = fakeWorld("shadow");
+    const evFile = rdnaEventsFile(sd);
+    fs.mkdirSync(path.dirname(evFile), { recursive: true });
+    fs.writeFileSync(evFile, '{"version":1,"eventId":"e1","runId":"r-bad","ts":"2026-12-20T00:00:00Z","project":"p","type":"proposed","lever":123}\n');
+    const compExt = await mountExt("../extensions/compaction.ts", ws);
+    try {
+      const r = await compExt.tools.loom_note.execute("n1", { kind: "lever", lever: "lev-ok", outcome: "kept", gainPct: 1.5, text: "+1.5% dec_tps on paired gate" }, undefined, undefined, { cwd: ws });
+      assert.match(r.content[0].text, /^recorded /);
+      assert.equal(new Ledger(loadConfig(ws).ledgerPath).levers().length, 1);
+      assert.equal(rdnaDegradedCount(sd), 1);
+    } finally {
+      await compExt.shutdown();
+    }
   }
 });

@@ -462,7 +462,8 @@ export interface LoomConfig {
      * with it on before trusting the floor.
      */
     warm: boolean;
-    /** Single-server kernel swap (lib/warm.ts + scripts/loom/variantswap.py); off by default. */
+    // Single-server kernel swap (off by default). Known limit: the server keeps its cache of earlier prompts across
+    // a swap; if a change alters how kernels lay out that cache without changing its size, use the restart path.
     swap: boolean;
     /** Scoped warm A/B for specific focuses only (e.g. ["long32k"]); never applies to perf_longproxy.py or short/c4 focuses. */
     warmFocus?: string[];

@@ -1319,7 +1319,7 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
           headroomGiB: cfg.memory.headroomGiB,
           allowDual: useDual,
           swap: useSwap ? {
-            champPkg, trialPkg: pkg, perfCmd, focus: input.focus, metrics: cfg.measure.primary,
+            champPkg, trialPkg: pkg, focus: input.focus, metrics: cfg.measure.primary,
             python: cfg.python, venv: cfg.venv, tmpRoot: path.join(cfg.stateDir, "tmp"),
             warmLeg: (url) => runPerf(champPkg, { LOOM_PERF_URL: url }),
           } : undefined,

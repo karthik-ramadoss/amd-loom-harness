@@ -87,12 +87,6 @@ async function setupWs(opts: { swap?: boolean; twoPrograms?: boolean; extraPerfA
   const ws = path.join(tmp, "ws"), sd = path.join(tmp, "state"), log = path.join(tmp, "perf.log");
   fs.mkdirSync(ws, { recursive: true });
   const script = writeFixture(tmp);
-  const fakeLink = path.join(tmp, "loom-link");
-  fs.writeFileSync(fakeLink, `#!/usr/bin/env python3
-import sys
-pos = [a for a in sys.argv[1:] if not a.startswith("-")]
-sys.stdout.buffer.write(b"BC:" + b"".join(open(f, "rb").read() for f in pos))
-`, { mode: 0o755 });
   const builder = path.join(tmp, "build.mjs");
   fs.writeFileSync(path.join(ws, "kernel.loom"), "kernel.def @k() {\n  %0 = arith.constant 1 : i32\n  return\n}\n");
   fs.writeFileSync(path.join(ws, "cfg.json"), JSON.stringify({ tile: 16 }));
@@ -107,15 +101,14 @@ sys.stdout.buffer.write(b"BC:" + b"".join(open(f, "rb").read() for f in pos))
 const [ws, pkg] = process.argv.slice(2);
 fs.mkdirSync(path.join(pkg, "program"), { recursive: true });
 fs.copyFileSync(path.join(ws, "kernel.loom"), path.join(pkg, "program/kernel.loom"));
-fs.writeFileSync(path.join(pkg, "program/prep.loom"), "func.def public @text_prepare_v1() {\\n  return\\n}\\n");
 const cfg = JSON.parse(fs.readFileSync(path.join(ws, "cfg.json"), "utf-8"));
 const presets = { p0: { variant: "v0", programs: "main" } };
-const programs = { main: { directory: "program", config: cfg, inputs: ["program/prep.loom"], libraries: ["program/kernel.loom"] } };
+const programs = { main: { directory: "program", config: cfg, libraries: ["program/kernel.loom"] } };
 if (${JSON.stringify(Boolean(opts.twoPrograms))}) {
   fs.writeFileSync(path.join(pkg, "program/kernel.loom"), "kernel.def @m() {\\n  return\\n}\\n");
   fs.copyFileSync(path.join(ws, "kernel.loom"), path.join(pkg, "program/alt.loom"));
   presets.p1 = { variant: "v0", programs: "alt" };
-  programs.alt = { directory: "program", config: cfg, inputs: ["program/prep.loom"], libraries: ["program/alt.loom"] };
+  programs.alt = { directory: "program", config: cfg, libraries: ["program/alt.loom"] };
 }
 const card = { schema_version: 1, model: { id: "m0" }, services: { chat: { kind: "text" } }, variants: { v0: {} }, presets, programs };
 fs.writeFileSync(path.join(pkg, "model.json"), JSON.stringify(card));
@@ -125,7 +118,6 @@ if (process.env.EXTRA_PF) m[process.env.EXTRA_PF] = 500;
 fs.writeFileSync(path.join(pkg, "m.txt"), JSON.stringify(m));
 `,
   );
-  const baseEnv = { ...(opts.swap ? { LOOM_LINK: fakeLink } : {}), ...(opts.env ?? {}) };
   const cfg = resolveConfig(
     {
       workspace: ws, stateDir: sd, noiseFloorPct: 0.5,
@@ -139,13 +131,13 @@ fs.writeFileSync(path.join(pkg, "m.txt"), JSON.stringify(m));
   );
   const git = new Git(defaultRunner, ws);
   await git.excludeLocally(".loom-distro");
-  const run: typeof defaultRunner = (p, a, ro) => defaultRunner(p, a, { ...ro, env: { ...baseEnv, ...(ro?.env ?? {}) } });
+  const run: typeof defaultRunner = (p, a, ro) => defaultRunner(p, a, { ...ro, env: { ...(opts.env ?? {}), ...(ro?.env ?? {}) } });
   const deps = {
     cfg, run, git, ledger: new Ledger(cfg.ledgerPath), trace: new Trace(cfg.traceDir, { session: "t" }),
     probe: { procs: async () => [], busy: () => [0], tempC: () => 50, exists: () => false, memAvailableBytes: () => 128 * 2 ** 30 },
     sleep: async () => {},
   };
-  const tryWith = (lever: string, extraEnv: Record<string, string>) => loomTry(deps, { lever, env: { ...baseEnv, ...extraEnv } });
+  const tryWith = (lever: string, extraEnv: Record<string, string>) => loomTry(deps, { lever, env: { ...(opts.env ?? {}), ...extraEnv } });
   const editKernel = (v: number) => fs.writeFileSync(path.join(ws, "kernel.loom"), `kernel.def @k() {\n  %0 = arith.constant ${v} : i32\n  return\n}\n`);
   const editConfig = (tile: number) => fs.writeFileSync(path.join(ws, "cfg.json"), JSON.stringify({ tile }));
   const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf-8").trim().split("\n").filter(Boolean) : []);

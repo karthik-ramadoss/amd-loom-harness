@@ -24,22 +24,19 @@ export function swapEnabledForPerf(cfg: Pick<LoomConfig, "measure">, perfCmd: st
   return Boolean(cfg.measure.swap && !/perf_longproxy\.py/.test(perfCmd));
 }
 
-function swapPrefillReason(perfCmd: string, focus?: string, metrics?: string[]): string | undefined {
-  if (/--full\b|--context\b|prefill/i.test(perfCmd)) return "prefill workload in command (swap skipped)";
+function swapPrefillReason(cmd: string, focus?: string, metrics?: string[]): string | undefined {
+  if (/--full\b|--context\b|prefill/i.test(cmd)) return "prefill workload in command (swap skipped)";
   if (focus && (PREFILL_METRIC_RE.test(focus) || /prefill/i.test(focus))) return `prefill focus ${focus} (swap skipped)`;
   const pf = metrics?.find((m) => PREFILL_METRIC_RE.test(m));
   return pf ? `prefill metric ${pf} (swap skipped)` : undefined;
 }
 
 function runSwapPy(python: string, args: string[], cwd: string, env: Record<string, string>): Promise<Record<string, any>> {
-  const opts = { cwd, env: { ...process.env, ...env }, maxBuffer: 4 * 1024 * 1024, timeout: 660_000 };
   return new Promise((resolve) =>
-    execFile(python, [SWAP_PY, ...args], opts, (err, stdout, stderr) => {
-      const line = String(stdout ?? "").trim().split("\n").reverse().find((l) => l.trim().startsWith("{"));
-      if (line) {
-        try { return resolve(JSON.parse(line)); } catch { /* fall through */ }
-      }
-      resolve({ ok: false, reason: String(stderr || stdout || err?.message || "variantswap failed").trim().slice(-300) });
+    execFile(python, [SWAP_PY, ...args], { cwd, env: { ...process.env, ...env }, maxBuffer: 4 * 1024 * 1024, timeout: 660_000 }, (err, out, serr) => {
+      const line = String(out ?? "").trim().split("\n").reverse().find((l) => l.trim().startsWith("{"));
+      try { if (line) return resolve(JSON.parse(line)); } catch { /* fall through */ }
+      resolve({ ok: false, reason: String(serr || out || err?.message || "variantswap failed").trim().slice(-300) });
     }),
   );
 }
@@ -143,7 +140,6 @@ export interface WarmPair {
 export interface SwapSpec {
   champPkg: string;
   trialPkg: string;
-  perfCmd: string;
   tmpRoot: string;
   focus?: string;
   metrics?: string[];
@@ -159,12 +155,12 @@ async function openSwapPair(
   o: { serveCmd: (arm: "champ" | "trial") => string; cwd: string; env: Record<string, string>; readyTimeoutMs?: number },
   sw: SwapSpec,
 ): Promise<{ ok: true; pair: WarmPair } | { ok: false; detail: string }> {
-  const pf = swapPrefillReason(sw.perfCmd, sw.focus, sw.metrics);
+  const cmd = o.serveCmd("champ");
+  const pf = swapPrefillReason(cmd, sw.focus, sw.metrics);
   if (pf) return { ok: false, detail: pf };
   const py = sw.python && fs.existsSync(sw.python) ? sw.python : "python3";
   const call = (args: string[]) => runSwapPy(py, args, o.cwd, sw.venv ? { LOOM_VENV: sw.venv, ...o.env } : o.env);
-  const serveArgs = ("LOOM_SERVE_ARGS" in o.env ? o.env.LOOM_SERVE_ARGS : process.env.LOOM_SERVE_ARGS) ?? "";
-  const pre = lastPreset(o.serveCmd("champ")) ?? lastPreset(serveArgs);
+  const pre = lastPreset(cmd) ?? lastPreset(("LOOM_SERVE_ARGS" in o.env ? o.env.LOOM_SERVE_ARGS : process.env.LOOM_SERVE_ARGS) ?? "");
   const preArg = pre ? [`--preset=${pre}`] : [];
   const chk = await call(["check", `--a=${sw.champPkg}`, `--b=${sw.trialPkg}`, ...preArg]);
   if (!chk.ok) return { ok: false, detail: String(chk.reason || "packages not swappable") };
@@ -173,15 +169,11 @@ async function openSwapPair(
   const close = async () => {
     if (closed) return;
     closed = true;
-    try {
-      if (srv) await srv.stop();
-    } finally {
-      if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    try { await srv?.stop(); } finally { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }); }
   };
   const fail = (detail: string) => close().then(() => ({ ok: false as const, detail }));
   try {
-    srv = await startWarm(o.serveCmd("champ"), o);
+    srv = await startWarm(cmd, o);
     fs.mkdirSync(sw.tmpRoot, { recursive: true });
     tmpDir = fs.mkdtempSync(path.join(sw.tmpRoot, "swap-"));
     const stateFile = path.join(tmpDir, "state.json");

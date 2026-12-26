@@ -1265,6 +1265,7 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
   // A fix may be as much slower as this machine cannot resolve: the calibrated floor per metric, at least the configured one.
   const fixMargin = (k: string) => Math.max(cfg.noiseFloorPct, floors[k] ?? 0);
   let warm: WarmPair | undefined;
+  let selectFailed = false;
   if (perfCmd) {
     const perfTimeout = stageTimeoutMs(cfg, "perf");
     const runPerf = async (target: string, envExtra: Record<string, string> = {}): Promise<PerfResult> => {
@@ -1284,7 +1285,7 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
       runPerf: async (target: string, arm: "champ" | "trial", pair?: number): Promise<PerfResult> => {
         if (warm?.select) {
           const s = await warm.select(arm);
-          if (!s.ok) return s;
+          if (!s.ok) return ((selectFailed = true), s);
         }
         return runPerf(target, { ...(warm ? { LOOM_PERF_URL: warm.urls[arm] } : {}), ...seedEnv(pair) });
       },
@@ -1302,8 +1303,10 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
         return { ok: true };
       }
       const champPkg = champ.pkg ?? pkg;
+      const pk = proxyKernels(cfg, input, champPkg, pkg);
+      const pFloor = pk ? proxyFloor(floors, pk) : undefined;
       const useDual = warmEnabledForPerf(cfg, input.focus, perfCmd);
-      const useSwap = swapEnabledForPerf(cfg, perfCmd);
+      const useSwap = swapEnabledForPerf(cfg, perfCmd) && !(pk && pFloor !== undefined);
       if (useDual || useSwap) {
         const o = await openWarmPair({
           serveCmd: (arm) => `${fillTemplate(perfCmd, { ...vars, pkg: arm === "champ" ? champPkg : pkg })} --serve`,
@@ -1317,14 +1320,12 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
           allowDual: useDual,
           swap: useSwap ? {
             champPkg, trialPkg: pkg, perfCmd, focus: input.focus, metrics: cfg.measure.primary,
-            python: cfg.python, venv: cfg.venv, cacheDir: path.join(cfg.stateDir, "swap-cache"),
+            python: cfg.python, venv: cfg.venv, tmpRoot: path.join(cfg.stateDir, "tmp"),
             warmLeg: (url) => runPerf(champPkg, { LOOM_PERF_URL: url }),
           } : undefined,
         });
         if (o.ok) warm = o.pair;
-        warmNote = o.ok
-          ? (o.pair.note ?? `warm: both servers resident${o.pair.tookGiB !== undefined ? ` (${o.pair.tookGiB.toFixed(1)} GiB each)` : ""}`)
-          : `measured cold: ${o.detail}`;
+        warmNote = o.ok ? (o.pair.note ?? `warm: both servers resident${o.pair.tookGiB !== undefined ? ` (${o.pair.tookGiB.toFixed(1)} GiB each)` : ""}`) : `measured cold: ${o.detail}`;
       }
       // The same tree measured again against the same champion: its earlier pairs count, and fresh looks are added.
       const earlier = poolableRow(ledger, hash, champ.label, { box: d.box, sdk: d.conditions?.().sdk });
@@ -1342,8 +1343,6 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
       const extendTo = Math.min(cfg.measure.extendTo, cfg.measure.perfMaxPairs + pooled);
       // An exact, kernel-local change with a calibrated proxy: decided on the changed kernels' device time, with end-to-end
       // tok/s as a non-inferiority guard (lib/kernelproxy.ts).
-      const pk = proxyKernels(cfg, input, champPkg, pkg);
-      const pFloor = pk ? proxyFloor(floors, pk) : undefined;
       if (pk && pFloor === undefined) warmNote = [warmNote, `measured end to end: the kernel proxy for ${pk.join(", ")} is not calibrated (try.mjs WORKSPACE --calibrate --proxy ${pk.join(",")})`].filter(Boolean).join("; ");
       if (pk && pFloor !== undefined && !earlier) {
         const scenario = cfg.profile.scenarios.decode ?? "dec";
@@ -1424,7 +1423,7 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
       measuring(undefined);
       // The champion's own run failed, or the benchmark reports no primary metric: the measurement broke (or is not
       // configured for this focus), not the candidate.
-      return finishFailed(noPrimary || perfFailArm === "champ" ? "unmeasured" : "failed");
+      return finishFailed(noPrimary || perfFailArm === "champ" || selectFailed ? "unmeasured" : "failed");
     }
     measuring(undefined);
   }
@@ -1455,7 +1454,7 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
           const runConfirmArm = async (target: string, arm: "champ" | "trial", pair?: number): Promise<PerfResult> => {
             if (warm?.select) {
               const s = await warm.select(arm);
-              if (!s.ok) return s;
+              if (!s.ok) return ((selectFailed = true), s);
             }
             const envExtra = { ...(warm ? { LOOM_PERF_URL: warm.urls[arm] } : {}), ...seedEnv(pair) };
             const r = await runTemplate(perfCmd, { pkg: target }, confirmTimeout, envExtra);
@@ -1487,7 +1486,7 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
         if (!confirmed) {
           await warm?.close();
           warm = undefined;
-          return finishFailed("rejected");
+          return finishFailed(selectFailed ? "unmeasured" : "rejected");
         }
       }
     }

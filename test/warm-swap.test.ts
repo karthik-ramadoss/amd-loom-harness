@@ -49,17 +49,14 @@ if (rest.includes("--serve")) {
       if (req.method === "POST" && req.url === "/v1/models/variants/select") {
         const b = JSON.parse(raw || "{}");
         note("select " + b.expected + "->" + b.variant);
-        if (mode === "die_select" && ++sels >= 1) { res.destroy(); srv.close(() => process.exit(1)); return; }
+        const dieAt = mode === "die_select" ? 1 : mode === "die_confirm_select" ? 4 : 0;
+        if (dieAt && ++sels >= dieAt) { res.destroy(); srv.close(() => process.exit(1)); return; }
         selected = b.variant;
         return send(200, { selected });
       }
-      if (req.method === "POST" && req.url === "/v1/models/variants/remove") {
-        note("remove " + JSON.parse(raw || "{}").variant);
-        return send(200, { removed: true });
-      }
       if (req.method === "GET" && req.url === "/measure") {
         leg += 1;
-        const m = JSON.parse(fs.readFileSync(variantPkg[selected] + "/m.json", "utf-8"));
+        const m = JSON.parse(fs.readFileSync(variantPkg[selected] + "/m.txt", "utf-8"));
         if (leg === 1 && process.env.COLD_LEG0 === "1") m.dec_tps = Number((m.dec_tps * 0.5).toFixed(2));
         return send(200, { selected, leg, metrics: m });
       }
@@ -78,7 +75,7 @@ if (rest.includes("--serve")) {
   process.stdout.write(JSON.stringify(r.metrics));
 } else {
   note("cold " + pkg);
-  process.stdout.write(fs.readFileSync(pkg + "/m.json", "utf-8"));
+  process.stdout.write(fs.readFileSync(pkg + "/m.txt", "utf-8"));
 }
 `,
   );
@@ -90,8 +87,14 @@ async function setupWs(opts: { swap?: boolean; twoPrograms?: boolean; extraPerfA
   const ws = path.join(tmp, "ws"), sd = path.join(tmp, "state"), log = path.join(tmp, "perf.log");
   fs.mkdirSync(ws, { recursive: true });
   const script = writeFixture(tmp);
+  const fakeLink = path.join(tmp, "loom-link");
+  fs.writeFileSync(fakeLink, `#!/usr/bin/env python3
+import sys
+pos = [a for a in sys.argv[1:] if not a.startswith("-")]
+sys.stdout.buffer.write(b"BC:" + b"".join(open(f, "rb").read() for f in pos))
+`, { mode: 0o755 });
   const builder = path.join(tmp, "build.mjs");
-  fs.writeFileSync(path.join(ws, "kernel.loom"), "func @k() { %0 = arith.constant 1 : i32 }\n");
+  fs.writeFileSync(path.join(ws, "kernel.loom"), "kernel.def @k() {\n  %0 = arith.constant 1 : i32\n  return\n}\n");
   fs.writeFileSync(path.join(ws, "cfg.json"), JSON.stringify({ tile: 16 }));
   execFileSync("git", ["init", "-q"], { cwd: ws });
   execFileSync("git", ["config", "user.email", "t@t"], { cwd: ws });
@@ -104,21 +107,25 @@ async function setupWs(opts: { swap?: boolean; twoPrograms?: boolean; extraPerfA
 const [ws, pkg] = process.argv.slice(2);
 fs.mkdirSync(path.join(pkg, "program"), { recursive: true });
 fs.copyFileSync(path.join(ws, "kernel.loom"), path.join(pkg, "program/kernel.loom"));
+fs.writeFileSync(path.join(pkg, "program/prep.loom"), "func.def public @text_prepare_v1() {\\n  return\\n}\\n");
 const cfg = JSON.parse(fs.readFileSync(path.join(ws, "cfg.json"), "utf-8"));
 const presets = { p0: { variant: "v0", programs: "main" } };
-const programs = { main: { directory: "program", config: cfg, libraries: ["program/kernel.loom"] } };
+const programs = { main: { directory: "program", config: cfg, inputs: ["program/prep.loom"], libraries: ["program/kernel.loom"] } };
 if (${JSON.stringify(Boolean(opts.twoPrograms))}) {
+  fs.writeFileSync(path.join(pkg, "program/kernel.loom"), "kernel.def @m() {\\n  return\\n}\\n");
   fs.copyFileSync(path.join(ws, "kernel.loom"), path.join(pkg, "program/alt.loom"));
   presets.p1 = { variant: "v0", programs: "alt" };
-  programs.alt = { directory: "program", config: cfg, libraries: ["program/alt.loom"] };
+  programs.alt = { directory: "program", config: cfg, inputs: ["program/prep.loom"], libraries: ["program/alt.loom"] };
 }
 const card = { schema_version: 1, model: { id: "m0" }, services: { chat: { kind: "text" } }, variants: { v0: {} }, presets, programs };
 fs.writeFileSync(path.join(pkg, "model.json"), JSON.stringify(card));
 const m = { dec_tps: Number(process.env.TPS || "50") };
 if (process.env.PF_TPS) m.pf2k_tps = Number(process.env.PF_TPS);
-fs.writeFileSync(path.join(pkg, "m.json"), JSON.stringify(m));
+if (process.env.EXTRA_PF) m[process.env.EXTRA_PF] = 500;
+fs.writeFileSync(path.join(pkg, "m.txt"), JSON.stringify(m));
 `,
   );
+  const baseEnv = { ...(opts.swap ? { LOOM_LINK: fakeLink } : {}), ...(opts.env ?? {}) };
   const cfg = resolveConfig(
     {
       workspace: ws, stateDir: sd, noiseFloorPct: 0.5,
@@ -132,14 +139,14 @@ fs.writeFileSync(path.join(pkg, "m.json"), JSON.stringify(m));
   );
   const git = new Git(defaultRunner, ws);
   await git.excludeLocally(".loom-distro");
-  const run: typeof defaultRunner = (p, a, ro) => defaultRunner(p, a, { ...ro, env: { ...(opts.env ?? {}), ...(ro?.env ?? {}) } });
+  const run: typeof defaultRunner = (p, a, ro) => defaultRunner(p, a, { ...ro, env: { ...baseEnv, ...(ro?.env ?? {}) } });
   const deps = {
     cfg, run, git, ledger: new Ledger(cfg.ledgerPath), trace: new Trace(cfg.traceDir, { session: "t" }),
     probe: { procs: async () => [], busy: () => [0], tempC: () => 50, exists: () => false, memAvailableBytes: () => 128 * 2 ** 30 },
     sleep: async () => {},
   };
-  const tryWith = (lever: string, extraEnv: Record<string, string>) => loomTry(deps, { lever, env: { ...(opts.env ?? {}), ...extraEnv } });
-  const editKernel = (v: number) => fs.writeFileSync(path.join(ws, "kernel.loom"), `func @k() { %0 = arith.constant ${v} : i32 }\n`);
+  const tryWith = (lever: string, extraEnv: Record<string, string>) => loomTry(deps, { lever, env: { ...baseEnv, ...extraEnv } });
+  const editKernel = (v: number) => fs.writeFileSync(path.join(ws, "kernel.loom"), `kernel.def @k() {\n  %0 = arith.constant ${v} : i32\n  return\n}\n`);
   const editConfig = (tile: number) => fs.writeFileSync(path.join(ws, "cfg.json"), JSON.stringify({ tile }));
   const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf-8").trim().split("\n").filter(Boolean) : []);
   const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
@@ -179,7 +186,6 @@ test("swap: 1 server, leg 0 discarded, ABBA skips redundant selects, clean shutd
     const ls = s.lines();
     assert.equal(ls.filter((l) => l.startsWith("serve ")).length, 1);
     assert.equal(ls.filter((l) => l.startsWith("stop ")).length, 1);
-    assert.equal(ls.filter((l) => l.startsWith("remove ")).length, 1);
     assert.deepEqual(ls.filter((l) => l.startsWith("warm ")), [
       "warm v=1 leg=1", "warm v=1 leg=2", "warm v=2 leg=3", "warm v=2 leg=4",
       "warm v=1 leg=5", "warm v=1 leg=6", "warm v=2 leg=7",
@@ -195,15 +201,20 @@ test("swap: 1 server, leg 0 discarded, ABBA skips redundant selects, clean shutd
     assert.ok(r2.stages.find((x) => x.name === "confirm")?.ok, "confirm stage should run and pass under swap");
     assert.equal(s.lines().filter((l) => l.startsWith("serve ")).length, 2);
     assert.equal(s.lines().filter((l) => l.startsWith("stop ")).length, 2);
+    const tmpSub = path.join(s.cfg.stateDir, "tmp");
+    assert.deepEqual(fs.existsSync(tmpSub) ? fs.readdirSync(tmpSub).filter((f) => f.startsWith("swap-")) : [], []);
   } finally {
     s.cleanup();
   }
 });
 
-test("every failure before first counted leg falls back to restart with reason; failing select fails stage", async () => {
+test("every failure before first counted leg falls back to restart with reason; failing select ends unmeasured with no closed door", async () => {
   for (const [name, opts, edit, re] of [
     ["prefill_flag", { swap: true, extraPerfArgs: "--part prefill" }, (s: any) => s.editKernel(2), /prefill/i],
     ["prefill_warm_metric", { swap: true, env: { PF_TPS: "500" } }, (s: any) => s.editKernel(2), /prefill.*pf2k_tps/i],
+    ["prefill_ttft", { swap: true, env: { EXTRA_PF: "ttft_ms" } }, (s: any) => s.editKernel(2), /prefill.*ttft_ms/i],
+    ["prefill_pp512", { swap: true, env: { EXTRA_PF: "pp512_tps" } }, (s: any) => s.editKernel(2), /prefill.*pp512_tps/i],
+    ["prefill_prompt_tps", { swap: true, env: { EXTRA_PF: "prompt_tps" } }, (s: any) => s.editKernel(2), /prefill.*prompt_tps/i],
     ["config_diff", { swap: true }, (s: any) => s.editConfig(32), /model\.json/i],
     ["http_404", { swap: true, env: { FAKE_MODE: "404" } }, (s: any) => s.editKernel(2), /404/],
     ["http_422", { swap: true, env: { FAKE_MODE: "422" } }, (s: any) => s.editKernel(2), /stage rejected/i],
@@ -221,16 +232,26 @@ test("every failure before first counted leg falls back to restart with reason; 
     }
   }
 
-  // Failing select mid-trial returns a failed perf stage (not an uncaught exception from runRounds).
-  const sDie = await setupWs({ swap: true, env: { FAKE_MODE: "die_select" } });
-  try {
-    await sDie.tryWith("base", { TPS: "50" });
-    sDie.editKernel(2);
-    const r = await sDie.tryWith("die", { TPS: "53" });
-    assert.equal(r.status, "failed");
-    assert.match(r.stages.find((x) => x.name === "perf")!.detail!, /select/i);
-  } finally {
-    sDie.cleanup();
+  // Failing select in perf OR confirm gives status "unmeasured", never "rejected"/"failed", and writes no closed door.
+  for (const [label, mode, tps, stageName] of [
+    ["die-perf", "die_select", "53", "perf"],
+    ["die-confirm", "die_confirm_select", "60", "confirm"],
+  ] as const) {
+    const sDie = await setupWs({ swap: true, env: { FAKE_MODE: mode } });
+    try {
+      sDie.cfg.closedDoors.enabled = true;
+      await sDie.tryWith("base", { TPS: "50" });
+      sDie.editKernel(2);
+      const r = await sDie.tryWith(label, { TPS: tps });
+      assert.equal(r.status, "unmeasured", `${label}: ${r.summary}`);
+      assert.match(r.stages.find((x) => x.name === stageName)!.detail!, /select/i, label);
+      const levers = sDie.deps.ledger.query({ kind: "lever" }).filter((x) => x.lever === label);
+      assert.equal(levers.length, 0, `${label} must not record a rejected lever`);
+      const cdPath = path.join(sDie.cfg.stateDir, "closed-doors.jsonl");
+      assert.equal(fs.existsSync(cdPath) ? fs.readFileSync(cdPath, "utf-8").includes(label) : false, false, `${label} must not write a closed door`);
+    } finally {
+      sDie.cleanup();
+    }
   }
 });
 

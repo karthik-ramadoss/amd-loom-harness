@@ -291,12 +291,14 @@ test("timeouts return unknown, authored target() omits --target, CLI returns exi
   assert.match(unk.stdout, /may_reach=768B>extent=756B/);
   assert.equal(exitCodeForResults([res]), 3);
 
-  const dir = tmp("rdna-launch-strip-");
-  const badFile = path.join(dir, "mixed.loom");
-  fs.writeFileSync(badFile, CASES_SRC + `\ncheck.case @broken {\n  %x = check.generate.fill value(0) : tensor<1xi32>\n  check.expect.exact actual(%x) expected(%x) : tensor<1xi32>\n  check.return\n}\n`);
-  const stripRun: Runner = async (cmd, args, opts) =>
-    cmd === "loom-link" && fs.readFileSync(args[0], "utf-8").includes("check.expect.exact")
+  const dir = tmp("rdna-launch-linkerr-");
+  const badFile = path.join(dir, "unlinked.loom");
+  fs.writeFileSync(badFile, CASES_SRC);
+  const linkErrRun: Runner = async (cmd, args, opts) =>
+    cmd === "loom-link"
       ? { code: 1, stdout: "", stderr: "error [PARSE/006]: unknown op", timedOut: false }
       : run(cmd, args, opts);
-  assert.equal((await checkFileLaunches({ sourcePath: badFile, caseName: "ok_copy64" }, stripRun))[0].verdict, "proven");
+  const [linkErr] = await checkFileLaunches({ sourcePath: badFile, caseName: "ok_copy64" }, linkErrRun);
+  assert.equal(linkErr.verdict, "unknown");
+  assert.equal(linkErr.unknownReason, "link_failed");
 });

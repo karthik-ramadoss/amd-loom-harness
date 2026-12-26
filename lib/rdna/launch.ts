@@ -477,11 +477,6 @@ export async function checkFileLaunches(req: LaunchCheckRequest, run: Runner = d
   const all = parseCheckCaseLaunches(source);
   const launches = req.caseName ? all.filter((l) => l.caseName === req.caseName) : all;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-launch-"));
-  const noCheckPath = path.join(tmpDir, "source_no_check.loom");
-  let strippedSrc = "", pos = 0;
-  for (const b of splitTopBlocks(source).filter((x) => x.kind === "check.case")) { strippedSrc += source.slice(pos, b.start); pos = b.end; }
-  fs.writeFileSync(noCheckPath, strippedSrc + source.slice(pos));
-
   const linkedCache = new Map<string, { ok: true; ir: string } | { ok: false; reason: string; line: string }>();
   const results: LaunchCheckResult[] = [];
   const canon = (inP: string, outP: string) => run(optBin, [inP, "--pass=canonicalize", "--pass=cse", "--pass=dce", `--output=${outP}`], runOpts);
@@ -499,7 +494,7 @@ export async function checkFileLaunches(req: LaunchCheckRequest, run: Runner = d
       let base = linkedCache.get(l.kernel);
       if (!base) {
         const lp = path.join(tmpDir, `k_${linkedCache.size}_link.loom`), ip = path.join(tmpDir, `k_${linkedCache.size}_inl.loom`);
-        const rl = await run(linkBin, [noCheckPath, "--strip-check", `--root=@${l.kernel}`, "--to=text", `--output=${lp}`], runOpts);
+        const rl = await run(linkBin, [req.sourcePath, "--strip-check", `--root=@${l.kernel}`, "--to=text", `--output=${lp}`], runOpts);
         if (rl.timedOut) base = { ok: false, reason: "timed_out", line: "" };
         else if (rl.code !== 0 || !fs.existsSync(lp)) base = { ok: false, reason: "link_failed", line: firstErrLine(rl) };
         else {

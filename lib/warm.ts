@@ -152,6 +152,14 @@ export interface SwapSpec {
   warmLeg: (url: string) => Promise<{ ok: true; metrics: Record<string, number> } | { ok: false; detail: string }>;
 }
 
+function lastPreset(s: string): string | undefined {
+  let found: string | undefined;
+  for (const m of s.matchAll(/(?:^|\s|["'])--preset(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))/g)) {
+    found = m[1] ?? m[2] ?? m[3];
+  }
+  return found;
+}
+
 async function openSwapPair(
   o: { serveCmd: (arm: "champ" | "trial") => string; cwd: string; env: Record<string, string>; readyTimeoutMs?: number },
   sw: SwapSpec,
@@ -160,7 +168,8 @@ async function openSwapPair(
   if (pf) return { ok: false, detail: pf };
   const py = sw.python && fs.existsSync(sw.python) ? sw.python : "python3";
   const call = (args: string[]) => runSwapPy(py, args, o.cwd, sw.venv ? { LOOM_VENV: sw.venv, ...o.env } : o.env);
-  const pre = sw.perfCmd.match(/--preset(?:=|\s+)(\S+)/)?.[1];
+  const serveArgs = ("LOOM_SERVE_ARGS" in o.env ? o.env.LOOM_SERVE_ARGS : process.env.LOOM_SERVE_ARGS) ?? "";
+  const pre = lastPreset(o.serveCmd("champ")) ?? lastPreset(serveArgs);
   const preArg = pre ? [`--preset=${pre}`] : [];
   const chk = await call(["check", `--a=${sw.champPkg}`, `--b=${sw.trialPkg}`, ...preArg]);
   if (!chk.ok) return { ok: false, detail: String(chk.reason || "packages not swappable") };

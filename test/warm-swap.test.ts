@@ -42,6 +42,7 @@ if (rest.includes("--serve")) {
       if (req.method === "POST" && req.url === "/v1/models/variants") {
         const b = JSON.parse(raw || "{}");
         if (mode === "422") return send(422, { variant: { id: 9, phase: "failed", error: { message: "stage rejected" } } });
+        note("stage " + (b.sources || []).join(","));
         variantPkg[++n] = b.base_directory;
         return send(200, { variant: { id: n, phase: "ready" } });
       }
@@ -84,7 +85,7 @@ if (rest.includes("--serve")) {
   return script;
 }
 
-async function setupWs(opts: { swap?: boolean; extraPerfArgs?: string; env?: Record<string, string> } = {}) {
+async function setupWs(opts: { swap?: boolean; twoPrograms?: boolean; extraPerfArgs?: string; env?: Record<string, string> } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-r9b-"));
   const ws = path.join(tmp, "ws"), sd = path.join(tmp, "state"), log = path.join(tmp, "perf.log");
   fs.mkdirSync(ws, { recursive: true });
@@ -103,11 +104,15 @@ async function setupWs(opts: { swap?: boolean; extraPerfArgs?: string; env?: Rec
 const [ws, pkg] = process.argv.slice(2);
 fs.mkdirSync(path.join(pkg, "program"), { recursive: true });
 fs.copyFileSync(path.join(ws, "kernel.loom"), path.join(pkg, "program/kernel.loom"));
-const card = {
-  schema_version: 1, model: { id: "m0" }, services: { chat: { kind: "text" } },
-  variants: { v0: {} }, presets: { p0: { variant: "v0", programs: "main" } },
-  programs: { main: { directory: "program", config: JSON.parse(fs.readFileSync(path.join(ws, "cfg.json"), "utf-8")), libraries: ["program/kernel.loom"] } },
-};
+const cfg = JSON.parse(fs.readFileSync(path.join(ws, "cfg.json"), "utf-8"));
+const presets = { p0: { variant: "v0", programs: "main" } };
+const programs = { main: { directory: "program", config: cfg, libraries: ["program/kernel.loom"] } };
+if (${JSON.stringify(Boolean(opts.twoPrograms))}) {
+  fs.copyFileSync(path.join(ws, "kernel.loom"), path.join(pkg, "program/alt.loom"));
+  presets.p1 = { variant: "v0", programs: "alt" };
+  programs.alt = { directory: "program", config: cfg, libraries: ["program/alt.loom"] };
+}
+const card = { schema_version: 1, model: { id: "m0" }, services: { chat: { kind: "text" } }, variants: { v0: {} }, presets, programs };
 fs.writeFileSync(path.join(pkg, "model.json"), JSON.stringify(card));
 const m = { dec_tps: Number(process.env.TPS || "50") };
 if (process.env.PF_TPS) m.pf2k_tps = Number(process.env.PF_TPS);
@@ -226,5 +231,53 @@ test("every failure before first counted leg falls back to restart with reason; 
     assert.match(r.stages.find((x) => x.name === "perf")!.detail!, /select/i);
   } finally {
     sDie.cleanup();
+  }
+});
+
+test("swap reads --preset from LOOM_SERVE_ARGS (and perfCmd overrides it) on multi-program cards", async () => {
+  const prev = process.env.LOOM_SERVE_ARGS;
+  try {
+    // 1. Preset only in o.env.LOOM_SERVE_ARGS (overrides process.env.LOOM_SERVE_ARGS), two programs, no default_preset.
+    process.env.LOOM_SERVE_ARGS = "--preset=p0";
+    const s1 = await setupWs({ swap: true, twoPrograms: true, env: { LOOM_SERVE_ARGS: "--pool_backing=fixed --preset=p1" } });
+    try {
+      await s1.tryWith("base", { TPS: "50" });
+      s1.editKernel(2);
+      const r = await s1.tryWith("env-preset", { TPS: "53" });
+      assert.equal(r.status, "kept", r.summary);
+      assert.match(r.stages.find((x) => x.name === "perf")!.detail!, /warm-swap:/);
+      assert.equal(s1.lines().filter((l) => l.startsWith("serve ")).length, 1);
+      assert.deepEqual(s1.lines().filter((l) => l.startsWith("stage ")), ["stage program/alt.loom"]);
+    } finally {
+      s1.cleanup();
+    }
+
+    // 2. Preset only in process.env.LOOM_SERVE_ARGS (as inherited by the server).
+    process.env.LOOM_SERVE_ARGS = "--preset p1";
+    const s2 = await setupWs({ swap: true, twoPrograms: true });
+    try {
+      await s2.tryWith("base", { TPS: "50" });
+      s2.editKernel(2);
+      const r = await s2.tryWith("proc-preset", { TPS: "53" });
+      assert.equal(r.status, "kept", r.summary);
+      assert.deepEqual(s2.lines().filter((l) => l.startsWith("stage ")), ["stage program/alt.loom"]);
+    } finally {
+      s2.cleanup();
+    }
+
+    // 3. Both LOOM_SERVE_ARGS and perfCmd name a preset: perfCmd (extra_args / inline override) wins as the server sees it.
+    const s3 = await setupWs({ swap: true, twoPrograms: true, extraPerfArgs: "--preset=p1", env: { LOOM_SERVE_ARGS: "--preset=p0" } });
+    try {
+      await s3.tryWith("base", { TPS: "50" });
+      s3.editKernel(2);
+      const r = await s3.tryWith("both-preset", { TPS: "53" });
+      assert.equal(r.status, "kept", r.summary);
+      assert.deepEqual(s3.lines().filter((l) => l.startsWith("stage ")), ["stage program/alt.loom"]);
+    } finally {
+      s3.cleanup();
+    }
+  } finally {
+    if (prev === undefined) delete process.env.LOOM_SERVE_ARGS;
+    else process.env.LOOM_SERVE_ARGS = prev;
   }
 });

@@ -26,7 +26,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { lockRootFor } from "./lockroot.ts";
-import { isRdnaShadow, newRunId, rdnaOnAcquire, rdnaOnClear, rdnaOnRelease } from "./rdna/events.ts";
+import { rdnaHolderFields, rdnaOnAcquire, rdnaOnClear, rdnaOnRelease } from "./rdna/events.ts";
 
 // Priority order for both local and remote GPUs (rig3): release > trial > quality > replay > other.
 export const PRIORITIES = ["release", "trial", "quality", "replay", "other"] as const;
@@ -70,7 +70,7 @@ export interface GpuHolder extends Required<Omit<GpuRequest, "etaMin" | "ws" | "
   host: string;
   since: string;
   etaMin?: number;
-  runId?: string; monoMs?: number; ownerStateDir?: string;
+  runId?: string; monoMs?: number; ownerStateDir?: string; billDevices?: string[];
 }
 
 /** A lock name, GPU or GPU:DEV[+DEV]: the GPU (its queue) and the devices it names (none: the whole GPU). */
@@ -315,11 +315,11 @@ export function tryAcquire(stateDir: string, name: string, req: GpuRequest, opts
       return { ok: false, id, why: `held by ${devTag(h)}${h.who} (${h.priority}${h.timing ? ", timing" : ""}: ${h.purpose}) since ${h.since.slice(11, 16)} UTC${h.etaMin !== undefined ? `, ETA ${h.etaMin} min` : ""}`, position: 0 };
     }
     fs.rmSync(wfile, { force: true });
-    const sh = isRdnaShadow(stateDir);
-    const held: GpuHolder = { ...me, since: new Date().toISOString(), ...(sh ? { runId: req.runId ?? process.env.LOOM_RDNA_RUN_ID ?? newRunId(), monoMs: Math.round(performance.now()), ownerStateDir: stateDir } : {}) };
+    const rdna = rdnaHolderFields(stateDir, gpu, req.runId, me.devices);
+    const held: GpuHolder = { ...me, since: new Date().toISOString(), ...(rdna ?? {}) };
     fs.writeFileSync(path.join(sub(stateDir, gpu, "holders"), `${id}.json`), JSON.stringify(held));
     log(stateDir, { gpu, event: "acquire", id, who: me.who, purpose: me.purpose, priority: me.priority, timing: me.timing, ...(me.devices ? { devices: me.devices } : {}), waitedS: Math.round((Date.now() - Date.parse(me.since)) / 1000) });
-    if (sh) rdnaOnAcquire(stateDir, gpu, held, Math.round((Date.now() - Date.parse(me.since)) / 1000));
+    if (rdna) rdnaOnAcquire(stateDir, gpu, held, Math.round((Date.now() - Date.parse(me.since)) / 1000));
     return { ok: true, id };
   });
 }

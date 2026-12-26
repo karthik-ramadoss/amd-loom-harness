@@ -10,6 +10,9 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
+import { loadConfig } from "../lib/config.ts";
+import { tryAcquire } from "../lib/gpulock.ts";
+import { readRdnaEvents } from "../lib/rdna/events.ts";
 import { parseLeases, readLeases, summarizeLeases } from "../lib/rdna/leases.ts";
 import { tmp } from "./helpers.ts";
 
@@ -170,6 +173,59 @@ test("whole-box lock without devices expands via devicesOf when configured", () 
   ];
   const parsed = parseLeases(lines, { devicesOf: (g) => (g === "dualbox" ? ["igpu", "dgpu"] : undefined) });
   assert.deepEqual(parsed.leases[0].perDeviceS, { "dualbox:dgpu": 120, "dualbox:igpu": 120 });
+});
+
+test("whole-box shadow lock cleared by another process with no box config still bills each device", () => {
+  const root = tmp("rdna-xproc-");
+  const locksRoot = path.join(root, "locks");
+  const wsA = path.join(root, "a");
+  const wsB = path.join(root, "b");
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+  fs.writeFileSync(path.join(wsA, "loom-distro.json"), JSON.stringify({ workspace: ".", locks: { root: locksRoot }, rdnaAdmission: { mode: "shadow" }, boxes: [{ name: "dualbox", host: "u@b", devices: ["igpu", "dgpu"] }] }));
+  fs.writeFileSync(path.join(wsB, "loom-distro.json"), JSON.stringify({ workspace: ".", locks: { root: locksRoot } }));
+
+  const cfgA = loadConfig(wsA);
+  const dead = spawnSync(process.execPath, ["-e", ""]);
+  const acq = tryAcquire(cfgA.stateDir, "dualbox", { who: "lane-a", purpose: "whole-box", priority: "trial", timing: true, pid: dead.pid! });
+  assert.equal(acq.ok, true);
+
+  // Separate process loads only wsB (no boxes, no wsA config) and clears wsA's dead holder.
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--disable-warning=ExperimentalWarning",
+      "-e",
+      `
+        const { loadConfig } = await import(${JSON.stringify(path.join(ROOT, "lib", "config.ts"))});
+        const { tryAcquire, release } = await import(${JSON.stringify(path.join(ROOT, "lib", "gpulock.ts"))});
+        const { readLeases } = await import(${JSON.stringify(path.join(ROOT, "lib", "rdna", "leases.ts"))});
+        const cfgB = loadConfig(${JSON.stringify(wsB)});
+        const r = tryAcquire(cfgB.stateDir, "dualbox", { who: "lane-b", purpose: "next", priority: "trial", timing: true });
+        if (!r.ok) throw new Error("expected acquire after clear");
+        release(cfgB.stateDir, "dualbox", r.id);
+        const parsed = readLeases([${JSON.stringify(cfgA.stateDir)}, cfgB.stateDir]);
+        const cleared = parsed.leases.find((l) => l.id === ${JSON.stringify(acq.id)});
+        console.log(JSON.stringify(cleared));
+      `,
+    ],
+    { encoding: "utf-8" },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  const cleared = JSON.parse(child.stdout.trim());
+  assert.deepEqual(cleared.devices, ["dgpu", "igpu"]);
+  assert.deepEqual(Object.keys(cleared.perDeviceS).sort(), ["dualbox:dgpu", "dualbox:igpu"]);
+
+  // Shadow released (clear) event emitted by the other process must also bill each device, not bare "dualbox".
+  const relEv = readRdnaEvents(cfgA.stateDir).events.find((e) => e.type === "released" && (e as any).leaseId === acq.id) as any;
+  assert.ok(relEv);
+  assert.equal(relEv.ended, "clear");
+  assert.deepEqual(relEv.devices, ["dgpu", "igpu"]);
+  assert.deepEqual(Object.keys(relEv.perDeviceS).sort(), ["dualbox:dgpu", "dualbox:igpu"]);
+
+  // Existing gpu-locks.log stays untouched (no devices added to whole-box acquire or clear).
+  const acqRow = JSON.parse(fs.readFileSync(path.join(cfgA.stateDir, "gpu-locks.log"), "utf-8").trim().split("\n")[0]);
+  assert.equal("devices" in acqRow, false);
 });
 
 test("loom-pi gpu usage prints what it printed before (unchanged with rdnaAdmission off or shadow)", () => {

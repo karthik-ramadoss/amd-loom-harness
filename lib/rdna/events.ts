@@ -150,11 +150,21 @@ export function emitMeasured(stateDir: string, m: Omit<RdnaMeasuredEvent, "versi
   });
 }
 
-type HolderLike = { id: string; who: string; priority?: string; timing?: boolean; devices?: string[]; since: string; pid: number; host: string; runId?: string; monoMs?: number; ownerStateDir?: string };
+type HolderLike = { id: string; who: string; priority?: string; timing?: boolean; devices?: string[]; billDevices?: string[]; since: string; pid: number; host: string; runId?: string; monoMs?: number; ownerStateDir?: string };
+
+/** Transient shadow fields written onto a lock holder file (including resolved box devices for cross-process clear). */
+export function rdnaHolderFields(stateDir: string, gpu: string, reqRunId?: string, devices?: string[]): { runId: string; monoMs: number; ownerStateDir: string; billDevices?: string[] } | undefined {
+  return guardRdna(stateDir, () => {
+    if (!isRdnaShadow(stateDir)) return undefined;
+    const billDevices = devices?.length ? [...new Set(devices)].sort() : rdnaMetaFor(stateDir).boxDevices[gpu];
+    return { runId: reqRunId ?? process.env.LOOM_RDNA_RUN_ID ?? newRunId(), monoMs: Math.round(performance.now()), ownerStateDir: stateDir, ...(billDevices?.length ? { billDevices } : {}) };
+  });
+}
 
 export function rdnaOnAcquire(stateDir: string, gpu: string, h: HolderLike, waitedS: number): void {
   guardRdna(stateDir, () => {
-    emitRdnaEvent<RdnaLeasedEvent>(stateDir, { type: "leased", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: h.devices, who: h.who, priority: h.priority, timing: h.timing, waitedS, unknown: ["physicalDeviceIds"] });
+    const devs = h.devices ?? h.billDevices;
+    emitRdnaEvent<RdnaLeasedEvent>(stateDir, { type: "leased", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: devs, who: h.who, priority: h.priority, timing: h.timing, waitedS, unknown: ["physicalDeviceIds"] });
   });
 }
 
@@ -162,9 +172,10 @@ export function rdnaOnRelease(stateDir: string, gpu: string, h: HolderLike): voi
   guardRdna(stateDir, () => {
     const force = !!h.ownerStateDir;
     if (!force && !isRdnaShadow(stateDir)) return;
+    const devs = h.devices ?? h.billDevices;
     const ms = h.monoMs !== undefined && h.pid === process.pid && h.host === os.hostname() ? performance.now() - h.monoMs : Date.now() - Date.parse(h.since);
     const heldS = Math.max(0, Math.round(ms / 1000));
-    emitRdnaEvent<RdnaReleasedEvent>(stateDir, { type: "released", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: h.devices, ended: "release", exact: true, heldS, perDeviceS: perDeviceS(stateDir, gpu, h.devices, heldS) }, force);
+    emitRdnaEvent<RdnaReleasedEvent>(stateDir, { type: "released", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: devs, ended: "release", exact: true, heldS, perDeviceS: perDeviceS(stateDir, gpu, devs, heldS) }, force);
   });
 }
 
@@ -172,8 +183,9 @@ export function rdnaOnClear(stateDir: string, gpu: string, h: HolderLike, heldS:
   guardRdna(stateDir, () => {
     const force = !!h.ownerStateDir;
     if (!force && !isRdnaShadow(stateDir)) return;
+    const devs = h.devices ?? h.billDevices;
     const s = Math.max(0, heldS);
-    emitRdnaEvent<RdnaReleasedEvent>(stateDir, { type: "released", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: h.devices, ended: "clear", exact: false, clearKind, heldS: s, perDeviceS: perDeviceS(stateDir, gpu, h.devices, s), why }, force);
+    emitRdnaEvent<RdnaReleasedEvent>(stateDir, { type: "released", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: devs, ended: "clear", exact: false, clearKind, heldS: s, perDeviceS: perDeviceS(stateDir, gpu, devs, s), why }, force);
   });
 }
 

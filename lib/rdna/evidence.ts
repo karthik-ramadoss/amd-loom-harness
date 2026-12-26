@@ -137,6 +137,7 @@ export type CompileReportReadErrorCode =
   | "unknown_schema_version"
   | "unknown_mode"
   | "missing_entries"
+  | "entry_required"
   | "entry_not_found";
 
 export type CompileReportReadResult =
@@ -214,7 +215,17 @@ function sumField(groups: Rec[], read: (g: Rec) => unknown): EvidenceField<numbe
   return present(total);
 }
 
-function classifyBankStatus(m: number, u: number, unk: number): LdsBankCoverageStatus {
+function classifyBankStatus(
+  modeled: EvidenceField<number>,
+  unmodeled: EvidenceField<number>,
+  unknown: EvidenceField<number>,
+): LdsBankCoverageStatus {
+  if (modeled.status !== "present" || unmodeled.status !== "present" || unknown.status !== "present") {
+    return "unknown";
+  }
+  const m = modeled.value;
+  const u = unmodeled.value;
+  const unk = unknown.value;
   if (m > 0 && u === 0 && unk === 0) return "modeled";
   if (m > 0) return "partial";
   if (u > 0) return "unmodeled";
@@ -246,10 +257,7 @@ function readBankCoverage(report: Rec, aliases: Set<string>, single: boolean): E
     ? sumField(matched, (g) => (isObj(g.summary) ? g.summary.unknown_packet_count : undefined))
     : num(summary!.unknown_packet_count);
 
-  const m = modeledPackets.status === "present" ? modeledPackets.value : 0;
-  const u = unmodeledPackets.status === "present" ? unmodeledPackets.value : 0;
-  const unk = unknownPackets.status === "present" ? unknownPackets.value : 0;
-  const status = classifyBankStatus(m, u, unk);
+  const status = classifyBankStatus(modeledPackets, unmodeledPackets, unknownPackets);
 
   const modelMap = new Map<string, LdsBankModelInfo>();
   const reasons = new Set<string>();
@@ -274,7 +282,7 @@ function readBankCoverage(report: Rec, aliases: Set<string>, single: boolean): E
   const unmodeledTag = unmodeledReasons[0] ?? status;
 
   const readStruct = (k: string): EvidenceField<number> => {
-    if (m <= 0) return notInReport(unmodeledTag);
+    if (status === "unknown" || modeledPackets.status !== "present" || modeledPackets.value <= 0) return notInReport(unmodeledTag);
     if (useGroups) {
       return sumField(matched, (g) => (isObj(g.summary) && isObj(g.summary.structural) ? g.summary.structural[k] : undefined));
     }
@@ -437,6 +445,12 @@ export function readCompileReport(raw: unknown, opts?: { entry?: string }): Comp
     const idx = rows.findIndex((row) => entryAliases(row).has(want));
     if (idx < 0) return cannotRead("entry_not_found", `entry ${opts.entry} is not in entries.rows`);
     return { ok: true, report: entries[idx], entries };
+  }
+  if (rows.length > 1) {
+    return cannotRead(
+      "entry_required",
+      `compile report has ${rows.length} entries (${entries.map((e) => e.entryName).join(", ")}); pass { entry } to select one`,
+    );
   }
   return { ok: true, report: entries[0], entries };
 }

@@ -222,6 +222,12 @@ test("multi-entry reports isolate per-entry fields, residency constraints, and L
   };
   const rDyn = readCompileReport(combined, { entry: "@probe_lds_dyn" });
   const rWmma = readCompileReport(combined, { entry: "probe_wmma_gfx1151" });
+  const rNoEntry = readCompileReport(combined);
+  assert.equal(rNoEntry.ok, false, "multi-entry report without entry must return cannot_read");
+  if (!rNoEntry.ok) {
+    assert.equal(rNoEntry.status, "cannot_read");
+    assert.equal(rNoEntry.code, "entry_required");
+  }
   assert.equal(rDyn.ok, true);
   assert.equal(rWmma.ok, true);
   if (!rDyn.ok || !rWmma.ok) return;
@@ -248,4 +254,41 @@ test("reads benchmark envelope and existing summary fixture report-real.json wit
   expectMissing(sumRes.report.workgroupSize, "report-real workgroupSize");
   expectMissing(sumRes.report.launchGrid, "report-real launchGrid");
   expectMissing(sumRes.report.ldsBankCoverage, "report-real ldsBankCoverage");
+});
+
+test("bank coverage with missing packet counts reports unknown rather than no_packets", () => {
+  const missingCounts = gfx1151Wmma();
+  for (const g of missingCounts.source_low.memory.bank_service_groups) {
+    delete g.summary.modeled_packet_count;
+    delete g.summary.unmodeled_packet_count;
+    delete g.summary.unknown_packet_count;
+  }
+  delete missingCounts.source_low.memory.bank_service.modeled_packet_count;
+  delete missingCounts.source_low.memory.bank_service.unmodeled_packet_count;
+  delete missingCounts.source_low.memory.bank_service.unknown_packet_count;
+
+  const res = readCompileReport(missingCounts);
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  const bank = expectPresent(res.report.ldsBankCoverage, "ldsBankCoverage");
+  assert.equal(bank.status, "unknown");
+  expectMissing(bank.modeledPackets, "modeledPackets");
+  expectMissing(bank.unmodeledPackets, "unmodeledPackets");
+  expectMissing(bank.unknownPackets, "unknownPackets");
+  expectMissing(bank.extraRounds, "extraRounds when packet counts are missing");
+
+  // Also test partial omission (only unknown_packet_count missing on a zero-packet summary)
+  const partialMissing = gfx1151Wmma();
+  partialMissing.source_low.memory.bank_service_groups = [];
+  partialMissing.source_low.memory.bank_service = {
+    modeled_packet_count: 0,
+    unmodeled_packet_count: 0,
+    structural: { extra_round_count: 0 },
+  };
+  const pRes = readCompileReport(partialMissing);
+  assert.equal(pRes.ok, true);
+  if (!pRes.ok) return;
+  const pBank = expectPresent(pRes.report.ldsBankCoverage, "partial ldsBankCoverage");
+  assert.equal(pBank.status, "unknown");
+  expectMissing(pBank.extraRounds, "extraRounds when unknown_packet_count is missing");
 });

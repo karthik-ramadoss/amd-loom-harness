@@ -158,3 +158,78 @@ test("exit 0 with missing artifact, missing report, or unreadable schema version
   await assert.rejects(() => buildOffline({ sourcePath: PROBE, root: "@probe_lds_dyn", targets: [], outDir }), /at least one target/);
   await assert.rejects(() => buildOffline({ sourcePath: PROBE, root: "@probe_lds_dyn", targets: ["../escape"], outDir }), /invalid RDNA target/);
 });
+
+test("two roots compiled into one outDir produce distinct paths without overwriting each other", async () => {
+  const outDir = tmp("rdna-build-roots-");
+  const fixWmma = fs.readFileSync(new URL("./fixtures/rdna/gfx1151-wmma.report.json", import.meta.url), "utf-8");
+  const writer = fakeRunner([
+    [/loom-compile/, (args) => {
+      const root = argVal(args, "--root=")!;
+      fs.writeFileSync(argVal(args, "--output=")!, `bytes-${root}`);
+      fs.writeFileSync(argVal(args, "--compile-report-output=")!, root === "@probe_lds_dyn" ? FIX1151 : fixWmma);
+      return { code: 0 };
+    }],
+  ]);
+  const rA = await buildOffline({ sourcePath: PROBE, root: "@probe_lds_dyn", targets: ["gfx1151"], outDir }, writer.run);
+  const rB = await buildOffline({ sourcePath: PROBE, root: "@probe_wmma_gfx1151", targets: ["gfx1151"], outDir }, writer.run);
+  assert.equal(rA.ok, true);
+  assert.equal(rB.ok, true);
+  if (!rA.results[0].ok || !rB.results[0].ok) return;
+  assert.notEqual(rA.results[0].artifactPath, rB.results[0].artifactPath);
+  assert.notEqual(rA.results[0].reportPath, rB.results[0].reportPath);
+  assert.equal(fs.readFileSync(rA.results[0].artifactPath, "utf-8"), "bytes-@probe_lds_dyn");
+  assert.equal(fs.readFileSync(rB.results[0].artifactPath, "utf-8"), "bytes-@probe_wmma_gfx1151");
+});
+
+test("stale artifact and report from an earlier build are removed before each compile", async () => {
+  const outDir = tmp("rdna-build-stale-");
+  const seed = fakeRunner([
+    [/loom-compile/, (args) => {
+      fs.writeFileSync(argVal(args, "--output=")!, "stale-hsaco");
+      fs.writeFileSync(argVal(args, "--compile-report-output=")!, FIX1151);
+      return { code: 0 };
+    }],
+  ]);
+  const seeded = await buildOffline({ sourcePath: PROBE, root: "@probe_lds_dyn", targets: ["gfx1151"], outDir }, seed.run);
+  assert.equal(seeded.ok, true);
+  if (!seeded.results[0].ok) return;
+
+  const silentNoWrite = fakeRunner([[/loom-compile/, () => ({ code: 0 })]]);
+  const rStaleArt = await buildOffline({ sourcePath: PROBE, root: "@probe_lds_dyn", targets: ["gfx1151"], outDir }, silentNoWrite.run);
+  assert.equal(rStaleArt.ok, false);
+  assert.equal(rStaleArt.results[0].ok, false);
+  if (!rStaleArt.results[0].ok) assert.equal(rStaleArt.results[0].status, "missing_artifact");
+
+  fs.writeFileSync(seeded.results[0].artifactPath, "stale-hsaco-2");
+  fs.writeFileSync(seeded.results[0].reportPath, FIX1151);
+  const onlyArt = fakeRunner([[/loom-compile/, (args) => (fs.writeFileSync(argVal(args, "--output=")!, "fresh-art"), { code: 0 })]]);
+  const rStaleRep = await buildOffline({ sourcePath: PROBE, root: "@probe_lds_dyn", targets: ["gfx1151"], outDir }, onlyArt.run);
+  assert.equal(rStaleRep.ok, false);
+  assert.equal(rStaleRep.results[0].ok, false);
+  if (!rStaleRep.results[0].ok) assert.equal(rStaleRep.results[0].status, "missing_report");
+});
+
+test("GPU-hiding env vars override req.env while preserving other caller env vars", async () => {
+  const outDir = tmp("rdna-build-env-");
+  const writer = fakeRunner([
+    [/loom-compile/, (args) => {
+      fs.writeFileSync(argVal(args, "--output=")!, "bytes");
+      fs.writeFileSync(argVal(args, "--compile-report-output=")!, FIX1151);
+      return { code: 0 };
+    }],
+  ]);
+  const res = await buildOffline(
+    {
+      sourcePath: PROBE,
+      root: "@probe_lds_dyn",
+      targets: ["gfx1151"],
+      outDir,
+      env: { ROCR_VISIBLE_DEVICES: "0", HIP_VISIBLE_DEVICES: "0,1", KEEP_ME: "yes" },
+    },
+    writer.run,
+  );
+  assert.equal(res.ok, true);
+  assert.equal(writer.calls[0].opts?.env?.ROCR_VISIBLE_DEVICES, "", "ROCR_VISIBLE_DEVICES must stay hidden");
+  assert.equal(writer.calls[0].opts?.env?.HIP_VISIBLE_DEVICES, "", "HIP_VISIBLE_DEVICES must stay hidden");
+  assert.equal(writer.calls[0].opts?.env?.KEEP_ME, "yes");
+});

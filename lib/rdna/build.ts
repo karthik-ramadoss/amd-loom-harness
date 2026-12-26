@@ -104,6 +104,30 @@ export function normalizeRoot(raw: string): { name: string; flag: string } {
 const sha256 = (buf: Buffer) => createHash("sha256").update(buf).digest("hex");
 const msgOf = (stderr: string, stdout: string) => (stderr || stdout).trim();
 
+function failTarget(
+  t: { selector: string; flag: string },
+  root: string,
+  status: TargetBuildFailureStatus,
+  r: { code: number | null; stdout: string; stderr: string },
+  command: readonly string[],
+  flags: readonly string[],
+  compilerMessage = msgOf(r.stderr, r.stdout),
+): TargetBuildFailure {
+  return {
+    ok: false,
+    target: t.selector,
+    targetFlag: t.flag,
+    root,
+    status,
+    exitCode: r.code,
+    compilerMessage,
+    stdout: r.stdout,
+    stderr: r.stderr,
+    command,
+    flags,
+  };
+}
+
 /** Compile one `.loom` source and root across `req.targets` sequentially through `run`. */
 export async function buildOffline(req: OfflineBuildRequest, run: Runner = defaultRunner): Promise<OfflineBuildResult> {
   if (!req.targets.length) throw new Error("buildOffline requires at least one target");
@@ -119,10 +143,11 @@ export async function buildOffline(req: OfflineBuildRequest, run: Runner = defau
   const formatBin = req.loomFormatBin ?? "loom-format";
   const memoryMax = req.memoryMax !== undefined ? req.memoryMax : DEFAULT_OFFLINE_BUILD_MEMORY_MAX;
   const timeoutMs = req.timeoutMs ?? DEFAULT_OFFLINE_BUILD_TIMEOUT_MS;
+  // GPU-hiding vars come after req.env so a caller cannot re-enable GPU devices on an offline build.
   const env: Record<string, string | undefined> = {
+    ...req.env,
     ROCR_VISIBLE_DEVICES: "",
     HIP_VISIBLE_DEVICES: "",
-    ...req.env,
   };
   const runOpts = { cwd: req.cwd, env, timeoutMs, memoryMax, reapOnExit: true, signal: req.signal };
 
@@ -140,19 +165,7 @@ export async function buildOffline(req: OfflineBuildRequest, run: Runner = defau
         sourcePath: req.sourcePath,
         sourceSha256,
         formatCheck,
-        results: targets.map((t) => ({
-          ok: false,
-          target: t.selector,
-          targetFlag: t.flag,
-          root: root.name,
-          status: fr.timedOut ? "timed_out" : "format_error",
-          exitCode: fr.code,
-          compilerMessage: fMsg,
-          stdout: fr.stdout,
-          stderr: fr.stderr,
-          command: fCmd,
-          flags,
-        })),
+        results: targets.map((t) => failTarget(t, root.name, fr.timedOut ? "timed_out" : "format_error", fr, fCmd, flags, fMsg)),
       };
     }
   }
@@ -160,8 +173,12 @@ export async function buildOffline(req: OfflineBuildRequest, run: Runner = defau
   // Strictly one worker: compile targets sequentially so offline builds stay bounded on shared hosts.
   const results: TargetBuildResult[] = [];
   for (const t of targets) {
-    const artifactPath = path.join(req.outDir, `${t.selector}.hsaco`);
-    const reportPath = path.join(req.outDir, `${t.selector}.report.json`);
+    const stem = `${root.name}.${t.selector}`;
+    const artifactPath = path.join(req.outDir, `${stem}.hsaco`);
+    const reportPath = path.join(req.outDir, `${stem}.report.json`);
+    // Remove stale outputs from any earlier build so a silent exit-0 cannot reuse old files.
+    fs.rmSync(artifactPath, { force: true });
+    fs.rmSync(reportPath, { force: true });
     const args = [
       req.sourcePath,
       `--root=${root.flag}`,
@@ -177,53 +194,17 @@ export async function buildOffline(req: OfflineBuildRequest, run: Runner = defau
     const compilerMessage = msgOf(r.stderr, r.stdout);
 
     if (r.timedOut || r.code !== 0) {
-      results.push({
-        ok: false,
-        target: t.selector,
-        targetFlag: t.flag,
-        root: root.name,
-        status: r.timedOut ? "timed_out" : "compile_error",
-        exitCode: r.code,
-        compilerMessage,
-        stdout: r.stdout,
-        stderr: r.stderr,
-        command,
-        flags,
-      });
+      results.push(failTarget(t, root.name, r.timedOut ? "timed_out" : "compile_error", r, command, flags, compilerMessage));
       continue;
     }
 
     if (!fs.existsSync(artifactPath)) {
-      results.push({
-        ok: false,
-        target: t.selector,
-        targetFlag: t.flag,
-        root: root.name,
-        status: "missing_artifact",
-        exitCode: r.code,
-        compilerMessage: compilerMessage || `compiler exited 0 without writing ${artifactPath}`,
-        stdout: r.stdout,
-        stderr: r.stderr,
-        command,
-        flags,
-      });
+      results.push(failTarget(t, root.name, "missing_artifact", r, command, flags, compilerMessage || `compiler exited 0 without writing ${artifactPath}`));
       continue;
     }
 
     if (!fs.existsSync(reportPath)) {
-      results.push({
-        ok: false,
-        target: t.selector,
-        targetFlag: t.flag,
-        root: root.name,
-        status: "missing_report",
-        exitCode: r.code,
-        compilerMessage: compilerMessage || `compiler exited 0 without writing ${reportPath}`,
-        stdout: r.stdout,
-        stderr: r.stderr,
-        command,
-        flags,
-      });
+      results.push(failTarget(t, root.name, "missing_report", r, command, flags, compilerMessage || `compiler exited 0 without writing ${reportPath}`));
       continue;
     }
 
@@ -232,19 +213,7 @@ export async function buildOffline(req: OfflineBuildRequest, run: Runner = defau
     try {
       parsedReport = JSON.parse(fs.readFileSync(reportPath, "utf-8"));
     } catch (err) {
-      results.push({
-        ok: false,
-        target: t.selector,
-        targetFlag: t.flag,
-        root: root.name,
-        status: "invalid_report_json",
-        exitCode: r.code,
-        compilerMessage: (err as Error).message,
-        stdout: r.stdout,
-        stderr: r.stderr,
-        command,
-        flags,
-      });
+      results.push(failTarget(t, root.name, "invalid_report_json", r, command, flags, (err as Error).message));
       continue;
     }
 

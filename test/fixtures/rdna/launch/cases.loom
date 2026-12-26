@@ -95,7 +95,7 @@ kernel.def export("gather64") @gather64() {
   kernel.return
 }
 
-// 5. Kernel whose buffer.view uses a non-constant workgroup-dependent offset (unchecked buffer -> unknown).
+// 5. Kernel whose buffer.view uses a non-constant workgroup-dependent offset (checked by buffer.alloca).
 kernel.def export("dyn_view") @dyn_view() {
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index

@@ -266,7 +266,7 @@ test("checkFileLaunches classifies all 19 synthetic cases, enforces 1-worker/mem
   }
 });
 
-test("timeouts return unknown, authored target() omits --target, CLI returns exit codes 0/1/2/3, and check.case stripping isolates broken cases", async () => {
+test("timeouts return unknown, authored target() omits --target, CLI returns exit codes 0/1/2/3, and link failures return unknown", async () => {
   const seenArgs: string[][] = [];
   const timeoutRun: Runner = async (cmd, args) => {
     seenArgs.push([cmd, ...args]);

@@ -1,0 +1,260 @@
+// Synthetic public kernels and check.cases for R7a launch-assumption verification.
+
+// 1. Copy kernel with workgroup-count workload param and range(0, 63) assumption on dispatch id.
+kernel.def export("copy64") @copy64(%groups: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%a: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %gid_raw = kernel.workitem.dispatch.id<x> : index
+  %gid = index.assume %gid_raw [range(%gid_raw, 0, 63)] : index
+  %av = buffer.view %a[%zero] : buffer -> view<64xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<64xf32>
+  %v = view.load %av[%gid] : view<64xf32> -> f32
+  view.store %v, %ov[%gid] : f32, view<64xf32>
+  kernel.return
+}
+
+// 1b. Copy kernel stating range(0, 1) directly on workgroup.id<x> (TARGET/058 catches groups=3).
+kernel.def export("copy_wg") @copy_wg(%groups: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%a: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %c32 = index.constant 32 : index
+  %wg_raw = kernel.workgroup.id<x> : index
+  %wg = index.assume %wg_raw [range(%wg_raw, 0, 1)] : index
+  %tid = kernel.workitem.id<x> : index
+  %gid = index.madd %wg, %c32, %tid : index
+  %av = buffer.view %a[%zero] : buffer -> view<64xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<64xf32>
+  %v = view.load %av[%gid] : view<64xf32> -> f32
+  view.store %v, %ov[%gid] : f32, view<64xf32>
+  kernel.return
+}
+
+// 2. 2D table kernel viewing 64x3xf32 (catches row-short and 2-col-for-3-col buffer bugs).
+kernel.def export("scale_tbl") @scale_tbl() {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c2, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%tbl: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %row_raw = kernel.workitem.dispatch.id<x> : index
+  %row = index.assume %row_raw [range(%row_raw, 0, 63)] : index
+  %tv = buffer.view %tbl[%zero] : buffer -> view<64x3xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<64xf32>
+  %v0 = view.load %tv[%row, %c0] : view<64x3xf32> -> f32
+  %v1 = view.load %tv[%row, %c1] : view<64x3xf32> -> f32
+  %v2 = view.load %tv[%row, %c2] : view<64x3xf32> -> f32
+  %s01 = scalar.addf %v0, %v1 : f32
+  %s = scalar.addf %s01, %v2 : f32
+  view.store %s, %ov[%row] : f32, view<64xf32>
+  kernel.return
+}
+
+// 3. Scalar-index kernel assuming %pick_arg is in range(0, 63).
+kernel.def export("pick64") @pick64() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%pick_arg: index, %a: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %pick = index.assume %pick_arg [range(%pick_arg, 0, 63)] : index
+  %av = buffer.view %a[%zero] : buffer -> view<64xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<1xf32>
+  %v = view.load %av[%pick] : view<64xf32> -> f32
+  view.store %v, %ov[%c0] : f32, view<1xf32>
+  kernel.return
+}
+
+// 4. Indirect gather kernel whose index assumption wraps a value loaded from a buffer (proven_except).
+kernel.def export("gather64") @gather64() {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c2, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%idx_buf: buffer, %src: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %gid = kernel.workitem.dispatch.id<x> : index
+  %iv = buffer.view %idx_buf[%zero] : buffer -> view<64xi32>
+  %sv = buffer.view %src[%zero] : buffer -> view<64xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<64xf32>
+  %raw_i32 = view.load %iv[%gid] : view<64xi32> -> i32
+  %raw_nonneg = scalar.assume %raw_i32 [range(%raw_i32, 0, 63)] : i32
+  %raw_idx = index.cast %raw_nonneg : i32 to index
+  %safe_idx = index.assume %raw_idx [range(%raw_idx, 0, 63)] : index
+  %v = view.load %sv[%safe_idx] : view<64xf32> -> f32
+  view.store %v, %ov[%gid] : f32, view<64xf32>
+  kernel.return
+}
+
+// 5. Kernel whose buffer.view uses a non-constant workgroup-dependent offset (unchecked buffer -> unknown).
+kernel.def export("dyn_view") @dyn_view() {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c2, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%src: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %wg = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %stride = index.constant 128 : offset
+  %off = index.scale %wg, %stride : index, offset -> offset
+  %sv = buffer.view %src[%off] : buffer -> view<32xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<64xf32>
+  %v = view.load %sv[%tid] : view<32xf32> -> f32
+  %gid = kernel.workitem.dispatch.id<x> : index
+  view.store %v, %ov[%gid] : f32, view<64xf32>
+  kernel.return
+}
+
+// 6. External declaration only (unsupported -> unknown).
+kernel.decl @external_copy(%groups: index) launch(%a: buffer, %out: buffer)
+
+// --- Check cases ---
+check.case public @ok_copy64 {
+  %g = check.literal value(2) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @copy64[%g](%x, %o) : [index](tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%x) : tensor<64xf32>
+  check.return
+}
+
+check.case public @bad_one_group_too_many {
+  %g = check.literal value(3) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @copy64[%g](%x, %o) : [index](tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%x) : tensor<64xf32>
+  check.return
+}
+
+check.case public @ok_copy_wg {
+  %g = check.literal value(2) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @copy_wg[%g](%x, %o) : [index](tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%x) : tensor<64xf32>
+  check.return
+}
+
+check.case public @bad_one_group_too_many_wg {
+  %g = check.literal value(3) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @copy_wg[%g](%x, %o) : [index](tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%x) : tensor<64xf32>
+  check.return
+}
+
+check.case public @bad_empty_grid {
+  %g = check.literal value(0) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @copy64[%g](%x, %o) : [index](tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @ok_table {
+  %t = check.generate.fill value(1.0) : tensor<64x3xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @scale_tbl(%t, %o) : (tensor<64x3xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @bad_row_short {
+  %t = check.generate.fill value(1.0) : tensor<63x3xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @scale_tbl(%t, %o) : (tensor<63x3xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @bad_two_cols_for_three {
+  %t = check.generate.fill value(1.0) : tensor<64x2xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @scale_tbl(%t, %o) : (tensor<64x2xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @ok_pick64 {
+  %p = check.literal value(63) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<1xf32>
+  kernel.launch @pick64(%p, %x, %o) : (index, tensor<64xf32>, tensor<1xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<1xf32>
+  check.return
+}
+
+check.case public @bad_pick_above_range {
+  %p = check.literal value(64) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<1xf32>
+  kernel.launch @pick64(%p, %x, %o) : (index, tensor<64xf32>, tensor<1xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<1xf32>
+  check.return
+}
+
+check.case public @ok_same_bytes_diff_elem {
+  %g = check.literal value(2) : index
+  %x = check.generate.fill value(1) : tensor<64xi32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @copy64[%g](%x, %o) : [index](tensor<64xi32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @bad_smaller_elem_bytes {
+  %g = check.literal value(2) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf16>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @copy64[%g](%x, %o) : [index](tensor<64xf16>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @ok_gather_buffer_assume {
+  %ids = check.generate.fill value(0) : tensor<64xi32>
+  %src = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @gather64(%ids, %src, %o) : (tensor<64xi32>, tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @unknown_dynamic_buffer_offset {
+  %src = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @dyn_view(%src, %o) : (tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @unknown_external_decl {
+  %g = check.literal value(2) : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @external_copy[%g](%x, %o) : [index](tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}
+
+check.case public @unknown_param_choice {
+  %g = check.param.choice values([1, 2]) name("groups") : index
+  %x = check.generate.fill value(1.0) : tensor<64xf32>
+  %o = check.generate.fill value(0.0) : tensor<64xf32>
+  kernel.launch @copy64[%g](%x, %o) : [index](tensor<64xf32>, tensor<64xf32>)
+  check.expect.equal actual(%o) expected(%o) : tensor<64xf32>
+  check.return
+}

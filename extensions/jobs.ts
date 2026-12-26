@@ -7,6 +7,10 @@
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
+import { kernelStem, leverFamily, roofFor } from "../lib/levernotes.ts";
+import { Ledger } from "../lib/ledger.ts";
+import { readState } from "../lib/state.ts";
+import { isRdnaShadow, rdnaOnJobFinished, rdnaOnJobStart, rdnaOnJobStop } from "../lib/rdna/events.ts";
 import { idleMachines } from "../lib/runnerfair.ts";
 import { JobStore, checkTmpSpace, formatJob, jobEta, selectJobsForStatus } from "../lib/jobs.ts";
 import { gpuRunCommand } from "../lib/gpulock.ts";
@@ -55,7 +59,7 @@ export default function (piBase: ExtensionAPI) {
   /** Where a job lives: the main's own store and workspace, or a track's (lib/tracks.ts). */
   const at = (name: string | undefined) => {
     const t = findTrack(cfg, name);
-    return t ? { store: new JobStore(path.join(t.cfg.stateDir, "jobs"), Date.now, cfg.jobs.memoryMaxGB), cwd: t.dir, label: `[track ${t.name}] `, track: t.name } : { store, cwd: undefined, label: "", track: undefined };
+    return t ? { store: new JobStore(path.join(t.cfg.stateDir, "jobs"), Date.now, cfg.jobs.memoryMaxGB), cwd: t.dir, label: `[track ${t.name}] `, track: t.name, cfg: t.cfg } : { store, cwd: undefined, label: "", track: undefined, cfg };
   };
   const TRACK = Type.Optional(Type.String({ description: "A track of this main (tracks in loom-distro.json): run or look in that lane's workspace and job store; omit for this workspace" }));
 
@@ -87,9 +91,10 @@ export default function (piBase: ExtensionAPI) {
     timer = setInterval(() => {
       for (const s of store.list()) if (s.state !== "running") gate.open(`job:${s.name}`);
       const finished: JobMessage[] = [];
-      const sources = [{ st: store, label: "" }, ...tracks(cfg).map((t) => ({ st: new JobStore(path.join(t.cfg.stateDir, "jobs")), label: `[track ${t.name}] ` }))];
-      for (const { st: src, label } of sources)
+      const sources = [{ st: store, label: "", sd: cfg.stateDir }, ...tracks(cfg).map((t) => ({ st: new JobStore(path.join(t.cfg.stateDir, "jobs")), label: `[track ${t.name}] `, sd: t.cfg.stateDir }))];
+      for (const { st: src, label, sd } of sources)
       for (const s of src.takeFinished()) {
+        rdnaOnJobFinished(sd, s);
         traceEmit("job_end", { name: s.name, state: s.state, exitCode: s.exitCode, seconds: s.seconds });
         if (s.name.startsWith("loom-trials") && s.state === "done") continue; // each trial's result is delivered on its own
         if (s.name.startsWith("supervise-")) continue; // the supervisor's own scouts and overseer report through events
@@ -156,16 +161,19 @@ export default function (piBase: ExtensionAPI) {
       }
       let cmd = p.cmd;
       let next = "";
+      let tag: string | undefined;
+      let safeRun = false;
       if (p.box) {
         if (!cfg?.jobs.box) return text(`box jobs are off (jobs.box in loom-distro.json); nothing was started`, { status: "refused" });
         const box = cfg.boxes.find((b) => b.name === p.box && b.enabled);
         if (!box) return text(`no enabled box named ${p.box}; configured: ${cfg.boxes.map((b) => b.name).join(", ") || "none"}`, { status: "refused" });
         const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
         if (box.safeRun) {
+          safeRun = true;
           // The box's own runner (lib/boxrun.ts): preflight, the box's queue, a detached run, the wait, a fault report.
           const dir = path.join(cfg.stateDir, "box-run");
           fs.mkdirSync(dir, { recursive: true });
-          const tag = runTag(workspaceTag(w.cwd ?? cfg.workspace), p.name, Date.now().toString(36));
+          tag = runTag(workspaceTag(w.cwd ?? cfg.workspace), p.name, Date.now().toString(36));
           const reqFile = path.join(dir, `${tag}.json`);
           fs.writeFileSync(reqFile, JSON.stringify({ tag, cmd: p.cmd, priority: p.priority ?? "other", device: p.device, timeoutS: p.timeoutS, memMax: p.memMaxGiB ? `${p.memMaxGiB}G` : undefined, dryRun: !!p.dryRun, results: p.results, keys: p.keys, lever: p.lever, stage: p.stage, ...(p.screen ? { screen: { cmd: p.screen } } : {}), jobMeta: path.join(w.store.dir, `${p.name}.meta`), log: path.join(w.store.dir, `${p.name}.log`), who: `${workspaceTag(cfg.workspace)}${w.track ? `/${w.track}` : ""}` }));
           cmd = `node --disable-warning=ExperimentalWarning ${sq(path.join(HARNESS_ROOT, "scripts", "box-run.mjs"))} ${sq(cfg.workspace)} ${sq(p.box)} ${sq(reqFile)}`;
@@ -200,7 +208,12 @@ export default function (piBase: ExtensionAPI) {
       // One lock per GPU (gpuLocks.enabled): a local GPU job waits its turn behind trials and other GPU users.
       const locked = !!(p.gpu && !p.box && cfg?.gpuLocks.enabled);
       if (locked) cmd = gpuRunCommand(HARNESS_ROOT, "local", { purpose: `job ${p.name}`, who: "worker job" }, cmd);
-      const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir });
+      const evCfg = p.box ? cfg : w.cfg;
+      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, {
+        name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, stage: p.stage, lever: p.lever, priority: p.priority,
+        roofPctBefore: p.lever ? (() => { const f = leverFamily(p.lever); const s = !f.stems.length ? kernelStem(p.lever) : undefined; return roofFor(new Ledger(w.cfg.ledgerPath), f.stems.length ? f : { stems: s ? [s] : [], prefix: f.prefix }, readState(w.cfg.stateDir).champion?.label)?.pct; })() : undefined,
+      }) : undefined;
+      const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, ...(rdnaRunId ? { env: { LOOM_RDNA_RUN_ID: rdnaRunId } } : {}), memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir });
       traceEmit("job_start", { name: p.name, cmd: p.cmd.slice(0, 300), pid: m.pid, gpu: !!p.gpu, box: p.box, ...(w.track ? { track: w.track } : {}) });
       // The local agent's requests are held for a GPU job on this machine only.
       if (p.gpu && !p.box) gate.close(`job:${p.name}`, `GPU job ${p.name} running`);
@@ -287,6 +300,7 @@ export default function (piBase: ExtensionAPI) {
       }
       const st = w.store.status(p.name);
       const stopped = await w.store.stop(p.name);
+      if (stopped && w.cfg) rdnaOnJobStop(w.cfg.stateDir, p.name) || (w.track && cfg && rdnaOnJobStop(cfg.stateDir, p.name));
       // The agent stopped it: no "Job finished" message (and wake-up) to tell it so.
       w.store.markAnnounced(p.name);
       gate.open(`job:${p.name}`);

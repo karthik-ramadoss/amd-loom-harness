@@ -1,0 +1,245 @@
+/**
+ * Versioned shadow event stream for RDNA admission (R1): STATE/rdna-admission/v1/events.jsonl.
+ * One append per event; append errors are swallowed with at most one degraded mark per process; reader skips and
+ * counts broken lines and unknown versions. Unknown plan fields are listed once in `unknown: [...]` per event.
+ */
+
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { isRdnaShadow, rdnaMetaFor } from "./config.ts";
+
+export { isRdnaShadow } from "./config.ts";
+
+export const RDNA_EVENT_VERSION = 1 as const;
+export type RdnaRoute = "safeRun" | "boxJob" | "localGpu" | "ssh" | "local";
+export type ClearKind = "holder-died" | "detached-expired" | "unknown";
+
+export interface RdnaEventBase {
+  version: typeof RDNA_EVENT_VERSION;
+  eventId: string;
+  runId?: string;
+  ts: string;
+  project: string;
+  unknown?: string[];
+}
+
+export type RdnaProposedEvent = RdnaEventBase & {
+  runId: string; type: "proposed"; route: RdnaRoute; source: "job_start" | "runBoxStep";
+  jobName?: string; tag?: string; specId?: string; box?: string; targetSet?: string[];
+  leaseExpected: boolean; stage?: string; lever?: string; priority?: string; roofPctBefore?: number;
+};
+export type RdnaLeasedEvent = RdnaEventBase & {
+  runId: string; type: "leased"; leaseId: string; gpu: string; devices?: string[];
+  who: string; priority?: string; timing?: boolean; waitedS?: number;
+};
+export type RdnaReleasedEvent = RdnaEventBase & {
+  runId: string; type: "released"; leaseId: string; gpu: string; devices?: string[];
+  ended: "release" | "clear"; exact: boolean; clearKind?: ClearKind;
+  heldS: number; perDeviceS: Record<string, number>; why?: string;
+};
+export type RdnaMeasuredEvent = RdnaEventBase & {
+  runId: string; type: "measured"; route: RdnaRoute; jobName?: string; tag?: string; box?: string;
+  devices?: string[]; stage?: string; lever?: string; exitCode: number; verdict?: string;
+  ran?: boolean; waitS?: number; gpuS?: number;
+};
+export type RdnaCancelledEvent = RdnaEventBase & {
+  runId: string; type: "cancelled"; jobName: string; tag?: string; box?: string;
+  remoteMayRun: boolean; why: "job_stop";
+};
+export type RdnaConcludedEvent = RdnaEventBase & {
+  type: "concluded"; noteId: string; lever: string; outcome: string; gainPct?: number;
+  stage?: string; runs: Array<{ runId: string; how: "lever" | "named" }>;
+};
+export type RdnaDegradedEvent = RdnaEventBase & { type: "degraded"; reason: string };
+/** Reserved in types only for later phases (nothing emits these in R1). */
+export type RdnaReservedEvent = RdnaEventBase & { runId: string; type: "compiled" | "decided" | "qualified" };
+export type RdnaEvent = RdnaProposedEvent | RdnaLeasedEvent | RdnaReleasedEvent | RdnaMeasuredEvent | RdnaCancelledEvent | RdnaConcludedEvent | RdnaDegradedEvent | RdnaReservedEvent;
+
+const id = (p: string) => `${p}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+export const newRunId = (): string => id("r");
+export const rdnaEventsFile = (stateDir: string): string => path.join(stateDir, "rdna-admission", `v${RDNA_EVENT_VERSION}`, "events.jsonl");
+
+const WRAPPERS = new Set(["timeout", "env", "nohup", "nice", "setsid", "exec", "command", "time"]);
+/** True when a shell command invokes `ssh` directly (outside box: / safeRun). */
+export function isRawSshCommand(cmd: string): boolean {
+  for (const clause of cmd.split(/&&|\|\||[;|\n]/)) {
+    const toks = clause.trim().split(/\s+/).filter(Boolean);
+    for (let i = 0; i < toks.length; ) {
+      if (/^[A-Za-z_]\w*=/.test(toks[i])) { i++; continue; }
+      const base = path.basename(toks[i]);
+      if (base === "ssh") return true;
+      if (!WRAPPERS.has(base)) break;
+      i++;
+      while (i < toks.length && toks[i].startsWith("-")) i++;
+      if (base === "timeout" && i < toks.length && /^\d/.test(toks[i])) i++;
+    }
+  }
+  return false;
+}
+
+const degradedMarks = new Map<string, string>();
+export const rdnaDegradedCount = (stateDir: string): number => (degradedMarks.has(path.resolve(stateDir)) ? 1 : 0);
+export const rdnaDegradedReason = (stateDir: string): string | undefined => degradedMarks.get(path.resolve(stateDir));
+
+const clean = <T extends Record<string, unknown>>(o: T): T =>
+  Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
+
+/** Append one event in shadow mode; errors are swallowed with at most one degraded mark per process. */
+export function emitRdnaEvent<T extends RdnaEvent>(stateDir: string, ev: Omit<T, "version" | "eventId" | "ts" | "project">, force = false): boolean {
+  if (!force && !isRdnaShadow(stateDir)) return false;
+  const full = clean({ version: RDNA_EVENT_VERSION, eventId: id("e"), ts: new Date().toISOString(), project: rdnaMetaFor(stateDir).project, ...ev });
+  try {
+    const file = rdnaEventsFile(stateDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(full)}\n`);
+    return true;
+  } catch (e) {
+    const key = path.resolve(stateDir);
+    if (!degradedMarks.has(key)) degradedMarks.set(key, String((e as Error)?.message ?? e));
+    return false;
+  }
+}
+
+export interface ReadRdnaResult {
+  events: RdnaEvent[];
+  brokenLines: number;
+  unknownVersions: number[];
+  unknownVersionLines: number;
+  degraded?: string;
+}
+
+export function readRdnaEvents(stateDir: string): ReadRdnaResult {
+  let text = "";
+  try { text = fs.readFileSync(rdnaEventsFile(stateDir), "utf-8"); } catch { return { events: [], brokenLines: 0, unknownVersions: [], unknownVersionLines: 0 }; }
+  const events: RdnaEvent[] = [];
+  const unk = new Set<number>();
+  let brokenLines = 0, unknownVersionLines = 0;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    let o: any;
+    try { o = JSON.parse(line); } catch { brokenLines++; continue; }
+    if (!o || typeof o !== "object" || Array.isArray(o)) { brokenLines++; continue; }
+    if (o.version !== RDNA_EVENT_VERSION) { unknownVersionLines++; if (typeof o.version === "number") unk.add(o.version); continue; }
+    events.push(o as RdnaEvent);
+  }
+  const unknownVersions = [...unk].sort((a, b) => a - b);
+  const bits = [brokenLines ? `${brokenLines} broken line(s)` : "", unknownVersionLines ? `${unknownVersionLines} unknown-version line(s) (${unknownVersions.join(",") || "none"})` : ""].filter(Boolean);
+  return { events, brokenLines, unknownVersions, unknownVersionLines, ...(bits.length ? { degraded: `skipped ${bits.join(", ")}` } : {}) };
+}
+
+const perDeviceS = (stateDir: string, gpu: string, devices: string[] | undefined, heldS: number): Record<string, number> => {
+  const devs = devices?.length ? [...new Set(devices)].sort() : rdnaMetaFor(stateDir).boxDevices[gpu];
+  return devs?.length ? Object.fromEntries(devs.map((d) => [`${gpu}:${d}`, heldS])) : { [gpu]: heldS };
+};
+
+export function emitProposed(stateDir: string, p: Omit<RdnaProposedEvent, "version" | "eventId" | "ts" | "project" | "type" | "unknown">): boolean {
+  const unknown = ["proposalId", "mechanism", "workload", "predictedCostS", ...(!p.targetSet?.length ? ["targetSet"] : []), ...(!p.lever ? ["lever"] : []), ...(!p.stage ? ["stage"] : []), ...(p.roofPctBefore === undefined ? ["roofPctBefore"] : [])];
+  return emitRdnaEvent<RdnaProposedEvent>(stateDir, { ...p, type: "proposed", unknown });
+}
+
+export function emitMeasured(stateDir: string, m: Omit<RdnaMeasuredEvent, "version" | "eventId" | "ts" | "project" | "type" | "unknown">): boolean {
+  const unknown = ["abOrder", "seeds", "metrics", ...(!m.lever ? ["lever"] : []), ...(!m.stage ? ["stage"] : [])];
+  return emitRdnaEvent<RdnaMeasuredEvent>(stateDir, { ...m, type: "measured", unknown });
+}
+
+type HolderLike = { id: string; who: string; priority?: string; timing?: boolean; devices?: string[]; since: string; pid: number; host: string; runId?: string; monoMs?: number; ownerStateDir?: string };
+
+export function rdnaOnAcquire(stateDir: string, gpu: string, h: HolderLike, waitedS: number): void {
+  emitRdnaEvent<RdnaLeasedEvent>(stateDir, { type: "leased", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: h.devices, who: h.who, priority: h.priority, timing: h.timing, waitedS, unknown: ["physicalDeviceIds"] });
+}
+
+export function rdnaOnRelease(stateDir: string, gpu: string, h: HolderLike): void {
+  const force = !!h.ownerStateDir;
+  if (!force && !isRdnaShadow(stateDir)) return;
+  const ms = h.monoMs !== undefined && h.pid === process.pid && h.host === os.hostname() ? performance.now() - h.monoMs : Date.now() - Date.parse(h.since);
+  const heldS = Math.max(0, Math.round(ms / 1000));
+  emitRdnaEvent<RdnaReleasedEvent>(stateDir, { type: "released", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: h.devices, ended: "release", exact: true, heldS, perDeviceS: perDeviceS(stateDir, gpu, h.devices, heldS) }, force);
+}
+
+export function rdnaOnClear(stateDir: string, gpu: string, h: HolderLike, heldS: number, why: string, clearKind: ClearKind): void {
+  const force = !!h.ownerStateDir;
+  if (!force && !isRdnaShadow(stateDir)) return;
+  const s = Math.max(0, heldS);
+  emitRdnaEvent<RdnaReleasedEvent>(stateDir, { type: "released", runId: h.runId ?? newRunId(), leaseId: h.id, gpu, devices: h.devices, ended: "clear", exact: false, clearKind, heldS: s, perDeviceS: perDeviceS(stateDir, gpu, h.devices, s), why }, force);
+}
+
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const mentions = (hay: string, tok?: string) => !!tok && tok.length >= 2 && new RegExp(`(?<![A-Za-z0-9_-])${esc(tok)}(?![A-Za-z0-9_-])`).test(hay);
+
+/** Record a concluded lever outcome, tied only by exact lever name or named job/tag/spec id in the note's text. */
+export function emitConcluded(stateDir: string, n: { noteId: string; lever: string; outcome: string; gainPct?: number; stage?: string; text: string }): boolean {
+  if (!isRdnaShadow(stateDir)) return false;
+  const norm = n.lever.trim().toLowerCase();
+  const seen = new Set<string>();
+  const runs: Array<{ runId: string; how: "lever" | "named" }> = [];
+  for (const e of readRdnaEvents(stateDir).events) {
+    if (e.type !== "proposed" || seen.has(e.runId)) continue;
+    seen.add(e.runId);
+    if (norm && e.lever && e.lever.trim().toLowerCase() === norm) runs.push({ runId: e.runId, how: "lever" });
+    else if (mentions(n.text, e.jobName) || mentions(n.text, e.tag) || mentions(n.text, e.specId)) runs.push({ runId: e.runId, how: "named" });
+  }
+  return emitRdnaEvent<RdnaConcludedEvent>(stateDir, { type: "concluded", noteId: n.noteId, lever: n.lever, outcome: n.outcome, gainPct: typeof n.gainPct === "number" ? n.gainPct : undefined, stage: n.stage, runs });
+}
+
+/** Step tracker for runBoxStep (pre-lock propose when direct, plus measured in done). */
+export function rdnaStep(stateDir: string, box: string, req: { tag: string; stage?: string; lever?: string; priority?: string }, devices?: string[]) {
+  const runId = isRdnaShadow(stateDir) ? (process.env.LOOM_RDNA_RUN_ID || newRunId()) : undefined;
+  let proposed = !!process.env.LOOM_RDNA_RUN_ID;
+  const propose = () => {
+    if (!runId || proposed) return;
+    proposed = true;
+    emitProposed(stateDir, { runId, route: "safeRun", source: "runBoxStep", tag: req.tag, box, targetSet: devices ? devices.map((d) => `${box}:${d}`) : [box], leaseExpected: true, stage: req.stage, lever: req.lever, priority: req.priority });
+  };
+  const measure = (exitCode: number, verdict: string, ran: boolean, waitS: number, gpuS: number) => {
+    if (!runId) return;
+    propose();
+    emitMeasured(stateDir, { runId, route: "safeRun", tag: req.tag, box, devices, stage: req.stage, lever: req.lever, exitCode, verdict, ran, waitS, gpuS });
+  };
+  return { runId, propose, measure };
+}
+
+interface TrackedJob { runId: string; route: RdnaRoute; tag?: string; box?: string; lever?: string; stage?: string }
+const activeJobs = new Map<string, TrackedJob>();
+const jobKey = (stateDir: string, name: string) => `${path.resolve(stateDir)}\0${name}`;
+
+const resolveTargetSet = (stateDir: string, box?: string, device?: string, locked?: boolean): string[] | undefined => {
+  if (!box) return locked ? ["local"] : undefined;
+  const devs = rdnaMetaFor(stateDir).boxDevices[box];
+  if (!devs?.length) return [box];
+  if (!device || device === "both" || device === "all") return devs.map((d) => `${box}:${d}`);
+  const want = [...new Set(device.split(/[+,]/).filter(Boolean))].sort();
+  return want.every((d) => devs.includes(d)) ? want.map((d) => `${box}:${d}`) : [box];
+};
+
+export function rdnaOnJobStart(stateDir: string, p: { name: string; cmd: string; box?: string; device?: string; safeRun?: boolean; locked?: boolean; tag?: string; stage?: string; lever?: string; priority?: string; roofPctBefore?: number }): string | undefined {
+  if (!isRdnaShadow(stateDir)) return undefined;
+  const runId = newRunId();
+  const route: RdnaRoute = p.box ? (p.safeRun ? "safeRun" : "boxJob") : p.locked ? "localGpu" : isRawSshCommand(p.cmd) ? "ssh" : "local";
+  const targetSet = resolveTargetSet(stateDir, p.box, p.device, p.locked);
+  emitProposed(stateDir, { runId, route, source: "job_start", jobName: p.name, tag: p.tag, box: p.box, targetSet, leaseExpected: route !== "ssh" && route !== "local", stage: p.stage, lever: p.lever, priority: p.priority, roofPctBefore: p.roofPctBefore });
+  activeJobs.set(jobKey(stateDir, p.name), { runId, route, tag: p.tag, box: p.box, lever: p.lever, stage: p.stage });
+  return runId;
+}
+
+export function rdnaOnJobFinished(stateDir: string, s: { name: string; state: string; exitCode?: number }): void {
+  if (!isRdnaShadow(stateDir)) return;
+  const j = activeJobs.get(jobKey(stateDir, s.name));
+  activeJobs.delete(jobKey(stateDir, s.name));
+  if (!j || j.route === "safeRun") return;
+  emitMeasured(stateDir, { runId: j.runId, route: j.route, jobName: s.name, tag: j.tag, box: j.box, stage: j.stage, lever: j.lever, exitCode: s.exitCode ?? (s.state === "done" ? 0 : 1), verdict: s.state });
+}
+
+export function rdnaOnJobStop(stateDir: string, name: string): boolean {
+  if (!isRdnaShadow(stateDir)) return false;
+  let j = activeJobs.get(jobKey(stateDir, name));
+  activeJobs.delete(jobKey(stateDir, name));
+  if (!j) {
+    const p = [...readRdnaEvents(stateDir).events].reverse().find((e): e is RdnaProposedEvent => e.type === "proposed" && e.jobName === name);
+    if (p) j = { runId: p.runId, route: p.route, tag: p.tag, box: p.box };
+  }
+  if (!j) return false;
+  return emitRdnaEvent<RdnaCancelledEvent>(stateDir, { type: "cancelled", runId: j.runId, jobName: name, tag: j.tag, box: j.box, remoteMayRun: Boolean(j.box || j.route === "ssh"), why: "job_stop" });
+}

@@ -4,8 +4,8 @@
  * Refuses only on concrete violations (empty grid or compiler TARGET/058 / TARGET/059
  * range contradiction). Buffer bounds are checked by the compiler itself by replacing
  * launch buffer parameters with `buffer.alloca<global>` of each tensor's byte size;
- * compiler proof gaps, `SUBRANGE/026` (`may_exceed_buffer`), and non-view buffer/view
- * uses (`low.invoke`, uninlined calls) become `unknown`, never `proven` or `refused`.
+ * compiler proof gaps, `SUBRANGE/026` (`may_exceed_buffer`), and any buffer or view
+ * use outside the checked-op allowlist become `unknown`, never `proven` or `refused`.
  */
 
 import * as fs from "node:fs";
@@ -351,7 +351,9 @@ export function stripNonLoadAssumes(ir: string, kernel?: string): { ir: string; 
   return { ir: ir.slice(0, kp.block.start) + newBlock + ir.slice(kp.block.end), removed: c.removed + b.removed, kept: [...c.kept, ...b.kept] };
 }
 
-/** Detect buffer params used outside `buffer.view`/`buffer.assume.*`, or views passed to `low.invoke`/uninlined calls. */
+const CHECKED_VIEW_OP_RE = /^(?:view\.(?:load|store|atomic\.[a-z0-9_.]+)|vector\.(?:load|store|fragment\.(?:load|store)))$/;
+
+/** Allowlist check: buffer params may only feed `buffer.assume.*`/`buffer.view`, and derived views only checked memory ops. */
 export function findUncheckedBufferUses(ir: string, bufferParams: Iterable<string>, kernel?: string): string[] {
   const kp = findKernelParts(ir, kernel);
   if (!kp) return [];
@@ -374,29 +376,22 @@ export function findUncheckedBufferUses(ir: string, bufferParams: Iterable<strin
       ? [...(fm[1].match(SSA_RE) ?? []), ...[...fm[2].matchAll(/=\s*(%[A-Za-z0-9_.$]+)/g)].map((m) => m[1])]
       : (rhs.match(SSA_RE) ?? []);
     if (op.startsWith("buffer.assume.")) {
-      if (op === "buffer.assume.noalias") {
-        defs.forEach((d, i) => bufO[bufO.length - 1].set(d, (uses[i] ? getScoped(bufO, uses[i]) : null) ?? null));
-      } else if (defs[0]) {
-        const src = uses.map((u) => getScoped(bufO, u)).find((v) => v != null) ?? null;
-        bufO[bufO.length - 1].set(defs[0], src);
-      }
+      for (const u of uses) { const vo = getScoped(viewO, u); if (vo) add(`${vo}: view ${u} used by ${opLabel}`); }
+      if (op === "buffer.assume.noalias") defs.forEach((d, i) => { bufO[bufO.length - 1].set(d, (uses[i] ? getScoped(bufO, uses[i]) : null) ?? null); viewO[viewO.length - 1].set(d, null); });
+      else if (defs[0]) { bufO[bufO.length - 1].set(defs[0], uses.map((u) => getScoped(bufO, u)).find((v) => v != null) ?? null); viewO[viewO.length - 1].set(defs[0], null); }
     } else if (op === "buffer.view") {
-      if (defs[0]) {
-        const src = uses[0] ? (getScoped(bufO, uses[0]) ?? null) : null;
-        viewO[viewO.length - 1].set(defs[0], src);
-        bufO[bufO.length - 1].set(defs[0], null);
+      for (let i = 0; i < uses.length; i++) {
+        const vo = getScoped(viewO, uses[i]); if (vo) add(`${vo}: view ${uses[i]} used by ${opLabel}`);
+        if (i > 0) { const bo = getScoped(bufO, uses[i]); if (bo) add(`${bo}: used by ${opLabel}`); }
       }
+      if (defs[0]) { viewO[viewO.length - 1].set(defs[0], uses[0] ? (getScoped(bufO, uses[0]) ?? null) : null); bufO[bufO.length - 1].set(defs[0], null); }
     } else {
-      const isCall = op === "low.invoke" || op === "func.call" || op.endsWith(".call");
+      const checkedViewOp = CHECKED_VIEW_OP_RE.test(op);
       for (const u of uses) {
-        const bo = getScoped(bufO, u);
-        if (bo) add(`${bo}: used by ${opLabel}`);
-        const vo = isCall ? getScoped(viewO, u) : null;
-        if (vo) add(`${vo}: view ${u} used by ${opLabel}`);
+        const bo = getScoped(bufO, u); if (bo) add(`${bo}: used by ${opLabel}`);
+        const vo = !checkedViewOp ? getScoped(viewO, u) : null; if (vo) add(`${vo}: view ${u} used by ${opLabel}`);
       }
-      const viewPass = !isCall && op.startsWith("view.") && !/^view\.(?:load|store|atomic\.)/.test(op) && defs[0];
-      const vSrc = viewPass ? (uses.map((u) => getScoped(viewO, u)).find((v) => v != null) ?? null) : null;
-      for (const d of defs) { bufO[bufO.length - 1].set(d, null); viewO[viewO.length - 1].set(d, viewPass && d === defs[0] ? vSrc : null); }
+      for (const d of defs) { bufO[bufO.length - 1].set(d, null); viewO[viewO.length - 1].set(d, null); }
     }
     stepBraces(line, leadClose, [bufO, viewO]);
   }

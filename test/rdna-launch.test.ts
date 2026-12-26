@@ -177,6 +177,66 @@ check.case public @raw_case {
   assert.equal(res.uncheckedBuffers.length, 2);
 });
 
+test("allowlist rejects views routed through scf.select, scf.yield, or any unlisted op", async () => {
+  const dir = tmp("rdna-launch-allow-");
+  const cases: Array<[string, string, RegExp]> = [
+    [
+      "view_select",
+      `  %va = buffer.view %a[%o0] : buffer -> view<128xf32>
+  %vb = buffer.view %b[%o0] : buffer -> view<128xf32>
+  %v = scf.select %p, %va, %vb : view<128xf32>
+  %x = view.load %v[%i] : view<128xf32> -> f32`,
+      /%a: view %va used by scf\.select/,
+    ],
+    [
+      "view_yield",
+      `  %va = buffer.view %a[%o0] : buffer -> view<128xf32>
+  %vb = buffer.view %b[%o0] : buffer -> view<128xf32>
+  %v = scf.if %p -> view<128xf32> {
+    scf.yield %va : view<128xf32>
+  } else {
+    scf.yield %vb : view<128xf32>
+  }
+  %x = view.load %v[%i] : view<128xf32> -> f32`,
+      /%a: view %va used by scf\.yield/,
+    ],
+    [
+      "view_unlisted_op",
+      `  %va = buffer.view %a[%o0] : buffer -> view<128xf32>
+  %x = view.prefetch %va[%i] : view<128xf32> -> f32`,
+      /%a: view %va used by view\.prefetch/,
+    ],
+  ];
+  for (const [name, snippet, expectedRe] of cases) {
+    const file = path.join(dir, `${name}.loom`);
+    fs.writeFileSync(file, `kernel.def export("${name}") @${name}() {
+  %c1 = index.constant 1 : index
+  %c128 = index.constant 128 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c128, %c1, %c1) : index
+} launch(%a: buffer, %b: buffer, %out: buffer) {
+  %o0 = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %i = kernel.workitem.id<x> : index
+  %p = index.cmp ult, %i, %c2 : index
+${snippet}
+  %ov = buffer.view %out[%o0] : buffer -> view<128xf32>
+  view.store %x, %ov[%i] : f32, view<128xf32>
+  kernel.return
+}
+check.case public @c_${name} {
+  %a = check.generate.fill value(1.0) : tensor<128xf32>
+  %b = check.generate.fill value(1.0) : tensor<1xf32>
+  %o = check.generate.fill value(0.0) : tensor<128xf32>
+  kernel.launch @${name}(%a, %b, %o) : (tensor<128xf32>, tensor<1xf32>, tensor<128xf32>)
+  check.return
+}`);
+    const [r] = await checkFileLaunches({ sourcePath: file }, makeSimRunner());
+    assert.equal(r.verdict, "unknown", name);
+    assert.equal(r.unknownReason, "unchecked_buffer", name);
+    assert.ok(r.uncheckedBuffers.some((u) => expectedRe.test(u)), `${name}: ${r.uncheckedBuffers.join("; ")}`);
+  }
+});
+
 test("point 2: view larger than buffer when extra rows are unread is proven, reading past them is may_exceed_buffer", async () => {
   const run = makeSimRunner();
   const [ok] = await checkFileLaunches({ sourcePath: CASES_PATH, caseName: "ok_oversized_view_row0" }, run);

@@ -1,0 +1,181 @@
+"""Unit tests for scripts/loom/variantswap.py (fake HTTP, CPU-only, zero sleep)."""
+import http.server, json, os, stat, sys, tempfile, threading, unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "loom"))
+
+
+def _write(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb" if isinstance(content, bytes) else "w") as f:
+        f.write(content)
+
+
+def _make_pkg(root, name, *, kernel="func @k() { return }\n", config=None, prep="p1\n",
+              ctrl="c1\n", weight=b"W" * 1024, cxx="int p(){return 1;}\n", hdr="#define P 1\n",
+              include_cxx=True):
+    pkg = os.path.join(root, name)
+    libs = ["program/k_main.loom", "program/main_control.loom"]
+    if include_cxx:
+        libs.append({
+            "format": "cxx",
+            "path": "program/shared/program/text/publish.cxx",
+            "options": ["cxx:'I=../../..'"],
+            "data": ["program/shared/program/text/pub.h"],
+        })
+    card = {
+        "schema_version": 1,
+        "model": {"id": "test-model"},
+        "services": {"chat": {"kind": "text", "tokenizer": {"path": "tokenizer.json"}}},
+        "variants": {"v0": {"services": {"chat": {"parameters": {"model": {"files": [{"path": "weights/m.gguf"}]}}}}}},
+        "presets": {"p0": {"service": "chat", "variant": "v0", "programs": "main-src"}},
+        "programs": {
+            "main-src": {
+                "directory": "program",
+                "config": config if config is not None else {"tile": 16},
+                "inputs": [{"path": "program/main_prepare.loom"}],
+                "libraries": libs,
+            }
+        },
+    }
+    _write(os.path.join(pkg, "model.json"), json.dumps(card))
+    _write(os.path.join(pkg, "llm_config.json"), '{"model_id":"test-model"}')
+    _write(os.path.join(pkg, "tokenizer.json"), "tok_v1")
+    _write(os.path.join(pkg, "weights/m.gguf"), weight)
+    _write(os.path.join(pkg, "program/k_main.loom"), kernel)
+    _write(os.path.join(pkg, "program/main_control.loom"), ctrl)
+    _write(os.path.join(pkg, "program/main_prepare.loom"), prep)
+    _write(os.path.join(pkg, "program/shared/program/text/publish.cxx"), cxx)
+    _write(os.path.join(pkg, "program/shared/program/text/pub.h"), hdr)
+    return pkg
+
+
+class _FakeServer:
+    def __init__(self, mode="ok"):
+        self.mode, self.selected, self.counter, self.requests, self.removed = mode, 1, 1, [], []
+        ref = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_GET(self):
+                ref.requests.append(("GET", self.path, dict(self.headers), None))
+                if self.path == "/v1/models":
+                    return self._send(200, {"data": [{"id": "test-model"}]})
+                if self.path == "/v1/models/variants":
+                    if ref.mode == "404":
+                        return self._send(404, {"error": {"message": "not found"}})
+                    return self._send(200, {"selected": ref.selected, "variants": []})
+                self._send(404, {})
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+                ref.requests.append(("POST", self.path, dict(self.headers), body))
+                if self.path == "/v1/models/variants":
+                    if ref.mode == "422":
+                        return self._send(422, {"variant": {"id": 9, "phase": "failed", "error": {"message": "bad"}}})
+                    ref.counter += 1
+                    return self._send(200, {"variant": {"id": ref.counter, "phase": "ready"}})
+                if self.path == "/v1/models/variants/select":
+                    if body.get("expected") != ref.selected:
+                        return self._send(409, {"error": {"message": "cas"}})
+                    ref.selected = body["variant"]
+                    return self._send(200, {"selected": ref.selected})
+                if self.path == "/v1/models/variants/remove":
+                    ref.removed.append(body["variant"])
+                    return self._send(200, {"removed": body["variant"]})
+                self._send(404, {})
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class VariantSwapTests(unittest.TestCase):
+    def setUp(self):
+        import variantswap as vs
+        self.vs = vs
+        self.td = tempfile.TemporaryDirectory()
+        self.root = self.td.name
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_check_accepts_kernel_only_and_refuses_other_changes(self):
+        a = _make_pkg(self.root, "a", kernel="func @k() { %0 = arith.constant 1 : i32 }\n")
+        b = _make_pkg(self.root, "b", kernel="func @k() { %0 = arith.constant 2 : i32 }\n")
+        self.assertTrue(self.vs.check_swappable(a, b)["ok"])
+        for label, kw in [
+            ("weights", {"weight": b"Z" * 1024}),
+            ("config", {"config": {"tile": 32}}),
+            ("control", {"ctrl": "c2\n"}),
+            ("prepare", {"prep": "p2\n"}),
+            ("cxx", {"cxx": "int p(){return 2;}\n"}),
+            ("cxx_hdr", {"hdr": "#define P 2\n"}),
+        ]:
+            with self.subTest(label=label):
+                bad = _make_pkg(self.root, f"bad_{label}", **kw)
+                r = self.vs.check_swappable(a, bad)
+                self.assertFalse(r["ok"], label)
+                self.assertTrue(r["reason"])
+
+    def test_resolve_sources_caches_cxx_import(self):
+        pkg = _make_pkg(self.root, "cxx_pkg")
+        calls = os.path.join(self.root, "calls.log")
+        stub = os.path.join(self.root, "loom-import-cxx")
+        _write(stub, f"""#!/usr/bin/env python3
+import sys
+with open({calls!r}, "a") as f: f.write(" ".join(sys.argv[1:]) + "\\n")
+out = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--output=")][0]
+with open(out, "wb") as f: f.write(b"BC")
+""")
+        os.chmod(stub, os.stat(stub).st_mode | stat.S_IEXEC)
+        cdir = os.path.join(self.root, "cache")
+        _, s1 = self.vs.resolve_sources(pkg, preset="p0", cache_dir=cdir, import_cxx=stub)
+        _, s2 = self.vs.resolve_sources(pkg, preset="p0", cache_dir=cdir, import_cxx=stub)
+        self.assertTrue(s1[-1].endswith(".loombc") and s1 == s2)
+        self.assertEqual(len(open(calls).read().splitlines()), 1)
+        _write(os.path.join(pkg, "program/shared/program/text/pub.h"), "#define P 2\n")
+        _, s3 = self.vs.resolve_sources(pkg, preset="p0", cache_dir=cdir, import_cxx=stub)
+        self.assertNotEqual(s1[-1], s3[-1])
+        self.assertEqual(len(open(calls).read().splitlines()), 2)
+
+    def test_http_abba_selects_and_failure_cleanup(self):
+        a = _make_pkg(self.root, "ha", include_cxx=False)
+        b = _make_pkg(self.root, "hb", kernel="func @k() { %0 = arith.constant 9 : i32 }\n", include_cxx=False)
+        srv = _FakeServer("ok")
+        try:
+            sess = self.vs.prepare_session(srv.url, a, b, preset="p0")
+            for arm in ("champ", "trial", "trial", "champ"):
+                sess.select(arm)
+            sels = [r[3] for r in srv.requests if r[1].endswith("/select")]
+            self.assertEqual(len(sels), 2)
+            self.assertEqual(sels[0], {"model": "test-model", "variant": 2, "expected": 1})
+            self.assertEqual(sels[1], {"model": "test-model", "variant": 1, "expected": 2})
+            sess.cleanup()
+            self.assertEqual(srv.removed, [2])
+        finally:
+            srv.close()
+
+        for mode in ("404", "422"):
+            srv = _FakeServer(mode)
+            try:
+                with self.assertRaises(RuntimeError):
+                    self.vs.prepare_session(srv.url, a, b, preset="p0")
+                if mode == "422":
+                    self.assertEqual(srv.removed, [9])
+            finally:
+                srv.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

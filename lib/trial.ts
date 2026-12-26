@@ -50,7 +50,7 @@ import { overlap } from "./scout.ts";
 import { dirtyChoices, makeClean } from "./cleanchoices.ts";
 import { emitEvent } from "./events.ts";
 import { holdsWork, pausedText } from "./pause.ts";
-import { type WarmPair, openWarmPair, warmEnabledForPerf } from "./warm.ts";
+import { type WarmPair, openWarmPair, swapEnabledForPerf, warmEnabledForPerf } from "./warm.ts";
 import { proxyFloor, proxyKernels, proxyMetrics } from "./kernelproxy.ts";
 import { syncLeverGoals, underMdeRefusal } from "./levergoals.ts";
 import { creditHint, creditsTrailer, mergeCredits, writeCreditsFile } from "./attribution.ts";
@@ -1281,7 +1281,13 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
       cfg,
       probe,
       sleep,
-      runPerf: (target: string, arm: "champ" | "trial", pair?: number) => runPerf(target, { ...(warm ? { LOOM_PERF_URL: warm.urls[arm] } : {}), ...seedEnv(pair) }),
+      runPerf: async (target: string, arm: "champ" | "trial", pair?: number): Promise<PerfResult> => {
+        if (warm?.select) {
+          const s = await warm.select(arm);
+          if (!s.ok) return s;
+        }
+        return runPerf(target, { ...(warm ? { LOOM_PERF_URL: warm.urls[arm] } : {}), ...seedEnv(pair) });
+      },
       beforeRun: cpuQuiet,
       onRun: onRun(),
     };
@@ -1296,7 +1302,9 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
         return { ok: true };
       }
       const champPkg = champ.pkg ?? pkg;
-      if (warmEnabledForPerf(cfg, input.focus, perfCmd)) {
+      const useDual = warmEnabledForPerf(cfg, input.focus, perfCmd);
+      const useSwap = swapEnabledForPerf(cfg, perfCmd);
+      if (useDual || useSwap) {
         const o = await openWarmPair({
           serveCmd: (arm) => `${fillTemplate(perfCmd, { ...vars, pkg: arm === "champ" ? champPkg : pkg })} --serve`,
           cwd: cfg.workspace,
@@ -1306,9 +1314,17 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
             return probe.memAvailableBytes();
           },
           headroomGiB: cfg.memory.headroomGiB,
+          allowDual: useDual,
+          swap: useSwap ? {
+            champPkg, trialPkg: pkg, perfCmd, focus: input.focus, metrics: cfg.measure.primary,
+            python: cfg.python, venv: cfg.venv, cacheDir: path.join(cfg.stateDir, "swap-cache"),
+            warmLeg: (url) => runPerf(champPkg, { LOOM_PERF_URL: url }),
+          } : undefined,
         });
         if (o.ok) warm = o.pair;
-        warmNote = o.ok ? `warm: both servers resident${o.pair.tookGiB !== undefined ? ` (${o.pair.tookGiB.toFixed(1)} GiB each)` : ""}` : `measured cold: ${o.detail}`;
+        warmNote = o.ok
+          ? (o.pair.note ?? `warm: both servers resident${o.pair.tookGiB !== undefined ? ` (${o.pair.tookGiB.toFixed(1)} GiB each)` : ""}`)
+          : `measured cold: ${o.detail}`;
       }
       // The same tree measured again against the same champion: its earlier pairs count, and fresh looks are added.
       const earlier = poolableRow(ledger, hash, champ.label, { box: d.box, sdk: d.conditions?.().sdk });
@@ -1437,6 +1453,10 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
           const firstIndex = rounds.length % 2 === 0 ? rounds.length + 1 : rounds.length; // start trial-first
           const confirmTimeout = stageTimeoutMs(cfg, "confirm");
           const runConfirmArm = async (target: string, arm: "champ" | "trial", pair?: number): Promise<PerfResult> => {
+            if (warm?.select) {
+              const s = await warm.select(arm);
+              if (!s.ok) return s;
+            }
             const envExtra = { ...(warm ? { LOOM_PERF_URL: warm.urls[arm] } : {}), ...seedEnv(pair) };
             const r = await runTemplate(perfCmd, { pkg: target }, confirmTimeout, envExtra);
             const j = lastJson(r.stdout);

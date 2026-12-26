@@ -9,9 +9,40 @@
  * still covers what the first one took plus the configured headroom.
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { LoomConfig } from "./config.ts";
 import { isWindows, shell } from "./platform.ts";
+
+const SWAP_PY = fileURLToPath(new URL("../scripts/loom/variantswap.py", import.meta.url));
+export const PREFILL_METRIC_RE = /^(?:pf\d*k?_|prefill)/i;
+
+/** Single-server kernel swap predicate for perf/confirm; off unless measure.swap is true. */
+export function swapEnabledForPerf(cfg: Pick<LoomConfig, "measure">, perfCmd: string): boolean {
+  return Boolean(cfg.measure.swap && !/perf_longproxy\.py/.test(perfCmd));
+}
+
+function swapPrefillReason(perfCmd: string, focus?: string, metrics?: string[]): string | undefined {
+  if (/--full\b|--context\b|prefill/i.test(perfCmd)) return "prefill workload in command (swap skipped)";
+  if (focus && /prefill/i.test(focus)) return `prefill focus ${focus} (swap skipped)`;
+  const pf = metrics?.find((m) => PREFILL_METRIC_RE.test(m));
+  return pf ? `prefill metric ${pf} (swap skipped)` : undefined;
+}
+
+function runSwapPy(python: string, args: string[], cwd: string, env: Record<string, string>): Promise<Record<string, any>> {
+  const opts = { cwd, env: { ...process.env, ...env }, maxBuffer: 4 * 1024 * 1024, timeout: 660_000 };
+  return new Promise((resolve) => {
+    execFile(python, [SWAP_PY, ...args], opts, (err, stdout, stderr) => {
+      const line = String(stdout ?? "").trim().split("\n").reverse().find((l) => l.trim().startsWith("{"));
+      try {
+        if (line) return resolve(JSON.parse(line));
+      } catch { /* fall through */ }
+      resolve({ ok: false, reason: String(stderr || stdout || err?.message || "variantswap failed").trim().slice(-300) });
+    });
+  });
+}
 
 /**
  * Scoped warm A/B predicate for the `perf`/`confirm` stage.
@@ -103,8 +134,76 @@ async function stop(child: ChildProcess, graceMs = 45_000): Promise<void> {
 export interface WarmPair {
   urls: { champ: string; trial: string };
   close(): Promise<void>;
+  select?: (arm: "champ" | "trial") => Promise<{ ok: true } | { ok: false; detail: string }>;
+  note?: string;
   /** What the first server took, for the stage's detail. */
   tookGiB?: number;
+}
+
+export interface SwapSpec {
+  champPkg: string;
+  trialPkg: string;
+  perfCmd: string;
+  cacheDir: string;
+  focus?: string;
+  metrics?: string[];
+  python?: string;
+  venv?: string;
+  warmLeg: (url: string) => Promise<{ ok: true; metrics: Record<string, number> } | { ok: false; detail: string }>;
+}
+
+async function openSwapPair(
+  o: { serveCmd: (arm: "champ" | "trial") => string; cwd: string; env: Record<string, string>; readyTimeoutMs?: number },
+  sw: SwapSpec,
+): Promise<{ ok: true; pair: WarmPair } | { ok: false; detail: string }> {
+  const pf = swapPrefillReason(sw.perfCmd, sw.focus, sw.metrics);
+  if (pf) return { ok: false, detail: pf };
+  const py = sw.python && fs.existsSync(sw.python) ? sw.python : "python3";
+  const call = (args: string[]) => runSwapPy(py, args, o.cwd, sw.venv ? { LOOM_VENV: sw.venv, ...o.env } : o.env);
+  const pre = sw.perfCmd.match(/--preset(?:=|\s+)(\S+)/)?.[1];
+  const preArg = pre ? [`--preset=${pre}`] : [];
+  const chk = await call(["check", `--a=${sw.champPkg}`, `--b=${sw.trialPkg}`, ...preArg]);
+  if (!chk.ok) return { ok: false, detail: String(chk.reason || "packages not swappable") };
+
+  let srv: WarmServer | undefined;
+  let stateFile = "";
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    try {
+      if (stateFile && fs.existsSync(stateFile)) await call(["cleanup", `--state=${stateFile}`]);
+    } finally {
+      if (stateFile) fs.rmSync(stateFile, { force: true });
+      if (srv) await srv.stop();
+    }
+  };
+  const fail = (detail: string) => close().then(() => ({ ok: false as const, detail }));
+
+  try {
+    srv = await startWarm(o.serveCmd("champ"), o);
+    fs.mkdirSync(sw.cacheDir, { recursive: true });
+    const tag = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    stateFile = path.join(sw.cacheDir, `swap-${tag}.json`);
+    const prep = await call([
+      "prepare", `--url=${srv.url}`, `--a=${sw.champPkg}`, `--b=${sw.trialPkg}`,
+      `--state=${stateFile}`, `--cache-dir=${sw.cacheDir}`, ...preArg,
+    ]);
+    if (!prep.ok) return await fail(String(prep.reason || "variant prepare failed"));
+    const wl = await sw.warmLeg(srv.url);
+    if (!wl.ok) return await fail(`warm-up leg failed: ${wl.detail}`);
+    const pfKey = Object.keys(wl.metrics).find((k) => PREFILL_METRIC_RE.test(k));
+    if (pfKey) return await fail(`prefill metric ${pfKey} printed by warm-up leg`);
+    const select: NonNullable<WarmPair["select"]> = async (arm) => {
+      const r = await call(["select", `--state=${stateFile}`, `--arm=${arm}`]);
+      return r.ok ? { ok: true } : { ok: false, detail: String(r.reason || `variant select(${arm}) failed`) };
+    };
+    const st = typeof prep.stage_s === "number" ? `, stage ${prep.stage_s.toFixed(1)}s` : "";
+    const note = `warm-swap: 1 server (leg 0 discarded${st})`;
+    return { ok: true, pair: { urls: { champ: srv.url, trial: srv.url }, select, close, note } };
+  } catch (e) {
+    return await fail((e as Error).message);
+  }
 }
 
 /**
@@ -118,7 +217,16 @@ export async function openWarmPair(o: {
   memAvailable: () => Promise<number | undefined>;
   headroomGiB: number;
   readyTimeoutMs?: number;
+  swap?: SwapSpec;
+  allowDual?: boolean;
 }): Promise<{ ok: true; pair: WarmPair } | { ok: false; detail: string }> {
+  let swapWhy: string | undefined;
+  if (o.swap) {
+    const sw = await openSwapPair(o, o.swap);
+    if (sw.ok) return sw;
+    swapWhy = sw.detail;
+    if (o.allowDual === false) return { ok: false, detail: `swap fallback: ${swapWhy}` };
+  }
   const started: WarmServer[] = [];
   const closeAll = () => Promise.all(started.map((s) => s.stop())).then(() => {});
   try {
@@ -137,7 +245,8 @@ export async function openWarmPair(o: {
     }
     const b = await startWarm(o.serveCmd("trial"), o);
     started.push(b);
-    return { ok: true, pair: { urls: { champ: a.url, trial: b.url }, close: closeAll, tookGiB } };
+    const note = swapWhy ? `warm: both servers resident (swap skipped: ${swapWhy})` : undefined;
+    return { ok: true, pair: { urls: { champ: a.url, trial: b.url }, close: closeAll, tookGiB, note } };
   } catch (e) {
     await closeAll();
     return { ok: false, detail: (e as Error).message };

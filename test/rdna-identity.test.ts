@@ -346,4 +346,12 @@ test("buffer and scalar bindings require their semantic fields to be known", () 
     { kind: "scalar", name: "flag", scalarValue: false },
   ]));
   assert.equal(okScalars.status, "complete");
+
+  // Unknown binding kind (neither buffer nor scalar) cannot yield a complete key.
+  const unknownKind1 = buildExecutionKey(baseFull([{ kind: "texture", name: "t" }]));
+  const unknownKind2 = buildExecutionKey(baseFull([{ kind: "texture", name: "t" }]));
+  assert.equal(unknownKind1.status, "incomplete");
+  assert.equal(unknownKind1.key, null);
+  assert.deepEqual(unknownKind1.unknownParts, ["bindings[0].kind"]);
+  assert.equal(keysMatch(unknownKind1, unknownKind2), false);
 });

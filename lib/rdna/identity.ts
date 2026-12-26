@@ -221,7 +221,7 @@ function normalizeBinding(b: unknown): unknown {
   for (const [k, v] of Object.entries(src)) {
     if (v !== undefined) clean[k] = v;
   }
-  clean.kind = isNonEmptyStr(src.kind) ? src.kind : UNKNOWN;
+  clean.kind = src.kind === "buffer" || src.kind === "scalar" ? src.kind : UNKNOWN;
   if (clean.kind === "buffer") {
     clean.dtype = isNonEmptyStr(src.dtype) ? src.dtype : UNKNOWN;
     if (Array.isArray(src.shape) && src.shape.length > 0) {

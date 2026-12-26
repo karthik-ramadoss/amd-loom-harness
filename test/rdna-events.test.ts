@@ -242,6 +242,53 @@ test("concluded ignores plain-word/short names and matches shortened tags with _
   }
 });
 
+test("tracks: concluded for a track finds box runs recorded in main's stateDir without mixing other tracks", async () => {
+  const { ws, remote, sd } = fakeWorld("shadow");
+  fs.writeFileSync(path.join(remote, "a.sh"), "echo ok\n");
+  const mainCfg = JSON.parse(fs.readFileSync(path.join(ws, "loom-distro.json"), "utf-8"));
+  mainCfg.tracks = { alpha: "./lanes/alpha", beta: "./lanes/beta" };
+  fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify(mainCfg));
+  for (const name of ["alpha", "beta"]) {
+    const dir = path.join(ws, "lanes", name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "loom-distro.json"), JSON.stringify({ extends: "../../loom-distro.json", workspace: "." }));
+  }
+  const alphaSd = path.join(ws, "lanes", "alpha", ".loom-distro");
+  const betaSd = path.join(ws, "lanes", "beta", ".loom-distro");
+
+  const jobsExt = await mountExt("../extensions/jobs.ts", ws);
+  const compExt = await mountExt("../extensions/compaction.ts", ws);
+  try {
+    await jobsExt.tools.job_start.execute("1", { name: "alpha-run1", cmd: `bash ${remote}/a.sh`, box: "dualbox", device: "igpu", track: "alpha", lever: "lev-alpha" }, undefined, undefined, { cwd: ws });
+    await jobsExt.tools.job_start.execute("2", { name: "alpha-run2", cmd: `bash ${remote}/a.sh`, box: "dualbox", device: "igpu", track: "alpha" }, undefined, undefined, { cwd: ws });
+    await jobsExt.tools.job_start.execute("3", { name: "beta-run1", cmd: `bash ${remote}/a.sh`, box: "dualbox", device: "dgpu", track: "beta", lever: "lev-alpha" }, undefined, undefined, { cwd: ws });
+    const { JobStore } = await import("../lib/jobs.ts");
+    const stA = new JobStore(path.join(alphaSd, "jobs"));
+    const stB = new JobStore(path.join(betaSd, "jobs"));
+    for (let i = 0; i < 300 && (
+      !stA.status("alpha-run1") || stA.status("alpha-run1")?.state === "running" ||
+      !stA.status("alpha-run2") || stA.status("alpha-run2")?.state === "running" ||
+      !stB.status("beta-run1") || stB.status("beta-run1")?.state === "running"
+    ); i++) await new Promise((r) => setTimeout(r, 50));
+
+    const props = readRdnaEvents(sd).events.filter((e) => e.type === "proposed") as any[];
+    const rAlpha1 = props.find((p) => p.jobName === "alpha-run1")!.runId;
+    const rAlpha2 = props.find((p) => p.jobName === "alpha-run2")!.runId;
+
+    await compExt.tools.loom_note.execute("n1", { kind: "lever", track: "alpha", lever: "lev-alpha", outcome: "kept", gainPct: 2.5, stage: "gate", text: "+2.5% dec_tps", evidence: "jobs/alpha-run2.log" }, undefined, undefined, { cwd: ws });
+
+    const concluded = readRdnaEvents(alphaSd).events.filter((e) => e.type === "concluded") as any[];
+    assert.equal(concluded.length, 1);
+    assert.deepEqual(concluded[0].runs, [
+      { runId: rAlpha1, how: "lever" },
+      { runId: rAlpha2, how: "named" },
+    ]);
+  } finally {
+    await jobsExt.shutdown();
+    await compExt.shutdown();
+  }
+});
+
 test("direct runBoxStep (without job_start) emits proposed, leased, released, measured joined by one runId", async () => {
   const { ws, remote, sd } = fakeWorld("shadow");
   fs.writeFileSync(path.join(remote, "direct.sh"), "echo ok\n");

@@ -207,7 +207,7 @@ export default function (piBase: ExtensionAPI) {
       const locked = !!(p.gpu && !p.box && cfg?.gpuLocks.enabled);
       if (locked) cmd = gpuRunCommand(HARNESS_ROOT, "local", { purpose: `job ${p.name}`, who: "worker job" }, cmd);
       const evCfg = p.box ? cfg : w.cfg;
-      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, stage: p.stage, lever: p.lever, priority: p.priority, roofPctBefore: roofBefore(w.cfg, p.lever) }) : undefined;
+      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, track: w.track, stage: p.stage, lever: p.lever, priority: p.priority, roofPctBefore: roofBefore(w.cfg, p.lever) }) : undefined;
       const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, ...(rdnaRunId ? { env: { LOOM_RDNA_RUN_ID: rdnaRunId } } : {}), memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir });
       traceEmit("job_start", { name: p.name, cmd: p.cmd.slice(0, 300), pid: m.pid, gpu: !!p.gpu, box: p.box, ...(w.track ? { track: w.track } : {}) });
       // The local agent's requests are held for a GPU job on this machine only.

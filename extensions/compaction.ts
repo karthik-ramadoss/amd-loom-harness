@@ -183,7 +183,7 @@ export default function (piBase: ExtensionAPI) {
       const e = recordNote(into, { ...note, artifact, ...(lev?.fields ?? {}) });
       const advice = lev ? lev.after(e) : [];
       if (note.kind === "lever" && note.outcome && note.outcome !== "open")
-        emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}` });
+        emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}`, ...(t ? { extraStateDirs: [main.stateDir], track: t.name } : {}) });
       traceEmit("note", { id: e.id, kind: params.kind, lever: params.lever, outcome: params.outcome, chars: (params.text ?? "").length, ...(t ? { track: t.name } : {}), ...(advice.length ? { advice: advice.length } : {}) });
       const counts = `${t ? `track ${t.name}: ` : ""}${into.notes().length} notes, ${into.levers().length} levers`;
       return { content: [{ type: "text", text: `recorded ${e.id} (${counts})${advice.length ? `\n${advice.join("\n")}` : ""}` }], details: { id: e.id } };

@@ -377,6 +377,21 @@ test("family_review: 3 rejects in 24h without intervening keep fires; keep reset
     NOW,
   );
   assert.equal(staleAndFuture.decision, "allow");
+
+  // job_start carries only a plain lever name (no @kernel text), while concluded notes stored [@kernel, lever:prefix].
+  const plainJobStart = decide(
+    clearProposal({ lever: "dspark5-optb-v4-gate", text: undefined }),
+    clearKnown({
+      concludedLevers: [
+        { id: "n1", ts: hoursAgo(12), lever: "dspark5-optb-v1", family: ["@k_draft_scan", "lever:dspark5_optb"], outcome: "rejected" },
+        { id: "n2", ts: hoursAgo(8), lever: "dspark5-optb-v2", family: ["@k_draft_scan", "lever:dspark5_optb"], outcome: "rejected" },
+        { id: "n3", ts: hoursAgo(2), lever: "dspark5-optb-v3", family: ["@k_draft_scan", "lever:dspark5_optb"], outcome: "rejected" },
+      ],
+    }),
+    NOW,
+  );
+  assert.equal(plainJobStart.decision, "family_review");
+  assert.deepEqual(plainJobStart.evidenceIds, ["n3", "n2", "n1"]);
 });
 
 test("fired[] records every rule that fires, while decision keeps the first in priority order", () => {

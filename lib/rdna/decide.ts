@@ -11,7 +11,7 @@ import { heldNow, matchPriorAttempts, readClosedDoors, reopenReason, type Closed
 import { sdkVersion } from "../conditions.ts";
 import type { LoomConfig } from "../config.ts";
 import { Ledger } from "../ledger.ts";
-import { kernelStem, leverFamily, leverRows, roofFor, ruleState, stemsMatch, type LeverFamily, type RuleState } from "../levernotes.ts";
+import { familyKeys, kernelStem, leverFamily, leverRows, roofFor, ruleState, stemsMatch, type LeverFamily, type RuleState } from "../levernotes.ts";
 import { boundFor, opportunityMap, type LeverClass, type Opportunity } from "../opportunity.ts";
 import { readState } from "../state.ts";
 import { emitDecided, guardRdna, isRdnaShadow, readRdnaEvents, resolveTargetSet } from "./events.ts";
@@ -68,8 +68,12 @@ export function commandRepeatKey(cmd: string, scriptHashes: Record<string, strin
 
 const primaryKeys = (f: LeverFamily) => (f.stems.length ? f.stems.map((s) => `@${s}`) : f.prefix ? [`lever:${f.prefix}`] : []);
 const keyMatch = (a: string, b: string) => a === b || (a.startsWith("@") && b.startsWith("@") && stemsMatch(a.slice(1), b.slice(1)));
-const familyOf = (lever: string, text?: string, stored?: string[]): LeverFamily =>
-  stored?.length ? { stems: stored.filter((k) => k.startsWith("@")).map((k) => k.slice(1)), prefix: stored.find((k) => k.startsWith("lever:"))?.slice(6) ?? "" } : leverFamily(lever, text ?? "");
+const familyOf = (lever: string, text?: string, stored?: string[]): LeverFamily => {
+  const keys = stored?.filter((k) => k.startsWith("@") || k.startsWith("lever:")) ?? [];
+  return keys.length
+    ? { stems: keys.filter((k) => k.startsWith("@")).map((k) => k.slice(1)), prefix: keys.find((k) => k.startsWith("lever:"))?.slice(6) ?? leverFamily(lever, text ?? "").prefix }
+    : leverFamily(lever, text ?? "");
+};
 const uniq = (xs: string[]) => [...new Set(xs)];
 
 function checkConditions(measured?: MeasureConditions, current?: MeasureConditions) {
@@ -152,9 +156,9 @@ export function decide(proposal: DecideProposal, known: DecideKnown, now: number
 
   // 4. Family review (hint): N concluded rejects of the family within windowH before `now`, no keep between.
   const famN = known.bars?.familyRejects ?? 3, famH = known.bars?.familyWindowH ?? 24, famMs = famH * 3_600_000;
-  if (!proposal.lever && !proposal.text) unknownReasons.push("missing figure: lever");
+  if (!proposal.lever && !proposal.text && !proposal.families?.length) unknownReasons.push("missing figure: lever");
   else {
-    const pKeys = primaryKeys(leverFamily(proposal.lever ?? "", proposal.text ?? ""));
+    const pKeys = primaryKeys(familyOf(proposal.lever ?? "", proposal.text, proposal.families));
     if (!pKeys.length) unknownReasons.push("missing figure: leverFamily");
     else if (known.concludedLevers !== undefined) {
       const seen = new Set<string>();
@@ -163,13 +167,13 @@ export function decide(proposal: DecideProposal, known: DecideKnown, now: number
         const tsMs = Date.parse(r.ts);
         if (!Number.isFinite(tsMs) || tsMs > now || (r.outcome !== "kept" && r.outcome !== "rejected")) continue;
         seen.add(r.id);
-        rows.push({ id: r.id, tsMs, keys: primaryKeys(familyOf(r.lever, r.text, r.family)), outcome: r.outcome });
+        rows.push({ id: r.id, tsMs, keys: familyKeys(familyOf(r.lever, r.text, r.family)), outcome: r.outcome });
       }
       for (const { door } of known.doors ?? []) {
         if (known.workspace && door.workspace === known.workspace) continue;
         const id = door.trial.replace(/^note:/, ""), tsMs = Date.parse(door.ts);
         if (seen.has(id) || !Number.isFinite(tsMs) || tsMs > now) continue;
-        rows.push({ id: door.trial, tsMs, keys: primaryKeys(familyOf(door.lever, door.result, door.familyKeys)), outcome: "rejected" });
+        rows.push({ id: door.trial, tsMs, keys: familyKeys(familyOf(door.lever, door.result, door.familyKeys)), outcome: "rejected" });
       }
       rows.sort((a, b) => b.tsMs - a.tsMs);
       const hitReasons: string[] = [], hitIds: string[] = [];

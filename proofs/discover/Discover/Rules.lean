@@ -217,9 +217,8 @@ structure SearchLeaf (Change : Type) where
   used : ChangeSet Change
   avail : ChangeSet Change
 
-/-- Rule 5e (Whole search): if a list of leaves covers `F(T)` and every leaf either was
-    pruned by 5d or is a single version missing `target` (so no version in any leaf reaches
-    `target`), then no version in `F(T)` reaches `target`. -/
+/-- Rule 5e (Whole search over a covering leaf list): if `leaves` covers `F(T)` and every leaf
+    has a bound ruling out `target`, then no version in `F(T)` reaches `target`. -/
 theorem rule5e_whole_search {P : Problem Change Version} (hOpt : AllOptional P)
     {T : ChangeSet Change} {leaves : List (SearchLeaf Change)} {target : Rate}
     (hCover : ∀ x, Feasible P T x → ∃ l ∈ leaves, Subtree P l.used l.avail x)
@@ -254,5 +253,139 @@ theorem rule5e_early_stop {P : Problem Change Version} (hOpt : AllOptional P)
   · right
     rw [← rule5a_speed P hOpt (hOpenSub l hl) hxl.1]
     exact Rate.le_trans (hOpenBound l hl x hxl) (hMax l hl)
+
+/-- Add or remove one change from a set (`S ∪ {c}`, `S \ {c}`). -/
+def Insert {Change : Type} (c : Change) (S : ChangeSet Change) : ChangeSet Change := fun d => d = c ∨ S d
+def Remove {Change : Type} (c : Change) (S : ChangeSet Change) : ChangeSet Change := fun d => S d ∧ d ≠ c
+
+/-- Inductive search tree: a leaf, or a branch on `c` into "used" (`U ∪ {c}`, `T`)
+    and "not used" (`U`, `T \ {c}`). -/
+inductive SearchTree (Change : Type) where
+  | leaf
+  | branch (c : Change) (used unused : SearchTree Change)
+
+/-- Leaves produced by a search tree starting from `(U, T)`. -/
+def SearchTree.leaves {Change : Type} (U T : ChangeSet Change) : SearchTree Change → List (SearchLeaf Change)
+  | .leaf => [⟨U, T⟩]
+  | .branch c lUsed lUnused => lUsed.leaves (Insert c U) T ++ lUnused.leaves U (Remove c T)
+
+/-- Every leaf under `(U, T)` has `avail ⊆ T`. -/
+theorem SearchTree.leaves_avail_sub {Change : Type} :
+    ∀ (t : SearchTree Change) (U T : ChangeSet Change) {l : SearchLeaf Change},
+      l ∈ t.leaves U T → Subset l.avail T
+  | .leaf, _, _, _, h => by simp [SearchTree.leaves] at h; subst h; exact fun _ x => x
+  | .branch c lU lN, U, T, _, h => by
+      rcases List.mem_append.mp h with h1 | h2
+      · exact lU.leaves_avail_sub (Insert c U) T h1
+      · exact fun d hd => (lN.leaves_avail_sub U (Remove c T) h2 d hd).1
+
+/-- Rule 5e (Tree coverage): with all changes optional, every version in `Subtree P U T`
+    lies in the subtree of some leaf of any search tree rooted at `(U, T)`. -/
+theorem SearchTree.leaves_cover {P : Problem Change Version} (hOpt : AllOptional P) :
+    ∀ (t : SearchTree Change) (U T : ChangeSet Change) {x : Version},
+      Subtree P U T x → ∃ l ∈ t.leaves U T, Subtree P l.used l.avail x
+  | .leaf, U, T, _, hx => ⟨⟨U, T⟩, List.mem_cons_self, hx⟩
+  | .branch c lU lN, U, T, x, ⟨⟨hCon, hUses⟩, hU⟩ => by
+      rcases Classical.em (P.uses x c) with hC | hNC
+      · rcases lU.leaves_cover hOpt (Insert c U) T
+          ⟨⟨hCon, hUses⟩, fun d hd => hd.elim (fun e => e ▸ hC) (hU d)⟩ with ⟨l, hl, hxl⟩
+        exact ⟨l, List.mem_append_left _ hl, hxl⟩
+      · have hUR : Subset (P.uses x) (Remove c T) := fun d hd => ⟨hUses d hd, fun e => hNC (e ▸ hd)⟩
+        have hCR := (hOpt.constraints_iff (fun _ h => h.1) hUR).mpr hCon
+        rcases lN.leaves_cover hOpt U (Remove c T) ⟨⟨hCR, hUR⟩, hU⟩ with ⟨l, hl, hxl⟩
+        exact ⟨l, List.mem_append_right _ hl, hxl⟩
+
+/-- Rule 5e (Whole search from a tree): when all changes are optional and every leaf of a tree
+    rooted at `(∅, T)` has a bound below `target`, no version in `F(T)` reaches `target`. -/
+theorem rule5e_tree_whole_search {P : Problem Change Version} (hOpt : AllOptional P)
+    {T : ChangeSet Change} (t : SearchTree Change)
+    {bound : SearchLeaf Change → Rate} {target : Rate}
+    (hLeaf : ∀ l ∈ t.leaves EmptySet T,
+      bound l < target ∧ ∀ x, Subtree P l.used l.avail x → P.speed l.avail x ≤ bound l) :
+    ∀ x, Feasible P T x → ¬ (target ≤ P.speed T x) :=
+  rule5e_whole_search hOpt
+    (fun _ hx => t.leaves_cover hOpt EmptySet T ⟨hx, fun _ h => False.elim h⟩)
+    (fun _ hl => t.leaves_avail_sub EmptySet T hl)
+    (fun l hl x hxl => Rate.not_le_of_lt (Rate.le_lt_trans ((hLeaf l hl).2 x hxl) (hLeaf l hl).1))
+
+/-- Sum of `f` over `0, ..., m - 1`, positive whenever `m > 0` and every term is positive. -/
+def sumFin {m : Nat} (f : Fin m → Nat) : Nat := sumMap f (List.finRange m)
+
+private theorem sumMap_pos_of_mem {α : Type} {f : α → Nat} :
+    ∀ {xs : List α} {a : α}, a ∈ xs → 0 < f a → 0 < sumMap f xs
+  | _ :: _, _, hMem, hPos => by
+      rcases List.mem_cons.mp hMem with rfl | hR
+      · simp [sumMap]; omega
+      · have ih := sumMap_pos_of_mem hR hPos; simp [sumMap]; omega
+
+theorem sumFin_pos {m : Nat} {f : Fin m → Nat} (hm : 0 < m) (hPos : ∀ i, 0 < f i) : 0 < sumFin f :=
+  sumMap_pos_of_mem (List.mem_finRange ⟨0, hm⟩) (hPos ⟨0, hm⟩)
+
+/-- One complete version over `m` recorded steps: one shared set of changes `used`,
+    with its own durations, schedule, positive makespan, and accepted tokens per step. -/
+structure RunVersion (n m : Nat) (Change : Type) where
+  used : Change → Prop
+  dur : Fin m → Fin n → Nat
+  start : Fin m → Fin n → Nat
+  makespan : Fin m → Nat
+  makespanPos : ∀ i, 0 < makespan i
+  tokens : Fin m → Nat
+
+def RunVersion.atStep (x : RunVersion n m Change) (i : Fin m) : GraphVersion n Change :=
+  ⟨x.used, x.dur i, x.start i, x.makespan i, x.makespanPos i, x.tokens i⟩
+
+/-- A whole run of `m > 0` recorded steps as one problem (same graph per active set,
+    per-step floors and token caps). -/
+structure RunProblem (n m : Nat) (Change : Type) where
+  graph : ChangeSet Change → ExecGraph n
+  floor : Fin m → ChangeSet Change → Fin n → Nat
+  tokenCap : Fin m → ChangeSet Change → Nat
+  stepsPos : 0 < m
+
+def RunProblem.stepProblem (P : RunProblem n m Change) (i : Fin m) : GraphProblem n Change :=
+  ⟨P.graph, P.floor i, P.tokenCap i⟩
+
+/-- View a `RunProblem` as a Stage 1 `Problem` with speed `(∑ tokens) / (∑ makespan)`. -/
+def RunProblem.toProblem (P : RunProblem n m Change) : Problem Change (RunVersion n m Change) where
+  uses x := x.used
+  constraints S x := ∀ i : Fin m, (P.stepProblem i).toProblem.constraints S (x.atStep i)
+  speed _ x := ⟨sumFin x.tokens, sumFin x.makespan, sumFin_pos P.stepsPos x.makespanPos⟩
+
+/-- Every `RunProblem` satisfies `AllOptional` directly via `allOptional_of_active`. -/
+theorem runProblem_allOptional (P : RunProblem n m Change) : AllOptional P.toProblem :=
+  allOptional_of_active (fun (x : RunVersion n m Change) => x.used)
+    (fun A x => ∀ i : Fin m,
+      ValidSchedule (P.graph A) (x.dur i) (x.start i) (x.makespan i) ∧
+      (∀ u, P.floor i A u ≤ x.dur i u) ∧ x.tokens i ≤ P.tokenCap i A)
+    (fun _ x => ⟨sumFin x.tokens, sumFin x.makespan, sumFin_pos P.stepsPos x.makespanPos⟩)
+
+/-- Whole-run chain bound on `(U, T)`: per-step `subtree_chain_bound` and `subtree_token_bound`
+    combine via Rule 3 (`rule3_run`) into an overall rate bound `(∑ E) / (∑ chain_lb)`. -/
+theorem run_subtree_chain_bound {P : RunProblem n m Change} {U T : ChangeSet Change}
+    {lb : Fin m → Fin n → Nat} {c : Fin m → List (Fin n)} {E : Fin m → Nat}
+    (hFloor : ∀ i A, Subset U A → Subset A T → ∀ u, lb i u ≤ P.floor i A u)
+    (hChain : ∀ i A, Subset U A → Subset A T → IsChain (P.graph A).dep (c i))
+    (hCap : ∀ i A, Subset U A → Subset A T → P.tokenCap i A ≤ E i)
+    (hLPos : 0 < sumFin (fun i => listSum (lb i) (c i))) :
+    ∀ x, Subtree P.toProblem U T x →
+      P.toProblem.speed T x ≤ Rate.mk (sumFin E) (sumFin (fun i => listSum (lb i) (c i))) hLPos := by
+  intro x ⟨⟨hCon, hUses⟩, hU⟩
+  have hStep : ∀ i : Fin m, Subtree (P.stepProblem i).toProblem U T (x.atStep i) := fun i => ⟨⟨hCon i, hUses⟩, hU⟩
+  exact rule3_run (List.finRange m) x.tokens x.makespan E (fun i => listSum (lb i) (c i))
+    (fun i _ => subtree_token_bound (hCap i) (x.atStep i) (hStep i))
+    (fun i _ => subtree_chain_bound (hFloor i) (hChain i) (x.atStep i) (hStep i))
+    (sumFin_pos P.stepsPos x.makespanPos) hLPos
+
+/-- Package a whole-run chain bound as a Stage 1 `Relaxation` of `(U, T)`. -/
+def run_subtree_relaxation (P : RunProblem n m Change) (U T : ChangeSet Change)
+    {lb : Fin m → Fin n → Nat} {c : Fin m → List (Fin n)} {E : Fin m → Nat}
+    (hFloor : ∀ i A, Subset U A → Subset A T → ∀ u, lb i u ≤ P.floor i A u)
+    (hChain : ∀ i A, Subset U A → Subset A T → IsChain (P.graph A).dep (c i))
+    (hCap : ∀ i A, Subset U A → Subset A T → P.tokenCap i A ≤ E i)
+    (hLPos : 0 < sumFin (fun i => listSum (lb i) (c i))) :
+    Relaxation (fixUsed P.toProblem U) T Unit :=
+  ⟨fun _ => (), fun _ => True, fun _ => ⟨sumFin E, sumFin (fun i => listSum (lb i) (c i)), hLPos⟩,
+   fun _ => trivial, fun hx =>
+     run_subtree_chain_bound hFloor hChain hCap hLPos _ ((feasible_fixUsed_iff P.toProblem U T _).mp hx)⟩
 
 end Discover

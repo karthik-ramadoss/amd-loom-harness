@@ -55,7 +55,7 @@ def main (args : List String) : IO UInt32 := do
       | some c =>
           let ok := check c
           match checkSummary c with
-          | some (tot, base) => IO.println s!"check={ok} steps={c.steps.size}/{c.recordedSteps} percent={c.percent} chain_ns={tot} today_ns={base}"
-          | none => IO.println s!"check={ok} steps={c.steps.size}/{c.recordedSteps} percent={c.percent} (structural check failed)"
+          | some (tot, base) => IO.println s!"check={ok} nodes={c.nodes} changed={c.changed.length} steps={c.steps.size}/{c.recordedSteps} percent={c.percent} chain_ns={tot} today_ns={base}"
+          | none => IO.println s!"check={ok} nodes={c.nodes} changed={c.changed.length} steps={c.steps.size}/{c.recordedSteps} percent={c.percent} (structural check failed)"
           return if ok then 0 else 1
   | _ => IO.eprintln "usage: check_cert <path>"; return 2

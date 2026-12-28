@@ -154,6 +154,9 @@ usage:
   loom-pi release dev|main [--approved]
                               run commands.release.<dev|main> for a champion that passed loom_finish (main only
                               with --approved, typed by the user)
+  loom-pi discover limits MODEL TABLE [--target 5,10,20] [--limits FILE] [--json]
+                              per-family gain at zero time and at hardware limits, required budgets, contradictions,
+                              and conditional certificates (lib/discover/limits.ts)
   loom-pi scout [--max N] [--query TERM]...
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
@@ -185,7 +188,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1405,6 +1408,24 @@ export async function main(argv) {
       return void console.log(`recorded ${id}: publishing ${commit} with recipe ${recipe} is approved; run the release again (loom-pi submit release ${recipe} --commit ${commit})`);
     }
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
+  }
+  if (opts.cmd === "discover") {
+    const o = options(opts.rest, ["--target", "--limits"], ["--json"]);
+    const [sub, modelFile, tableFile] = o._;
+    if (sub !== "limits" || !modelFile || !tableFile) {
+      throw new Error("usage: loom-pi discover limits MODEL TABLE [--target 5,10,20] [--limits FILE] [--json]");
+    }
+    const crypto = await import("node:crypto");
+    const { loadModel, loadTable } = await import("../lib/discover/model.ts");
+    const { analyzeLimits, formatLimitsReport } = await import("../lib/discover/limits.ts");
+    const mPath = path.resolve(cwd, modelFile), tPath = path.resolve(cwd, tableFile);
+    const targets = (o["--target"]?.[0] ?? "5,10,20").split(",").map(Number).filter((x) => Number.isFinite(x) && x > 0);
+    if (!targets.length) throw new Error("invalid --target list (expected positive numbers, e.g. 5,10,20)");
+    const rawLim = o["--limits"]?.[0] ? JSON.parse(fs.readFileSync(path.resolve(cwd, o["--limits"][0]), "utf-8")) : undefined;
+    const groupLimits = Array.isArray(rawLim) ? rawLim : rawLim?.groupLimits;
+    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
+    const rep = analyzeLimits(loadModel(mPath), loadTable(tPath), { targets, groupLimits, recordingPath: tPath, recordingSha256: sha256 });
+    return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatLimitsReport(rep));
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

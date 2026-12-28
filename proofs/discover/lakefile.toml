@@ -1,0 +1,5 @@
+name = "discover"
+defaultTargets = ["Discover"]
+
+[[lean_lib]]
+name = "Discover"

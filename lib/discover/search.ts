@@ -88,8 +88,15 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
   const sh = boundShared(file.resources ?? [], uList.flatMap((c) => c.uses ?? []), oList.flatMap((c) => c.uses ?? []), ctx.topoOrder, new Set(benByNode.keys()), without);
   if (sh.infeasible && sh.infeasibleClass && mayPrune(sh.infeasibleClass)) return { prune: true, boundGainPct: -Infinity, cls: sh.infeasibleClass, cert: mkCert(sh.infeasibleClass, Infinity, -Infinity, sh.infeasibleReason!, []) };
 
-  const durs: ArrayLike<number>[] = ctx.baseDurs.slice(), nodeTimes: Record<string, number[]> = {}, dropAllOrder = without.has("order-kept") || uoList.some((c) => breaksKind(c, "order-kept", ["*"]));
-  const dropEdges: Array<string | EdgeRef> = dropAllOrder ? (ctx.model.edges ?? []).filter((e) => !e.profilerOnly && e.kind === "order").map((e) => ({ from: e.from, to: e.to, kind: "order" as const })) : uoList.flatMap((c) => c.dropEdges ?? []);
+  const durs: ArrayLike<number>[] = ctx.baseDurs.slice(), nodeTimes: Record<string, number[]> = {};
+  const realOrder = (ctx.model.edges ?? []).filter((e) => !e.profilerOnly && e.kind === "order");
+  const dropAllOrder = without.has("order-kept") || uoList.some((c) => (c.breaks ?? []).some((b) => b.kind === "order-kept" && b.on.includes("*")));
+  const ordHit = (e: (typeof realOrder)[number], on: string[]) => {
+    const nf = ctx.model.nodes[ctx.nodeIdx.get(e.from)!], nt = ctx.model.nodes[ctx.nodeIdx.get(e.to)!];
+    return on.some((x) => x === "*" || x === e.id || x === `${e.from}->${e.to}` || nameMatch(x, e.from) || nameMatch(x, nf.group) || nameMatch(x, nf.device) || nameMatch(x, e.to) || nameMatch(x, nt.group) || nameMatch(x, nt.device));
+  };
+  const brokenOrder: EdgeRef[] = (dropAllOrder ? realOrder : realOrder.filter((e) => uoList.some((c) => (c.breaks ?? []).some((b) => b.kind === "order-kept" && ordHit(e, b.on))))).map((e) => ({ from: e.from, to: e.to, kind: "order" as const }));
+  const dropEdges: Array<string | EdgeRef> = [...brokenOrder, ...uoList.flatMap((c) => c.dropEdges ?? [])];
   const costByNode = new Map<string, Array<{ cid: string; e: Effect }>>();
   for (const c of uList) for (const e of c.effects) if (e.kind === "time" && e.atLeastCost && whenGuar(e.when) && !e.where) { const t = resolveTargets(ctx, e.target); if (t.length === 1) (costByNode.get(t[0]) ?? costByNode.set(t[0], []).get(t[0])!).push({ cid: c.id, e }); }
 

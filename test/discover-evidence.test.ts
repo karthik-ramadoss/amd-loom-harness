@@ -159,33 +159,33 @@ test("1. evidence classes: weakest input wins, reasons kept, mayPrune, scope lif
 });
 
 test("2. regression #2 (answer length): workload mismatch gives unknown, both lengths report per length", () => {
-  const w200 = { answerSteps: 200, rowsPerStep: 3.3, contextLength: 4096, sampling: "temp=0.7", texts: "setA", package: "pkg-a@1" };
-  const w55 = { ...w200, answerSteps: 55 };
-  const saving200: NumberWithWorkload = { value: 1.6, unit: "ms", class: "predicted", reason: "follow-200", workload: w200 };
-  const target55: NumberWithWorkload = { value: 1.82, unit: "ms", class: "conditional", reason: "anchor-55", workload: w55 };
+  const wLong = { answerSteps: 160, rowsPerStep: 2.8, contextLength: 2048, sampling: "temp=0.7", texts: "setA", package: "pkg-a@1" };
+  const wShort = { ...wLong, answerSteps: 48 };
+  const savingLong: NumberWithWorkload = { value: 1.4, unit: "ms", class: "predicted", reason: "cand-long", workload: wLong };
+  const targetShort: NumberWithWorkload = { value: 2.1, unit: "ms", class: "conditional", reason: "anchor-short", workload: wShort };
 
-  assert.ok(workloadDiffs(w200, w55).some((d) => d.includes("answerSteps") && d.includes("200") && d.includes("55")));
-  const sub = subtractNumbers(saving200, target55);
+  assert.ok(workloadDiffs(wLong, wShort).some((d) => d.includes("answerSteps") && d.includes("160") && d.includes("48")));
+  const sub = subtractNumbers(savingLong, targetShort);
   assert.equal(sub.ok, false);
   assert.equal(sub.class, "unknown");
   assert.equal(sub.value, null);
   assert.match(sub.reason, /answerSteps/);
 
-  const cmp = compareNumbers(saving200, target55);
+  const cmp = compareNumbers(savingLong, targetShort);
   assert.equal(cmp.ok, false);
   assert.equal(cmp.class, "unknown");
 
   // With both lengths given, report per length cleanly.
-  const saving55: NumberWithWorkload = { value: 0.45, unit: "ms", class: "predicted", reason: "follow-55", workload: w55 };
-  const target200: NumberWithWorkload = { value: 1.82, unit: "ms", class: "conditional", reason: "anchor-200", workload: w200 };
-  const paired = compareByWorkload([saving55, saving200], [target55, target200]);
+  const savingShort: NumberWithWorkload = { value: 0.5, unit: "ms", class: "predicted", reason: "cand-short", workload: wShort };
+  const targetLong: NumberWithWorkload = { value: 2.1, unit: "ms", class: "conditional", reason: "anchor-long", workload: wLong };
+  const paired = compareByWorkload([savingShort, savingLong], [targetShort, targetLong]);
   assert.equal(paired.length, 2);
-  assert.equal(paired[0].workload.answerSteps, 55);
+  assert.equal(paired[0].workload.answerSteps, 48);
   assert.equal(paired[0].result.ok, true);
-  assert.ok(Math.abs((paired[0].result.value ?? 0) - (0.45 - 1.82)) < 1e-9);
-  assert.equal(paired[1].workload.answerSteps, 200);
+  assert.ok(Math.abs((paired[0].result.value ?? 0) - (0.5 - 2.1)) < 1e-9);
+  assert.equal(paired[1].workload.answerSteps, 160);
   assert.equal(paired[1].result.ok, true);
-  assert.ok(Math.abs((paired[1].result.value ?? 0) - (1.6 - 1.82)) < 1e-9);
+  assert.ok(Math.abs((paired[1].result.value ?? 0) - (1.4 - 2.1)) < 1e-9);
 });
 
 test("2b. regression (package): mismatched, missing, or blank package gives unknown", () => {
@@ -515,7 +515,7 @@ test("9. review fixes: group slack, unknown names, any effect on kept part, miss
   assert.equal(op.sets[0].size, 1);
   assert.deepEqual(op.sets[0].assumptions[0].on, ["z"]);
 
-  // Kept-part probe + E2 loading ahead escaping BOTH hot_experts and attn_proj certificates.
+  // Kept-part probe + load-ahead escaping BOTH fast_arm and proj certificates.
   const m2 = twoDeviceModel();
   const t2 = parseTable(twoDevCsv);
   const rep2 = analyzeLimits(m2, t2, {
@@ -524,19 +524,19 @@ test("9. review fixes: group slack, unknown names, any effect on kept part, miss
   });
   const fastCert = rep2.families.find((f) => f.group === "fast_arm")!.targets[5].certificate!;
   const projCert = rep2.families.find((f) => f.group === "proj")!.targets[10].certificate!;
-  const e2LoadAhead: Candidate = { id: "e2-load-ahead", touches: ["L0.proj"], effects: ["reads-elsewhere", "order"] };
+  const loadAhead: Candidate = { id: "load-ahead", touches: ["L0.proj"], effects: ["reads-elsewhere", "order"] };
   // Escapes fast_arm cert (which holds L0.proj fixed!) via time-kept & order-kept.
-  const escFast = escapes(fastCert, e2LoadAhead);
+  const escFast = escapes(fastCert, loadAhead);
   assert.equal(escFast.status, "escapes");
   assert.ok(escFast.broken.some((b) => b.assumption.kind === "time-kept"));
   // Escapes proj limit cert via reads & order-kept.
-  const escProj = escapes(projCert, e2LoadAhead);
+  const escProj = escapes(projCert, loadAhead);
   assert.equal(escProj.status, "escapes");
   assert.ok(escProj.broken.some((b) => b.assumption.kind === "reads"));
-  // Any single effect on a kept part breaks time-kept (matches probe_2a_kept.mjs).
-  const keptCert = { class: "conditional" as const, family: { parts: ["experts"] }, assumptions: [{ id: "k", kind: "time-kept" as const, on: ["attn_proj", "head"], class: "conditional" as const, source: "s" }] };
+  // Any single effect on a kept part breaks time-kept.
+  const keptCert = { class: "conditional" as const, family: { parts: ["arm_b"] }, assumptions: [{ id: "k", kind: "time-kept" as const, on: ["stage_a", "tail"], class: "conditional" as const, source: "s" }] };
   for (const eff of [["time"], ["reads-elsewhere"], ["order"], ["neighbors"], ["reads-elsewhere", "order"]] as Candidate["effects"][]) {
-    const res = escapes(keptCert, { touches: ["attn_proj"], effects: eff });
+    const res = escapes(keptCert, { touches: ["stage_a"], effects: eff });
     assert.equal(res.status, "escapes", `${eff.join("+")} must escape time-kept`);
   }
 
@@ -565,9 +565,9 @@ test("9. review fixes: group slack, unknown names, any effect on kept part, miss
   assert.equal(checkConditions(conds, "dev1:k_b").class, "unknown");
   assert.equal(escapes(fastCert, { touches: ["L0.fast_arm"], effects: ["time"], conditions: conds }, "dev1:k_b").status, "unknown");
   const variants: ChangeVariant[] = [
-    { where: { format: "Q8", rows: [1, 2, 3, 4] }, choice: "all-windows", saves: { value: 0.79, spread: 0.05, class: "predicted", source: "E2" } },
-    { where: { format: "Q6", rows: [1, 2, 3, 4] }, choice: "window-C", saves: { value: 0.35, spread: 0.04, class: "predicted", source: "E2" } },
-    { where: { format: "Q6", rows: [5, 6] }, choice: "as-is", saves: { value: 0, class: "proven", source: "identity" } },
+    { where: { format: "fmt-a", rows: [1, 2, 3, 4] }, choice: "all-windows", saves: { value: 0.65, spread: 0.04, class: "predicted", source: "study-1" } },
+    { where: { format: "fmt-b", rows: [1, 2, 3, 4] }, choice: "window-1", saves: { value: 0.25, spread: 0.03, class: "predicted", source: "study-1" } },
+    { where: { format: "fmt-b", rows: [5, 6] }, choice: "as-is", saves: { value: 0, class: "proven", source: "identity" } },
   ];
   assert.ok(variants.some((v) => v.choice === "as-is"));
 });

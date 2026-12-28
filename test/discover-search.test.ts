@@ -743,3 +743,154 @@ test("15. fastPerStepUs and fast evalSet match replay() to <= 1e-6 us across 300
   assert.ok(checks >= 600, `expected >=600 step checks across 300 graphs, got ${checks}`);
   assert.ok(maxDiffUs <= 1e-6, `maxDiffUs=${maxDiffUs} > 1e-6`);
 });
+
+test("16. checkChanges rejects unknown change IDs in when, needs, excludes, and violatedBy", () => {
+  const m = mkModel([mkNode("p0", "dev0", "g0")], [], { stepUs: 100 });
+  const t = mkCsv(["p0"], [[2, 2, "t1", 100]]);
+  const base: Change = { id: "a", text: "a", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [], source: "s" };
+  const badCases: Array<[string, Change]> = [
+    ["ghost_all", { ...base, id: "b", effects: [{ kind: "time", target: "p0", forecast: { lo: 1, mid: 1, hi: 1, unit: "us", source: "s" }, when: { allOf: ["ghost_all"] } }] }],
+    ["ghost_none", { ...base, id: "b", effects: [{ kind: "time", target: "p0", forecast: { lo: 1, mid: 1, hi: 1, unit: "us", source: "s" }, when: { noneOf: ["ghost_none"] } }] }],
+    ["ghost_viol", { ...base, id: "b", conditions: [{ id: "cd1", text: "c", class: "predicted", source: "s", holdsFor: ["*"], violatedBy: ["ghost_viol"] }] }],
+    ["ghost_need", { ...base, id: "b", needs: ["ghost_need"] }],
+    ["ghost_excl", { ...base, id: "b", excludes: ["ghost_excl"] }],
+  ];
+  for (const [missingId, bad] of badCases) {
+    const chk = checkChanges(m, t, mkFile(m, t, [base, bad]));
+    assert.equal(chk.ok, false, `expected error for unknown id ${missingId}`);
+    assert.ok(chk.errors.some((e) => e.includes(missingId)), `expected error naming ${missingId}, got: ${chk.errors.join("; ")}`);
+  }
+  const good: Change = {
+    ...base, id: "b", needs: ["a"],
+    conditions: [{ id: "cd1", text: "c", class: "predicted", source: "s", holdsFor: ["*"], violatedBy: ["a"] }],
+    effects: [{ kind: "time", target: "p0", forecast: { lo: 1, mid: 1, hi: 1, unit: "us", source: "s" }, when: { allOf: ["a"] } }],
+  };
+  assert.equal(checkChanges(m, t, mkFile(m, t, [base, good])).ok, true);
+});
+
+test("17. unstated bus-window vs time/order modifier auto-adds unknown condition (permanent halved-window case)", () => {
+  const m = mkModel(
+    [mkNode("prep", "dev0", "g_prep"), mkNode("win", "dev0", "g_win"), mkNode("work", "dev0", "g_work")],
+    [{ from: "prep", to: "win", kind: "order", id: "e_pw", source: "ir" }, { from: "win", to: "work", kind: "data", source: "ir" }],
+    { stepUs: 120 },
+  );
+  m.devices[0].exclusive = false;
+  const t = mkCsv(["prep", "win", "work"], [[2, 2, "t1", 20, 40, 60]]);
+  const bus: SharedResource = { id: "bus0", kind: "bus", device: "dev0", rate: 500e9, cachedUs: { win: 40 }, baseUse: { win: 0 }, k: { mid: 0.1, source: "mb" }, source: "mb" };
+  // Permanent case: mandatory change halves `win`, optional loader still counts on the whole `win` without naming it.
+  const halfWin: Change = {
+    id: "mand_half_win", text: "halves win", optional: false, needs: [], excludes: [], touches: ["win"],
+    effects: [{ kind: "time", target: "win", forecast: { lo: 20, mid: 20, hi: 20, unit: "us", source: "s" } }], source: "s",
+  };
+  const optLoad: Change = {
+    id: "opt_whole_load", text: "loads during win", optional: true, needs: [], excludes: [], touches: ["win", "work"],
+    uses: [{ resource: "bus0", node: "win", amount: 12, unit: "MiB" }],
+    effects: [{ kind: "time", target: "work", forecast: { lo: 15, mid: 15, hi: 15, unit: "us", source: "s" } }], source: "s",
+  };
+  const f1 = mkFile(m, t, [halfWin, optLoad], { resources: [bus] });
+  assert.equal(checkChanges(m, t, f1).ok, true, "auto-condition does not reject file");
+  const ctx = prepModel(m, t);
+  const onlyMand = evalSet(ctx, f1, new Set(["mand_half_win"]), "mid");
+  assert.equal(onlyMand.activeConditions.length, 0);
+  const both = evalSet(ctx, f1, new Set(["mand_half_win", "opt_whole_load"]), "mid");
+  const autoC = both.activeConditions.find((c) => c.class === "unknown" && c.text === "not stated how opt_whole_load and mand_half_win go together");
+  assert.ok(autoC && autoC.status === "active", `expected auto unknown condition, got ${JSON.stringify(both.activeConditions)}`);
+  const rep = searchChanges(m, t, f1, { targets: [10] });
+  assert.equal(rep.targets[10].verdict, "possible in the model");
+  for (const ms of rep.targets[10].minimalSets) {
+    if (ms.ids.includes("mand_half_win") && ms.ids.includes("opt_whole_load")) {
+      assert.ok(ms.conditions.some((c) => c.class === "unknown" && c.text === "not stated how opt_whole_load and mand_half_win go together"));
+    }
+  }
+  // Naming the other in `when` or a condition clears the auto unknown condition.
+  const optNamedWhen: Change = { ...optLoad, effects: [{ ...optLoad.effects[0], when: { allOf: ["mand_half_win"] } }] };
+  assert.equal(evalSet(ctx, mkFile(m, t, [halfWin, optNamedWhen], { resources: [bus] }), new Set(["mand_half_win", "opt_whole_load"]), "mid").activeConditions.length, 0);
+  const optNamedCond: Change = { ...optLoad, conditions: [{ id: "cal", text: "calibrated on half win", class: "conditional", source: "s", holdsFor: ["*"], satisfiedBy: ["mand_half_win"] }] };
+  assert.equal(evalSet(ctx, mkFile(m, t, [halfWin, optNamedCond], { resources: [bus] }), new Set(["mand_half_win", "opt_whole_load"]), "mid").activeConditions.filter((c) => c.class === "unknown").length, 0);
+  // Active optional change altering `win`'s order via dropEdges also triggers the auto unknown condition.
+  const reorder: Change = { id: "opt_reorder", text: "drops prep->win", optional: true, needs: [], excludes: [], touches: ["win"], dropEdges: ["e_pw"], effects: [], source: "s" };
+  const fOrd = mkFile(m, t, [optLoad, reorder], { resources: [bus] });
+  assert.equal(evalSet(ctx, fOrd, new Set(["opt_whole_load"]), "mid").activeConditions.length, 0);
+  const bothOrd = evalSet(ctx, fOrd, new Set(["opt_whole_load", "opt_reorder"]), "mid");
+  assert.ok(bothOrd.activeConditions.some((c) => c.class === "unknown" && c.text === "not stated how opt_whole_load and opt_reorder go together"));
+});
+
+test("18. scoped order-kept break keeps unrelated order edges and stays sound across 220 random graphs", () => {
+  // Deterministic: two order edges e_ab (a->b) and e_cd (c->d). Breaking only a->b saves 10/120 (+9.1%), NOT +20%.
+  const m = mkModel(
+    [mkNode("a", "dev0", "ga"), mkNode("b", "dev1", "gb"), mkNode("c", "dev0", "gc"), mkNode("d", "dev1", "gd")],
+    [
+      { id: "e_ab", from: "a", to: "b", kind: "order", source: "ir" },
+      { from: "b", to: "c", kind: "data", source: "ir" },
+      { id: "e_cd", from: "c", to: "d", kind: "order", source: "ir" },
+    ],
+    { stepUs: 120, dev1: true },
+  );
+  m.devices[0].exclusive = false; m.devices[1].exclusive = false;
+  const t = mkCsv(["a", "b", "c", "d"], [[2, 2, "t1", 10, 10, 50, 50]]);
+  const brkScoped: Change = {
+    id: "brk_ab", text: "break a->b only", optional: false, needs: [], excludes: [], touches: ["a", "b"],
+    breaks: [{ kind: "order-kept", on: ["a->b"] }], dropEdges: ["e_ab"], effects: [], source: "s",
+  };
+  const rScoped = searchChanges(m, t, mkFile(m, t, [brkScoped]), { targets: [20] });
+  assert.equal(rScoped.targets[20].verdict, "excluded", "scoped order-kept break on a->b must keep e_cd and exclude +20%");
+  const brkAll: Change = { ...brkScoped, id: "brk_all", breaks: [{ kind: "order-kept", on: ["*"] }] };
+  const rAll = searchChanges(m, t, mkFile(m, t, [brkAll]), { targets: [20] });
+  assert.equal(rAll.targets[20].verdict, "unlikely", "wildcard order-kept break may drop all order edges");
+
+  // Brute-force + hi-certificate soundness across 220 seeded random graphs with order edges and scoped order-kept breaks.
+  const rng = mkPrng(9876543);
+  let totalCerts = 0, wrongCerts = 0, totalPruned = 0;
+  for (let g = 0; g < 220; g++) {
+    const nNodes = 3 + Math.floor(rng() * 3), nodes: ModelNode[] = [], edges: ModelEdge[] = [], ordEdges: ModelEdge[] = [];
+    for (let i = 0; i < nNodes; i++) nodes.push(mkNode(`n${i}`, i % 2 ? "dev1" : "dev0", `g${i}`));
+    for (let i = 0; i < nNodes - 1; i++) {
+      const kind: ModelEdge["kind"] = rng() < 0.65 ? "order" : "data";
+      const e: ModelEdge = { id: `e${i}`, from: `n${i}`, to: `n${i + 1}`, kind, source: "r" };
+      edges.push(e);
+      if (kind === "order") ordEdges.push(e);
+    }
+    if (!ordEdges.length) { const e: ModelEdge = { id: "eo0", from: "n0", to: "n1", kind: "order", source: "r" }; edges[0] = e; ordEdges.push(e); }
+    const rows: Array<Array<string | number>> = [];
+    for (let s = 0; s < 2; s++) rows.push([2, 2, "t1", ...nodes.map(() => Math.round(30 + rng() * 70))]);
+    const mR = mkModel(nodes, edges, { stepUs: 250, dev1: true });
+    if (rng() < 0.5) { mR.devices[0].exclusive = false; mR.devices[1].exclusive = false; }
+    const tR = mkCsv(nodes.map((n) => n.id), rows), nCh = 4 + Math.floor(rng() * 3), changes: Change[] = [];
+    for (let i = 0; i < nCh; i++) {
+      const id = `c${i}`, tgt = `n${Math.floor(rng() * nNodes)}`, optional = !(i === 0 && rng() < 0.3);
+      const delta = Math.round((rng() * 26 - 4) * 10) / 10, bounded = rng() < 0.7;
+      const effects: Change["effects"] = [{
+        kind: "time", target: tgt, forecast: { lo: delta - 1, mid: delta, hi: delta + 1, unit: "us", source: "r" },
+        ...(bounded && delta >= 0 ? { atMost: { value: delta + 2, unit: "us", class: rng() < 0.5 ? "proven" : "conditional", source: "r" } } : {}),
+        ...(bounded && delta < 0 ? { atLeastCost: { value: Math.max(0, -delta - 1), unit: "us", class: "proven", source: "r" } } : {}),
+      }];
+      let breaks: Change["breaks"], dropEdges: Change["dropEdges"];
+      if (rng() < 0.45) {
+        const pick = ordEdges[Math.floor(rng() * ordEdges.length)], mode = Math.floor(rng() * 4);
+        const on = mode === 0 ? [`${pick.from}->${pick.to}`] : mode === 1 ? [pick.id!] : mode === 2 ? [pick.from] : ["*"];
+        breaks = [{ kind: "order-kept", on }];
+        if (rng() < 0.75) dropEdges = [mode === 1 ? pick.id! : { from: pick.from, to: pick.to, kind: "order" }];
+      }
+      changes.push({ id, text: id, optional, needs: [], excludes: [], touches: [tgt], effects, breaks, dropEdges, source: "r" });
+    }
+    const file = mkFile(mR, tR, changes), target = [5, 10, 15, 25][g % 4];
+    const oracle = bruteMinimalSets(mR, tR, file, target);
+    const rep = searchChanges(mR, tR, file, { targets: [target] });
+    const got = rep.targets[target].minimalSets.map((s) => [...s.ids].sort()).sort((a, b) => a.length - b.length || a.join(",").localeCompare(b.join(",")));
+    assert.deepEqual(got, oracle, `order-break graph ${g} target +${target}% mismatch`);
+    totalPruned += rep.targets[target].nodesPruned;
+    const ctxR = prepModel(mR, tR), hiHits: Set<string>[] = [];
+    for (let mask = 0; mask < (1 << nCh); mask++) {
+      const sel = new Set(changes.filter((_, i) => mask & (1 << i)).map((c) => c.id));
+      const ev = evalSet(ctxR, file, sel, "hi");
+      if (ev.feasible && ev.gainPct >= target + 1e-6) hiHits.push(sel);
+    }
+    for (const c of rep.targets[target].certificates) {
+      totalCerts++;
+      if (hiHits.some((h) => c.node.used.every((u) => h.has(u)) && c.node.excluded.every((x) => !h.has(x)))) wrongCerts++;
+    }
+  }
+  assert.ok(totalPruned > 40, `expected active pruning with scoped order-kept breaks, got ${totalPruned}`);
+  assert.ok(totalCerts > 100, `expected >100 certificates, got ${totalCerts}`);
+  assert.equal(wrongCerts, 0, `${wrongCerts} wrong exclusion certificates with scoped order-kept breaks`);
+});

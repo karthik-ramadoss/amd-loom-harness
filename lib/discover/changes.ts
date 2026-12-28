@@ -110,8 +110,37 @@ export function checkChanges(model: ExecutionModel, table: StepTable, file: Chan
       if (!(Math.min(lo, hi) - 1e-9 <= mid && mid <= Math.max(lo, hi) + 1e-9)) errors.push(`change "${c.id}" mid outside lo..hi`);
     }
   }
-  for (const c of file?.changes ?? []) for (const ref of [...c.needs, ...c.excludes]) if (!ids.has(ref)) errors.push(`change "${c.id}" references unknown id "${ref}"`);
+  for (const c of file?.changes ?? []) {
+    const refs = [...c.needs, ...c.excludes, ...c.effects.flatMap((e) => [...(e.when?.allOf ?? []), ...(e.when?.noneOf ?? [])]), ...(c.conditions ?? []).flatMap((cd) => [...(cd.violatedBy ?? []), ...(cd.satisfiedBy ?? [])])];
+    for (const ref of refs) if (!ids.has(ref)) errors.push(`change "${c.id}" references unknown id "${ref}"`);
+  }
   return { ok: errors.length === 0 && workloadMismatch.length === 0, errors, workloadMismatch, contradictions };
+}
+
+const nm = (a: string, b: string) => a === "*" || b === "*" || a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+function addWindowConds(ctx: ModelCtx, file: ChangesFile, chosen: Change[], selected: Set<string>, out: ActiveCond[]) {
+  const bus = new Set((file.resources ?? []).filter((r) => r.kind === "bus").map((r) => r.id));
+  if (!bus.size) return;
+  const wins = chosen.map((c) => ({ c, nodes: new Set((c.uses ?? []).filter((u) => bus.has(u.resource) && u.amount > 0).map((u) => u.node)) })).filter((w) => w.nodes.size);
+  if (!wins.length) return;
+  const edgeHit = (ref: string | EdgeRef, nid: string) => typeof ref === "string"
+    ? (ref.includes("->") ? ref.split("->").includes(nid) : (ctx.model.edges ?? []).some((e) => e.id === ref && (e.from === nid || e.to === nid)))
+    : (ref.from === nid || ref.to === nid);
+  const names = (x: Change, y: Change) => x.excludes.includes(y.id)
+    || x.effects.some((e) => e.when?.allOf?.includes(y.id) || e.when?.noneOf?.includes(y.id))
+    || (x.conditions ?? []).some((cd) => cd.violatedBy?.includes(y.id) || cd.satisfiedBy?.includes(y.id) || !!y.enablesConditions?.includes(cd.id));
+  const alters = (b: Change, nid: string) => {
+    const nd = ctx.model.nodes[ctx.nodeIdx.get(nid)!];
+    return b.effects.some((e) => e.kind === "time" && (e.forecast.lo || e.forecast.mid || e.forecast.hi) && (!e.when?.allOf || e.when.allOf.every((id) => selected.has(id))) && (!e.when?.noneOf || e.when.noneOf.every((id) => !selected.has(id))) && resolveTargets(ctx, e.target).includes(nid))
+      || (b.dropEdges ?? []).some((r) => edgeHit(r, nid))
+      || (b.breaks ?? []).some((bk) => (bk.kind === "time-kept" || bk.kind === "order-kept") && bk.on.some((x) => nm(x, nid) || (nd && (nm(x, nd.group) || nm(x, nd.device))) || (bk.kind === "order-kept" && edgeHit(x, nid))));
+  };
+  const seen = new Set<string>();
+  for (const { c: a, nodes } of wins) for (const b of chosen) {
+    const pair = a.id < b.id ? `${a.id}\0${b.id}` : `${b.id}\0${a.id}`;
+    if (b.id === a.id || seen.has(pair) || names(a, b) || names(b, a)) continue;
+    if ([...nodes].some((nid) => alters(b, nid))) { seen.add(pair); out.push({ change: a.id, id: `window:${a.id}:${b.id}`, text: `not stated how ${a.id} and ${b.id} go together`, class: "unknown", status: "active" }); }
+  }
 }
 
 export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>, q: "lo" | "mid" | "hi", opts?: { without?: Set<string>; overridesQ?: Record<string, "lo" | "mid" | "hi">; fast?: boolean }): SetEvalResult {
@@ -132,6 +161,7 @@ export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>,
     condStatus.set(`${c.id}\0${cd.id}`, st); activeConditions.push({ change: c.id, id: cd.id, text: cd.text, class: cd.class ?? "unknown", status: st });
     if (st === "violated") blocked.add(c.id);
   }
+  addWindowConds(ctx, file, chosen, selected, activeConditions);
   const effOk = (c: Change, e: Effect, val: number) =>
     (!e.when?.allOf || e.when.allOf.every((id) => selected.has(id))) && (!e.when?.noneOf || e.when.noneOf.every((id) => !selected.has(id)))
     && (!e.requiresCondition || condStatus.get(`${c.id}\0${e.requiresCondition}`) === "active" || enabledConds.has(e.requiresCondition))

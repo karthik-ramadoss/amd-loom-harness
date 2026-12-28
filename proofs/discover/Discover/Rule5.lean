@@ -139,28 +139,42 @@ theorem mandatory_inclusion_fails :
 
 end MandatoryCounterexample
 
-/-- A relaxation of `F(T)`: a set `member` with an optimistic speed `upperSpeed`
-    that contains every version in `F(T)` and never underestimates its speed. -/
-structure Relaxation (P : Problem Change Version) (T : ChangeSet Change) where
-  member : Version → Prop
-  upperSpeed : Version → Rate
-  contains : ∀ {x}, Feasible P T x → member x
-  optimistic : ∀ {x}, Feasible P T x → P.speed T x ≤ upperSpeed x
+/-- A relaxation of `F(T)`: a possibly different domain `Relaxed`, a map `embed` sending
+    each version to its counterpart, a predicate `member`, and an optimistic speed `upperSpeed`
+    that contains every `embed x` (`x ∈ F(T)`) and never underestimates its speed. -/
+structure Relaxation (P : Problem Change Version) (T : ChangeSet Change) (Relaxed : Type) where
+  embed : Version → Relaxed
+  member : Relaxed → Prop
+  upperSpeed : Relaxed → Rate
+  contains : ∀ {x}, Feasible P T x → member (embed x)
+  optimistic : ∀ {x}, Feasible P T x → P.speed T x ≤ upperSpeed (embed x)
+
+/-- Composing relaxations (5c repeatability): relaxing a relaxation yields a relaxation of `F(T)`. -/
+def Relaxation.compose {P : Problem Change Version} {T : ChangeSet Change} {R1 R2 : Type}
+    (R : Relaxation P T R1) (f : R1 → R2) (member2 : R2 → Prop) (upper2 : R2 → Rate)
+    (hMem : ∀ y, R.member y → member2 (f y))
+    (hSpd : ∀ y, R.member y → R.upperSpeed y ≤ upper2 (f y)) :
+    Relaxation P T R2 where
+  embed x := f (R.embed x)
+  member := member2
+  upperSpeed := upper2
+  contains hx := hMem _ (R.contains hx)
+  optimistic hx := Rate.le_trans (R.optimistic hx) (hSpd _ (R.contains hx))
 
 /-- Rule 5b (Relaxation bound): if a relaxation's optimistic speed never exceeds `B`,
     then no feasible version in `F(T)` is faster than `B`. -/
-theorem rule5b_bound {P : Problem Change Version} {T : ChangeSet Change}
-    (R : Relaxation P T) (B : Rate)
-    (hBound : ∀ x, R.member x → R.upperSpeed x ≤ B) :
+theorem rule5b_bound {P : Problem Change Version} {T : ChangeSet Change} {Relaxed : Type}
+    (R : Relaxation P T Relaxed) (B : Rate)
+    (hBound : ∀ y, R.member y → R.upperSpeed y ≤ B) :
     ∀ x, Feasible P T x → P.speed T x ≤ B := by
   intro x hx
-  exact Rate.le_trans (R.optimistic hx) (hBound x (R.contains hx))
+  exact Rate.le_trans (R.optimistic hx) (hBound (R.embed x) (R.contains hx))
 
 /-- Rule 5b (Target exclusion): if a relaxation's bound `B` is strictly below `target`,
     then no feasible version in `F(T)` can reach `target`. -/
-theorem rule5b_excludes_target {P : Problem Change Version} {T : ChangeSet Change}
-    (R : Relaxation P T) {B target : Rate}
-    (hBound : ∀ x, R.member x → R.upperSpeed x ≤ B)
+theorem rule5b_excludes_target {P : Problem Change Version} {T : ChangeSet Change} {Relaxed : Type}
+    (R : Relaxation P T Relaxed) {B target : Rate}
+    (hBound : ∀ y, R.member y → R.upperSpeed y ≤ B)
     (hBelow : B < target) :
     ∀ x, Feasible P T x → ¬ (target ≤ P.speed T x) := by
   intro x hx
@@ -169,9 +183,9 @@ theorem rule5b_excludes_target {P : Problem Change Version} {T : ChangeSet Chang
 /-- Rules 5a + 5b (Pruning subsets): when all changes are optional and `S ⊆ T`,
     a relaxation bound `B` for `F(T)` also bounds every feasible version in `F(S)`. -/
 theorem rule5ab_subset_bound {P : Problem Change Version} (hOpt : AllOptional P)
-    {S T : ChangeSet Change} (hST : Subset S T)
-    (R : Relaxation P T) (B : Rate)
-    (hBound : ∀ x, R.member x → R.upperSpeed x ≤ B) :
+    {S T : ChangeSet Change} (hST : Subset S T) {Relaxed : Type}
+    (R : Relaxation P T Relaxed) (B : Rate)
+    (hBound : ∀ y, R.member y → R.upperSpeed y ≤ B) :
     ∀ x, Feasible P S x → P.speed S x ≤ B := by
   intro x hx
   rw [rule5a_speed P hOpt hST hx]
@@ -180,12 +194,36 @@ theorem rule5ab_subset_bound {P : Problem Change Version} (hOpt : AllOptional P)
 /-- Rules 5a + 5b (Target exclusion on subsets): when all changes are optional and `S ⊆ T`,
     if a relaxation of `F(T)` stays strictly below `target`, no version in `F(S)` reaches `target`. -/
 theorem rule5ab_subset_excludes_target {P : Problem Change Version} (hOpt : AllOptional P)
-    {S T : ChangeSet Change} (hST : Subset S T)
-    (R : Relaxation P T) {B target : Rate}
-    (hBound : ∀ x, R.member x → R.upperSpeed x ≤ B)
+    {S T : ChangeSet Change} (hST : Subset S T) {Relaxed : Type}
+    (R : Relaxation P T Relaxed) {B target : Rate}
+    (hBound : ∀ y, R.member y → R.upperSpeed y ≤ B)
     (hBelow : B < target) :
     ∀ x, Feasible P S x → ¬ (target ≤ P.speed S x) := by
   intro x hx
   exact Rate.not_le_of_lt (Rate.le_lt_trans (rule5ab_subset_bound hOpt hST R B hBound x hx) hBelow)
+
+section NonVersionRelaxationExample
+
+/-- Concrete versions place a whole number of units `k ≤ 1`; speed is `(k + 1) / 1`. -/
+def wholeUnitProblem : Problem Unit Nat where
+  uses _ _ := False
+  constraints _ k := k ≤ 1
+  speed _ k := { tokens := k + 1, timeNs := 1, timePos := Nat.zero_lt_one }
+
+/-- Relaxed elements count half-units `r ≤ 3` (up to 1.5 units); whole versions embed as `2 * k`. -/
+def halfUnitRelaxation : Relaxation wholeUnitProblem (fun _ => False) Nat where
+  embed k := 2 * k
+  member r := r ≤ 3
+  upperSpeed r := { tokens := r + 2, timeNs := 2, timePos := by decide }
+  contains {k} hk := by have h : k ≤ 1 := hk.1; omega
+  optimistic {k} _ := by show (k + 1) * 2 ≤ (2 * k + 2) * 1; omega
+
+/-- Example showing `Relaxed` may contain elements that are no counterpart of any concrete
+    version: `1` (half a unit) is in `halfUnitRelaxation`, yet no whole-unit version embeds to `1`. -/
+theorem relaxed_has_non_version :
+    ∃ r, halfUnitRelaxation.member r ∧ ∀ k, halfUnitRelaxation.embed k ≠ r :=
+  ⟨1, show 1 ≤ 3 by decide, fun k h => by change 2 * k = 1 at h; omega⟩
+
+end NonVersionRelaxationExample
 
 end Discover

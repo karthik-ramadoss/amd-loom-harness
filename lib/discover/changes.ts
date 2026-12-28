@@ -1,0 +1,159 @@
+/** Change format (`loom.discover.changes.v1`), checker, condition/interaction resolution, and DAG replay evaluation. */
+import * as fs from "node:fs";
+import { type AnswerSteps, type AssumptionKind, type Candidate, type CandidateEffect, type ChangeCondition, type ChangeVariant, type EvidenceClass, type Workload, workloadDiffs } from "./evidence.ts";
+import { type ExecutionModel, type Quantity, type StepTable, isColumnRef, unitScale } from "./model.ts";
+import { type EdgeRef, type ReplayResult, analyzeGraph, replay } from "./replay.ts";
+import { type ResourceDeficit, type ResourceUse, type SharedResource, evalShared } from "./share.ts";
+
+export const CHANGES_FORMAT_VERSION = "loom.discover.changes.v1" as const;
+export type EffectKind = "time" | "bytes" | "memory" | "steps";
+export interface WhenClause { allOf?: string[]; noneOf?: string[]; }
+export interface StepFilter { text?: string; rows?: number[]; minRows?: number; maxRows?: number; }
+export interface ForecastRange { lo: number; mid: number; hi: number; unit: string; source: string; }
+export interface BoundAssumption { id: string; kind: AssumptionKind; on: string[]; source?: string; class?: EvidenceClass; }
+export interface BoundSpec { value: number; unit: string; class: EvidenceClass; source: string; assumptions?: BoundAssumption[]; }
+export interface Effect { kind: EffectKind; target: string; forecast: ForecastRange; atMost?: BoundSpec; atLeastCost?: BoundSpec; when?: WhenClause; where?: StepFilter; requiresCondition?: string; }
+export interface ChangeCond extends ChangeCondition { id: string; satisfiedBy?: string[]; violatedBy?: string[]; unmetByDefault?: boolean; }
+export interface Change {
+  id: string; text: string; optional: boolean; needs: string[]; excludes: string[]; touches: string[];
+  effects: Effect[]; unknownEffects?: string[]; workload?: Workload; source: string; uses?: ResourceUse[];
+  breaks?: Array<{ kind: AssumptionKind; on: string[] }>; dropEdges?: Array<string | EdgeRef>;
+  conditions?: ChangeCond[]; enablesConditions?: string[]; variants?: ChangeVariant[];
+}
+export interface JointLimit { id?: string; changes: string[]; target: string; kind: "time" | "bytes" | "steps"; atMost: BoundSpec; }
+export interface ChangesFile { format: typeof CHANGES_FORMAT_VERSION; workload: Workload; resources?: SharedResource[]; changes: Change[]; jointLimits?: JointLimit[]; }
+export interface ActiveCond { change: string; id: string; text: string; class: EvidenceClass; status: "active" | "violated" | "unmet"; }
+export interface ModelCtx {
+  model: ExecutionModel; table: StepTable; workload: Workload; baseDurs: Float64Array[]; nodeIdx: Map<string, number>;
+  groupNodes: Map<string, string[]>; topoOrder: string[]; baseReplay: ReplayResult; baseTotalUs: number; totalTokens: number; baseFreeBytes: Record<string, number>;
+}
+export interface SetEvalResult {
+  feasible: boolean; reason?: string; gainPct: number; stepMs: number; tokensPerSec: number; totalUs: number;
+  replay?: ReplayResult; nodeTimes?: Record<string, number[]>; stepShares?: Float64Array;
+  freeBytes: Record<string, number>; activeConditions: ActiveCond[]; resourceDeficits?: ResourceDeficit[]; usesPredictedK: boolean;
+}
+
+export const loadChanges = (file: string): ChangesFile => JSON.parse(fs.readFileSync(file, "utf-8")) as ChangesFile;
+export const isShareUnit = (u: string): boolean => u === "share" || u === "ratio";
+export const effScale = (k: EffectKind, u: string): number => k === "time" ? (unitScale("time", u) ?? NaN) : k === "bytes" || k === "memory" ? (unitScale("bytes", u) ?? NaN) : isShareUnit(u) ? 1 : (unitScale("tokens", u) ?? NaN);
+export const forecastVal = (e: Effect, q: "lo" | "mid" | "hi"): number => e.kind === "steps" && isShareUnit(e.forecast.unit) ? (q === "mid" ? e.forecast.mid : q === "lo" ? Math.max(e.forecast.lo, e.forecast.hi) : Math.min(e.forecast.lo, e.forecast.hi)) : e.forecast[q] * effScale(e.kind, e.forecast.unit);
+export const stepMatches = (t: StepTable, s: number, w?: StepFilter, tgt?: string): boolean =>
+  (!tgt || tgt === "*" || t.text[s] === tgt) && (!w || ((w.text === undefined || t.text[s] === w.text) && (!w.rows || w.rows.includes(t.rows[s])) && (w.minRows === undefined || t.rows[s] >= w.minRows) && (w.maxRows === undefined || t.rows[s] <= w.maxRows)));
+
+export function modelWorkload(model: ExecutionModel, table: StepTable): Workload {
+  let ans: AnswerSteps = null;
+  if (table.text?.length === table.steps) {
+    const m = new Map<string, number>(); let ok = true;
+    for (let s = 0; s < table.steps; s++) { const l = table.text[s]?.trim(); if (!l) { ok = false; break; } m.set(l, (m.get(l) ?? 0) + 1); }
+    if (ok && m.size) ans = [...m.values()].sort((a, b) => a - b);
+  }
+  const w = model.workload;
+  return { name: w.name, chats: w.chats, answerSteps: ans, package: `${model.package.name}@${model.package.hash}`, contextLength: Array.isArray(w.promptLengths) ? w.promptLengths.join(",") : String(w.promptLengths), sampling: typeof w.sampling === "string" ? w.sampling : JSON.stringify(w.sampling) };
+}
+
+export function prepModel(model: ExecutionModel, table: StepTable): ModelCtx {
+  const N = model.nodes.length, S = table.steps, baseDurs: Float64Array[] = new Array(N), nodeIdx = new Map<string, number>(), groupNodes = new Map<string, string[]>();
+  for (let i = 0; i < N; i++) {
+    const n = model.nodes[i], sc = unitScale("time", n.time.unit)!, col = isColumnRef(n.time) ? table.columns[n.time.column] : null, val = isColumnRef(n.time) ? 0 : (n.time as Quantity).value! * sc;
+    const arr = new Float64Array(S); for (let s = 0; s < S; s++) arr[s] = col ? col[s] * sc : val;
+    baseDurs[i] = arr; nodeIdx.set(n.id, i); (groupNodes.get(n.group) ?? groupNodes.set(n.group, []).get(n.group)!).push(n.id);
+  }
+  const g = analyzeGraph(model.nodes, (model.edges ?? []).filter((e) => !e.profilerOnly), true);
+  if (!g.order) throw new Error("model graph contains a cycle");
+  const baseReplay = replay(model, table); let baseTotalUs = 0, totalTokens = 0;
+  for (let s = 0; s < S; s++) { baseTotalUs += baseReplay.perStepUs[s]; totalTokens += table.accepted[s]; }
+  const baseFreeBytes = Object.fromEntries(Object.entries(baseReplay.memory.byDevice).map(([d, m]) => [d, m.freeBytes]));
+  return { model, table, workload: modelWorkload(model, table), baseDurs, nodeIdx, groupNodes, topoOrder: g.order.map((i) => model.nodes[i].id), baseReplay, baseTotalUs, totalTokens, baseFreeBytes };
+}
+
+export const resolveTargets = (ctx: ModelCtx, target: string): string[] => ctx.nodeIdx.has(target) ? [target] : (ctx.groupNodes.get(target) ?? []);
+export const toCandidate = (c: Change): Candidate => {
+  const eff = new Set<CandidateEffect>(c.effects.map((e) => (e.kind === "steps" ? "tokens" : e.kind)));
+  const bm: Partial<Record<AssumptionKind, CandidateEffect>> = { reads: "reads-elsewhere", "order-kept": "order", "placement-kept": "placement", "tokens-kept": "tokens", "overlap-free": "neighbors" };
+  for (const b of c.breaks ?? []) if (bm[b.kind]) eff.add(bm[b.kind]!);
+  if (c.dropEdges?.length) eff.add("order");
+  if (c.uses?.length) { eff.add("neighbors"); if (c.uses.some((u) => u.amount < 0)) eff.add("reads-elsewhere"); }
+  return { id: c.id, touches: [...new Set([...c.touches, ...c.effects.map((e) => e.target), ...(c.uses?.map((u) => u.node) ?? [])])], effects: [...eff], beside: c.uses?.map((u) => u.node), unknownEffects: c.unknownEffects };
+};
+
+export function checkChanges(model: ExecutionModel, table: StepTable, file: ChangesFile) {
+  const errors: string[] = [], contradictions: string[] = [], mw = modelWorkload(model, table);
+  const workloadMismatch = file?.workload ? workloadDiffs(mw, file.workload) : ["missing workload"];
+  if (!file || file.format !== CHANGES_FORMAT_VERSION) errors.push(`expected format "${CHANGES_FORMAT_VERSION}"`);
+  const ids = new Set<string>(), resIds = new Set((file?.resources ?? []).map((r) => r.id));
+  for (const c of file?.changes ?? []) {
+    if (!c.id || ids.has(c.id)) errors.push(`invalid or duplicate change id "${c.id}"`); else ids.add(c.id);
+    if (c.workload) workloadMismatch.push(...workloadDiffs(mw, c.workload).map((d) => `${c.id}: ${d}`));
+    for (const u of c.uses ?? []) if (!resIds.has(u.resource)) errors.push(`change "${c.id}" uses unknown resource "${u.resource}"`);
+    for (const e of c.effects) {
+      if (!Number.isFinite(effScale(e.kind, e.forecast.unit))) errors.push(`change "${c.id}" invalid unit "${e.forecast.unit}" for ${e.kind}`);
+      const lo = forecastVal(e, "lo"), mid = forecastVal(e, "mid"), hi = forecastVal(e, "hi");
+      if (e.atMost) { const am = e.atMost.value * effScale(e.kind, e.atMost.unit); if (e.kind === "steps" && isShareUnit(e.atMost.unit) ? hi < am - 1e-9 : hi > am + 1e-9) contradictions.push(`${c.id}.${e.target}: forecast.hi exceeds atMost`); }
+      if (e.atLeastCost && e.kind !== "steps") { const al = e.atLeastCost.value * effScale(e.kind, e.atLeastCost.unit); if (Math.max(0, -hi) < al - 1e-9 || Math.max(0, -mid) < al - 1e-9) contradictions.push(`${c.id}.${e.target}: atLeastCost exceeds forecast cost`); }
+      if (!(Math.min(lo, hi) - 1e-9 <= mid && mid <= Math.max(lo, hi) + 1e-9)) errors.push(`change "${c.id}" mid outside lo..hi`);
+    }
+  }
+  for (const c of file?.changes ?? []) for (const ref of [...c.needs, ...c.excludes]) if (!ids.has(ref)) errors.push(`change "${c.id}" references unknown id "${ref}"`);
+  return { ok: errors.length === 0 && workloadMismatch.length === 0, errors, workloadMismatch, contradictions };
+}
+
+export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>, q: "lo" | "mid" | "hi", opts?: { without?: Set<string>; overridesQ?: Record<string, "lo" | "mid" | "hi"> }): SetEvalResult {
+  const without = opts?.without ?? new Set<string>(), S = ctx.table.steps;
+  const fail = (reason: string, activeConditions: ActiveCond[] = [], freeBytes = { ...ctx.baseFreeBytes }, resourceDeficits?: ResourceDeficit[]): SetEvalResult =>
+    ({ feasible: false, reason, gainPct: -Infinity, stepMs: Infinity, tokensPerSec: 0, totalUs: Infinity, freeBytes, activeConditions, resourceDeficits, usesPredictedK: false });
+  for (const c of file.changes) {
+    if (!c.optional && !selected.has(c.id)) return fail(`missing mandatory change ${c.id}`);
+    if (!selected.has(c.id)) continue;
+    for (const r of c.needs) if (!selected.has(r)) return fail(`${c.id} needs ${r}`);
+    for (const x of c.excludes) if (selected.has(x)) return fail(`${c.id} excludes ${x}`);
+  }
+  const chosen = file.changes.filter((c) => selected.has(c.id)), enabledConds = new Set<string>(without);
+  for (const c of chosen) for (const cid of c.enablesConditions ?? []) enabledConds.add(cid);
+  const activeConditions: ActiveCond[] = [], condStatus = new Map<string, ActiveCond["status"]>(), blocked = new Set<string>();
+  for (const c of chosen) for (const cd of c.conditions ?? []) {
+    const st: ActiveCond["status"] = without.has(cd.id) ? "active" : cd.violatedBy?.some((v) => selected.has(v)) ? "violated" : cd.unmetByDefault && !enabledConds.has(cd.id) && !cd.satisfiedBy?.some((v) => selected.has(v)) ? "unmet" : "active";
+    condStatus.set(`${c.id}\0${cd.id}`, st); activeConditions.push({ change: c.id, id: cd.id, text: cd.text, class: cd.class, status: st });
+    if (st === "violated") blocked.add(c.id);
+  }
+  const effOk = (c: Change, e: Effect, val: number) =>
+    (!e.when?.allOf || e.when.allOf.every((id) => selected.has(id))) && (!e.when?.noneOf || e.when.noneOf.every((id) => !selected.has(id)))
+    && (!e.requiresCondition || condStatus.get(`${c.id}\0${e.requiresCondition}`) === "active" || enabledConds.has(e.requiresCondition))
+    && !(blocked.has(c.id) && (e.kind === "steps" ? (isShareUnit(e.forecast.unit) ? val < 1 : val > 0) : val > 0));
+  const sh = evalShared(file.resources ?? [], chosen.flatMap((c) => c.uses ?? []), ctx.topoOrder, q);
+  if (!sh.feasible) return fail(`resource over capacity: ${sh.deficits[0].resource}`, activeConditions, { ...ctx.baseFreeBytes }, sh.deficits);
+  const timeDelta: Record<string, Float64Array> = {}, freeBytes = { ...ctx.baseFreeBytes }, dropEdges = chosen.flatMap((c) => c.dropEdges ?? []);
+  const stepMult = new Float64Array(S).fill(1), stepTokDelta = new Float64Array(S);
+  for (const c of chosen) {
+    const cq = opts?.overridesQ?.[c.id] ?? q;
+    for (const e of c.effects) {
+      const val = forecastVal(e, cq); if (!effOk(c, e, val)) continue;
+      if (e.kind === "memory") { if (freeBytes[e.target] !== undefined) freeBytes[e.target] += val; }
+      else if (e.kind === "time") {
+        const tgts = resolveTargets(ctx, e.target);
+        for (let s = 0; s < S; s++) if (stepMatches(ctx.table, s, e.where)) {
+          let sum = 0; for (const nid of tgts) sum += ctx.baseDurs[ctx.nodeIdx.get(nid)!][s];
+          for (const nid of tgts) { const share = tgts.length === 1 ? 1 : sum > 0 ? ctx.baseDurs[ctx.nodeIdx.get(nid)!][s] / sum : 1 / tgts.length; (timeDelta[nid] ??= new Float64Array(S))[s] += val * share; }
+        }
+      } else if (e.kind === "steps") {
+        for (let s = 0; s < S; s++) if (stepMatches(ctx.table, s, e.where, e.target)) { if (isShareUnit(e.forecast.unit)) stepMult[s] *= val; else stepTokDelta[s] += val; }
+      }
+    }
+  }
+  const nodeTimes: Record<string, number[]> = {}, fullTimes: Record<string, number[]> = {};
+  for (const n of ctx.model.nodes) {
+    const i = ctx.nodeIdx.get(n.id)!, td = timeDelta[n.id], bn = sh.busNodes[n.id], disp = sh.dispAddUs[n.id] ?? 0;
+    const arr = new Array<number>(S);
+    for (let s = 0; s < S; s++) {
+      const base = ctx.baseDurs[i][s], saved = td ? td[s] : 0;
+      const v = bn ? (base === 0 && bn.B === 0 ? 0 : (() => { const A = Math.max(0, (bn.A ?? base) - saved); return Math.max(A, bn.B) + bn.k * Math.min(A, bn.B); })()) : Math.max(0, base - saved);
+      arr[s] = Math.max(0, v + disp);
+    }
+    fullTimes[n.id] = arr; if (td || bn || disp) nodeTimes[n.id] = arr;
+  }
+  const ov = Object.keys(nodeTimes).length || dropEdges.length ? { ...(Object.keys(nodeTimes).length ? { nodeTimes } : {}), ...(dropEdges.length ? { dropEdges, allowOverlap: true } : {}) } : undefined;
+  const rep = ov ? replay(ctx.model, ctx.table, ov) : ctx.baseReplay;
+  for (const [d, fb] of Object.entries(freeBytes)) if (fb < -1e-6) return fail(`memory deficit on ${d}: ${(-fb).toFixed(0)} B`, activeConditions, freeBytes);
+  const stepShares = new Float64Array(S); let totalUs = 0;
+  for (let s = 0; s < S; s++) { stepShares[s] = stepMult[s] * (stepTokDelta[s] ? ctx.table.accepted[s] / Math.max(1e-9, ctx.table.accepted[s] + stepTokDelta[s]) : 1); totalUs += stepShares[s] * rep.perStepUs[s]; }
+  return { feasible: true, gainPct: totalUs > 0 ? (ctx.baseTotalUs / totalUs - 1) * 100 : Infinity, stepMs: totalUs / S / 1e3, tokensPerSec: totalUs > 0 ? ctx.totalTokens / (totalUs / 1e6) : 0, totalUs, replay: rep, nodeTimes: fullTimes, stepShares, freeBytes, activeConditions, usesPredictedK: sh.usesPredictedK };
+}

@@ -157,6 +157,8 @@ usage:
   loom-pi discover limits MODEL TABLE [--target 5,10,20] [--limits FILE] [--json]
                               per-family gain at zero time and at hardware limits, required budgets, contradictions,
                               and conditional certificates (lib/discover/limits.ts)
+  loom-pi discover search MODEL TABLE CHANGES [--target 5,10,20] [--without ID]... [--max-nodes N] [--limits FILE] [--json]
+                              backwards branch-and-bound search over changes, minimal sets, enablers, and missing.v1
   loom-pi scout [--max N] [--query TERM]...
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
@@ -1410,22 +1412,31 @@ export async function main(argv) {
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
   }
   if (opts.cmd === "discover") {
-    const o = options(opts.rest, ["--target", "--limits"], ["--json"]);
-    const [sub, modelFile, tableFile] = o._;
-    if (sub !== "limits" || !modelFile || !tableFile) {
-      throw new Error("usage: loom-pi discover limits MODEL TABLE [--target 5,10,20] [--limits FILE] [--json]");
-    }
+    const o = options(opts.rest, ["--target", "--limits", "--without", "--max-nodes"], ["--json"]);
+    const [sub, modelFile, tableFile, changesFile] = o._;
     const crypto = await import("node:crypto");
     const { loadModel, loadTable } = await import("../lib/discover/model.ts");
-    const { analyzeLimits, formatLimitsReport } = await import("../lib/discover/limits.ts");
-    const mPath = path.resolve(cwd, modelFile), tPath = path.resolve(cwd, tableFile);
     const targets = (o["--target"]?.[0] ?? "5,10,20").split(",").map(Number).filter((x) => Number.isFinite(x) && x > 0);
     if (!targets.length) throw new Error("invalid --target list (expected positive numbers, e.g. 5,10,20)");
     const rawLim = o["--limits"]?.[0] ? JSON.parse(fs.readFileSync(path.resolve(cwd, o["--limits"][0]), "utf-8")) : undefined;
     const groupLimits = Array.isArray(rawLim) ? rawLim : rawLim?.groupLimits;
-    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
-    const rep = analyzeLimits(loadModel(mPath), loadTable(tPath), { targets, groupLimits, recordingPath: tPath, recordingSha256: sha256 });
-    return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatLimitsReport(rep));
+    if (sub === "limits" && modelFile && tableFile) {
+      const { analyzeLimits, formatLimitsReport } = await import("../lib/discover/limits.ts");
+      const mPath = path.resolve(cwd, modelFile), tPath = path.resolve(cwd, tableFile);
+      const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
+      const rep = analyzeLimits(loadModel(mPath), loadTable(tPath), { targets, groupLimits, recordingPath: tPath, recordingSha256: sha256 });
+      return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatLimitsReport(rep));
+    }
+    if (sub === "search" && modelFile && tableFile && changesFile) {
+      const { loadChanges } = await import("../lib/discover/changes.ts");
+      const { searchChanges, formatSearchReport } = await import("../lib/discover/search.ts");
+      const mPath = path.resolve(cwd, modelFile), tPath = path.resolve(cwd, tableFile), cPath = path.resolve(cwd, changesFile);
+      const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
+      const maxNodes = o["--max-nodes"]?.[0] ? Number(o["--max-nodes"][0]) : undefined;
+      const rep = searchChanges(loadModel(mPath), loadTable(tPath), loadChanges(cPath), { targets, without: o["--without"], maxNodes, groupLimits, recordingPath: tPath, recordingSha256: sha256 });
+      return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatSearchReport(rep));
+    }
+    throw new Error("usage: loom-pi discover limits MODEL TABLE ... | search MODEL TABLE CHANGES [--target 5,10,20] [--without ID]... [--max-nodes N] [--json]");
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

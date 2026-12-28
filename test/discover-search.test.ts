@@ -1,0 +1,583 @@
+// Deterministic tests for Step 2b: shared resources, changes, sound branch-and-bound search,
+// minimal sets, sensitivity, Rule 6 enablers, result vs worth, --without, fixed-text steps,
+// and replay-based "what is still missing" (prose + missing.v1 JSON). Invented models only.
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { test } from "node:test";
+import {
+  CHANGES_FORMAT_VERSION,
+  type Change,
+  type ChangesFile,
+  checkChanges,
+  evalSet,
+  modelWorkload,
+  prepModel,
+} from "../lib/discover/changes.ts";
+import {
+  MODEL_FORMAT_VERSION,
+  type ExecutionModel,
+  type ModelEdge,
+  type ModelNode,
+  type Quantity,
+  parseTable,
+} from "../lib/discover/model.ts";
+import {
+  MISSING_FORMAT_VERSION,
+  formatSearchReport,
+  searchChanges,
+} from "../lib/discover/search.ts";
+import { type SharedResource, boundShared, evalShared } from "../lib/discover/share.ts";
+import { tmp } from "./helpers.ts";
+
+const q = (value: number | null, unit: string, level: Quantity["level"] = "measured", source = "syn"): Quantity => ({
+  value, unit, level, source,
+});
+
+function mkNode(id: string, device: string, group: string, floorUs: number | null = null, floorLvl: Quantity["level"] = "proved"): ModelNode {
+  return {
+    id, device, group, layer: 0,
+    time: { column: id, unit: "us", level: "measured", source: "trace" },
+    floor: { ...q(floorUs, "us", floorLvl, "spec"), reason: floorUs !== null ? "hw floor" : "none" },
+    bytes: q(null, "B", "estimated", "none"), ops: q(null, "ops", "estimated", "none"), hidden: false,
+  };
+}
+
+function mkModel(
+  nodes: ModelNode[],
+  edges: ModelEdge[],
+  opts?: { dev0MemMiB?: number; dev0ResMiB?: number; stepUs?: number; dev1?: boolean },
+): ExecutionModel {
+  const stepUs = opts?.stepUs ?? 1000;
+  const devs: ExecutionModel["devices"] = [{
+    id: "dev0", kind: "gpu", exclusive: true,
+    capacities: {
+      ...(opts?.dev0MemMiB != null ? {
+        memory: { total: q(opts.dev0MemMiB, "MiB", "proved", "spec"), used: q(opts.dev0ResMiB ?? 0, "MiB", "measured", "trace"), reserve: q(0, "MiB", "proved", "spec") },
+      } : {}),
+      bandwidth: { theoretical: q(500, "GB/s", "proved", "spec"), bestMeasured: q(450, "GB/s", "measured", "mb") },
+    },
+  }];
+  if (opts?.dev1) devs.push({ id: "dev1", kind: "gpu", exclusive: true, capacities: {} });
+  return {
+    format: MODEL_FORMAT_VERSION,
+    project: "demo-2b",
+    package: { name: "pkg-b", hash: "cafe01" },
+    workload: { name: "decode-1", chats: 1, promptLengths: [1024], draftDepth: 2, sampling: "greedy" },
+    anchor: { stepTime: { ...q(stepUs, "us", "measured", "bench"), runs: 3 }, tokensPerStep: { ...q(2, "tok/step", "measured", "bench"), runs: 3 } },
+    attribution: { profiledStepTime: q(stepUs, "us", "measured", "trace"), overhead: { explained: q(0, "us", "measured", "trace"), unexplained: q(0, "us", "measured", "trace") } },
+    devices: devs, nodes, edges,
+    residents: opts?.dev0ResMiB ? [{ id: "w0", device: "dev0", bytes: q(opts.dev0ResMiB, "MiB", "measured", "trace"), lifetime: "step", protected: true }] : [],
+    assumptions: [],
+  };
+}
+
+const mkCsv = (cols: string[], rows: Array<Array<string | number>>) =>
+  parseTable([["rows", "accepted", "text", ...cols].join(","), ...rows.map((r) => r.join(","))].join("\n"));
+
+function mkFile(model: ExecutionModel, table: ReturnType<typeof parseTable>, changes: Change[], extra?: Partial<ChangesFile>): ChangesFile {
+  return { format: CHANGES_FORMAT_VERSION, workload: modelWorkload(model, table), changes, ...extra };
+}
+
+function mkPrng(seed: number) {
+  let s = seed >>> 0;
+  return () => { s = (Math.imul(1664525, s) + 1013904223) >>> 0; return s / 0x100000000; };
+}
+
+function bruteMinimalSets(model: ExecutionModel, table: ReturnType<typeof parseTable>, file: ChangesFile, targetPct: number): string[][] {
+  const ctx = prepModel(model, table), n = file.changes.length, hits: string[][] = [];
+  for (let mask = 0; mask < (1 << n); mask++) {
+    const sel = new Set<string>();
+    for (let i = 0; i < n; i++) if (mask & (1 << i)) sel.add(file.changes[i].id);
+    const ev = evalSet(ctx, file, sel, "mid");
+    if (ev.feasible && ev.gainPct >= targetPct - 1e-9) hits.push([...sel].sort());
+  }
+  return hits.filter((s) => !hits.some((t) => t.length < s.length && t.every((x) => s.includes(x))))
+    .sort((a, b) => a.length - b.length || a.join(",").localeCompare(b.join(",")));
+}
+
+test("1. shared resources: T = max(A,B) + k*min(A,B), k=0 sound bound (even >=2 active), k>0 never prunes, capacity/displace", () => {
+  const m = mkModel(
+    [mkNode("q", "dev0", "attn"), mkNode("o", "dev0", "attn")],
+    [{ from: "q", to: "o", kind: "data", source: "ir" }],
+    { stepUs: 100 },
+  );
+  const t = mkCsv(["q", "o"], [[3, 2, "t1", 40, 60], [3, 2, "t1", 40, 60]]);
+  // Bus at 500 GB/s: 25 MiB = 52.4288 us. Cached A(q)=40, A(o)=30, baseUse(o)=30 MiB (62.9 us).
+  const bus: SharedResource = {
+    id: "bus0", kind: "bus", device: "dev0", rate: 500e9, rateClass: "proven",
+    cachedUs: { q: 40, o: 30 }, baseUse: { q: 0, o: 30 * 1048576 },
+    k: { lo: 0.25, mid: 0.25, hi: 0.25, source: "mb", condition: "0.25 MiB in flight" }, source: "mb",
+  };
+  // Two loaders on q sharing bus0, each offloading 12 MiB from o:
+  // Alone c1: B(q)=25.17us, T(q)=max(40,25.17)+0.25*25.17=46.29; o has 18MiB -> B(o)=37.75, T(o)=37.75+0.25*30=45.25 -> 91.54 (+9.2%).
+  // Both c1+c2: B(q)=50.33us, T(q)=50.33+0.25*40=60.33 (contention!), o has 6MiB -> B(o)=12.58, T(o)=30+0.25*12.58=33.15 -> 93.48 (worse than c1 alone! Non-additive!).
+  const c1: Change = {
+    id: "l1", text: "load 12 MiB beside q", optional: true, needs: [], excludes: [], touches: ["q", "o"],
+    effects: [], uses: [{ resource: "bus0", node: "q", amount: 12, unit: "MiB" }, { resource: "bus0", node: "o", amount: -12, unit: "MiB" }], source: "syn",
+  };
+  const c2: Change = {
+    id: "l2", text: "second 12 MiB beside q", optional: true, needs: [], excludes: [], touches: ["q", "o"],
+    effects: [], uses: [{ resource: "bus0", node: "q", amount: 12, unit: "MiB" }, { resource: "bus0", node: "o", amount: -12, unit: "MiB" }], source: "syn",
+  };
+  const file = mkFile(m, t, [c1, c2], { resources: [bus] });
+  const ctx = prepModel(m, t);
+  const e1 = evalSet(ctx, file, new Set(["l1"]), "mid");
+  const e12 = evalSet(ctx, file, new Set(["l1", "l2"]), "mid");
+  assert.ok(e1.feasible && e12.feasible && e1.usesPredictedK);
+  assert.ok(e12.stepMs > e1.stepMs, "two loaders sharing bus contend; non-additive");
+
+  // k > 0 MUST NOT prune: at k=0, c1 gives q=40, o=37.75 -> 77.75 us (+28.6%), at k=0.25 -> 91.54 (+9.2%).
+  // Target +20%: k=0 bound is +28.6% (>=20%), forecast is +9.2% (<20%) -> verdict MUST be "unlikely", NOT "excluded"!
+  // Target +45%: even at k=0 with both active (|active(q)|=2, |active(o)|=2!), max(A,B) gives q>=40, o>=30 -> 70 us (+42.9% < +45%) -> MUST be "excluded" (does NOT collapse to 0)!
+  const rep = searchChanges(m, t, file, { targets: [20, 45] });
+  assert.equal(rep.targets[20].verdict, "unlikely", "k > 0 is predicted and must never prune");
+  assert.equal(rep.targets[45].verdict, "excluded", "k = 0 max(A,B) bounds soundly even with >=2 changes on one node");
+  assert.ok(rep.targets[45].nodesPruned > 0);
+
+  // Capacity: infeasible mode vs displace mode
+  const cacheInfeas: SharedResource = {
+    id: "c0", kind: "cache", capacity: 16, capacityUnit: "MiB", capacityClass: "proven",
+    overCapacity: { mode: "infeasible" }, source: "spec",
+  };
+  const holdA: Change = {
+    id: "h1", text: "hold 10 MiB", optional: true, needs: [], excludes: [], touches: ["q"],
+    effects: [{ kind: "time", target: "o", forecast: { lo: 5, mid: 5, hi: 5, unit: "us", source: "s" } }],
+    uses: [{ resource: "c0", node: "q", fromNode: "q", toNode: "o", amount: 10, unit: "MiB" }], source: "s",
+  };
+  const holdB: Change = { ...holdA, id: "h2", text: "hold 10 MiB B" };
+  const fInfeas = mkFile(m, t, [holdA, holdB], { resources: [cacheInfeas] });
+  assert.equal(evalSet(ctx, fInfeas, new Set(["h1", "h2"]), "mid").feasible, false);
+  const bInfeas = boundShared([cacheInfeas], [...holdA.uses!, ...holdB.uses!], [], ["q", "o"], new Set(), new Set());
+  assert.equal(bInfeas.infeasible, true);
+
+  const cacheDisp: SharedResource = {
+    ...cacheInfeas, overCapacity: { mode: "displace", usPerUnit: 2 / 1048576, targetNode: "o", class: "proven", source: "s" },
+  };
+  const fDisp = mkFile(m, t, [holdA, holdB], { resources: [cacheDisp] });
+  const evDisp = evalSet(ctx, fDisp, new Set(["h1", "h2"]), "mid");
+  assert.equal(evDisp.feasible, true);
+  // Saved 10 us, overflow = 4 MiB * 2 us/MiB = +8 us penalty -> net 98 us (2 us saved)
+  assert.ok(Math.abs(evDisp.stepMs * 1000 - 98) < 1e-6);
+  const sh = evalShared([cacheDisp], [...holdA.uses!, ...holdB.uses!], ["q", "o"], "mid");
+  assert.ok(Math.abs((sh.dispAddUs.o ?? 0) - 8) < 1e-6);
+});
+
+test("2. per-format leave-as-is choice (format 1 gains all, format 2 loses all -> picks all + core/none)", () => {
+  const m = mkModel(
+    [mkNode("fmt1", "dev0", "g1"), mkNode("fmt2", "dev0", "g2")],
+    [{ from: "fmt1", to: "fmt2", kind: "data", source: "ir" }],
+    { stepUs: 500 },
+  );
+  const t = mkCsv(["fmt1", "fmt2"], [[3, 2, "t1", 300, 200]]);
+  const ch = (id: string, target: string, delta: number, excludes: string[]): Change => ({
+    id, text: id, optional: true, needs: [], excludes, touches: [target],
+    effects: [{ kind: "time", target, forecast: { lo: delta, mid: delta, hi: delta, unit: "us", source: "mb" } }], source: "mb",
+  });
+  // Case A: fmt1 all (+39) > core (+15); fmt2 all (-5) loses, core (+5.7) gains -> best picks fmt1_all + fmt2_core
+  const fA = mkFile(m, t, [
+    ch("f1_all", "fmt1", 39, ["f1_core"]), ch("f1_core", "fmt1", 15, ["f1_all"]),
+    ch("f2_all", "fmt2", -5, ["f2_core"]), ch("f2_core", "fmt2", 5.7, ["f2_all"]),
+  ]);
+  const rA = searchChanges(m, t, fA, { targets: [9] });
+  assert.equal(rA.targets[9].verdict, "possible in the model");
+  assert.deepEqual(rA.targets[9].minimalSets.map((s) => s.ids), [["f1_all", "f2_core"]]);
+
+  // Case B: fmt2 both all (-5) and core (-2) lose -> best leaves fmt2 completely as-is (only f1_all)!
+  const fB = mkFile(m, t, [
+    ch("f1_all", "fmt1", 39, ["f1_core"]), ch("f1_core", "fmt1", 15, ["f1_all"]),
+    ch("f2_all", "fmt2", -5, ["f2_core"]), ch("f2_core", "fmt2", -2, ["f2_all"]),
+  ]);
+  const rB = searchChanges(m, t, fB, { targets: [8] });
+  assert.deepEqual(rB.targets[8].bestSet?.ids, ["f1_all"]);
+  assert.deepEqual(rB.targets[8].minimalSets.map((s) => s.ids), [["f1_all"]]);
+});
+
+test("3. synergy pair (0 alone, reaches together), E2 three-window pattern, and condition propagation/violation", () => {
+  const m = mkModel([mkNode("p0", "dev0", "g0")], [], { stepUs: 200 });
+  const t = mkCsv(["p0"], [[3, 2, "t1", 200]]);
+  const sA: Change = {
+    id: "synA", text: "prep A", optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [{ kind: "time", target: "p0", forecast: { lo: 15, mid: 15, hi: 15, unit: "us", source: "m" }, when: { allOf: ["synB"] } }],
+    source: "m",
+  };
+  const sB: Change = {
+    id: "synB", text: "prep B", optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [], source: "m",
+  };
+  const rSyn = searchChanges(m, t, mkFile(m, t, [sA, sB]), { targets: [7] });
+  assert.equal(rSyn.targets[7].verdict, "possible in the model");
+  assert.deepEqual(rSyn.targets[7].minimalSets.map((s) => s.ids), [["synA", "synB"]]);
+  assert.equal(rSyn.changes.find((c) => c.id === "synA")!.worth.aloneGainPct!.mid, 0);
+
+  // E2 three-window: O alone loses 6 us, Q+C+O gains +7.5 us on top of Q+C; plus condition violated by hog
+  const qCh: Change = { id: "Q", text: "win Q", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 10, mid: 10, hi: 10, unit: "us", source: "e2" } }], source: "e2" };
+  const cCh: Change = { id: "C", text: "win C", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 15, mid: 15, hi: 15, unit: "us", source: "e2" } }], source: "e2" };
+  const oCh: Change = {
+    id: "O", text: "win O", optional: true, needs: [], excludes: [], touches: ["p0"],
+    conditions: [{ id: "inflight", text: "holds only if loader keeps <= 0.5 MiB in flight", class: "predicted", source: "e1x", holdsFor: ["*"], violatedBy: ["hog"] }],
+    effects: [
+      { kind: "time", target: "p0", forecast: { lo: -6, mid: -6, hi: -6, unit: "us", source: "e2" }, when: { noneOf: ["Q"] } },
+      { kind: "time", target: "p0", forecast: { lo: 7.5, mid: 7.5, hi: 7.5, unit: "us", source: "e2" }, when: { allOf: ["Q", "C"] } },
+    ],
+    source: "e2",
+  };
+  const hog: Change = { id: "hog", text: "4 MiB in flight", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [], source: "e1x" };
+  const fE2 = mkFile(m, t, [qCh, cCh, oCh, hog]);
+  const ctx = prepModel(m, t);
+  assert.ok(evalSet(ctx, fE2, new Set(["O"]), "mid").gainPct < 0);
+  const qc = evalSet(ctx, fE2, new Set(["Q", "C"]), "mid");
+  const qco = evalSet(ctx, fE2, new Set(["Q", "C", "O"]), "mid");
+  const qcoHog = evalSet(ctx, fE2, new Set(["Q", "C", "O", "hog"]), "mid");
+  assert.ok(Math.abs((qc.stepMs - qco.stepMs) * 1000 - 7.5) < 1e-6);
+  assert.equal(qco.activeConditions.find((x) => x.id === "inflight")?.status, "active");
+  assert.equal(qcoHog.activeConditions.find((x) => x.id === "inflight")?.status, "violated");
+  assert.ok(Math.abs(qcoHog.stepMs - qc.stepMs) < 1e-6, "violated condition disables conditional benefit");
+});
+
+test("4. mandatory change with time cost is never pruned or omitted", () => {
+  const m = mkModel([mkNode("p0", "dev0", "g0"), mkNode("p1", "dev0", "g1")], [{ from: "p0", to: "p1", kind: "data", source: "ir" }], { stepUs: 100 });
+  const t = mkCsv(["p0", "p1"], [[2, 2, "t1", 50, 50]]);
+  const mand: Change = {
+    id: "mand", text: "mandatory fix costing 10 us", optional: false, needs: [], excludes: [], touches: ["p0"],
+    effects: [{ kind: "time", target: "p0", forecast: { lo: -10, mid: -10, hi: -10, unit: "us", source: "s" }, atLeastCost: { value: 10, unit: "us", class: "proven", source: "s" } }],
+    source: "s",
+  };
+  const gain: Change = {
+    id: "opt1", text: "save 20 us on p1", optional: true, needs: [], excludes: [], touches: ["p1"],
+    effects: [{ kind: "time", target: "p1", forecast: { lo: 20, mid: 20, hi: 20, unit: "us", source: "s" }, atMost: { value: 20, unit: "us", class: "proven", source: "s" } }],
+    source: "s",
+  };
+  // Net with mand+opt1: (50+10)+(50-20) = 90 us (+11.1% vs 100 us). Without mand is invalid; +15% excluded by proven cost + atMost!
+  const rep = searchChanges(m, t, mkFile(m, t, [mand, gain]), { targets: [10, 15] });
+  assert.equal(rep.targets[10].verdict, "possible in the model");
+  assert.deepEqual(rep.targets[10].minimalSets.map((s) => s.ids), [["mand", "opt1"]]);
+  assert.equal(rep.targets[15].verdict, "excluded");
+  // Same-node cost + benefit without jointLimit: still never omits mand, and soundly returns unlikely (not excluded) at +15%
+  const gainSame: Change = { ...gain, touches: ["p0"], effects: [{ ...gain.effects[0], target: "p0" }] };
+  const repSame = searchChanges(m, t, mkFile(m, t, [mand, gainSame]), { targets: [10, 15] });
+  assert.deepEqual(repSame.targets[10].minimalSets.map((s) => s.ids), [["mand", "opt1"]]);
+  assert.equal(repSame.targets[15].verdict, "unlikely");
+});
+
+test("5. two changes on one part with joint gain > sum of single limits must not be pruned", () => {
+  const m = mkModel([mkNode("p0", "dev0", "g0")], [], { stepUs: 100 });
+  const t = mkCsv(["p0"], [[2, 2, "t1", 100]]);
+  const c1: Change = {
+    id: "c1", text: "first", optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [
+      { kind: "time", target: "p0", forecast: { lo: 4, mid: 4, hi: 4, unit: "us", source: "s" }, atMost: { value: 5, unit: "us", class: "proven", source: "s" }, when: { noneOf: ["c2"] } },
+      { kind: "time", target: "p0", forecast: { lo: 25, mid: 25, hi: 25, unit: "us", source: "s" }, when: { allOf: ["c2"] } },
+    ],
+    source: "s",
+  };
+  const c2: Change = {
+    id: "c2", text: "second", optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [{ kind: "time", target: "p0", forecast: { lo: 4, mid: 4, hi: 4, unit: "us", source: "s" }, atMost: { value: 5, unit: "us", class: "proven", source: "s" } }],
+    source: "s",
+  };
+  // Sum of single limits = 10 us (+11.1%), but together they save 29 us (+40.8%) -> +20% MUST NOT be pruned!
+  const rep = searchChanges(m, t, mkFile(m, t, [c1, c2]), { targets: [20] });
+  assert.equal(rep.targets[20].verdict, "possible in the model");
+  assert.deepEqual(rep.targets[20].minimalSets.map((s) => s.ids), [["c1", "c2"]]);
+});
+
+test("6. breaking a conditional bound assumption, unknownEffects, and --without ID", () => {
+  const m = mkModel([mkNode("p0", "dev0", "g0")], [], { stepUs: 100 });
+  const t = mkCsv(["p0"], [[2, 2, "t1", 100]]);
+  const c1: Change = {
+    id: "c1", text: "bounded by reads", optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [{
+      kind: "time", target: "p0",
+      forecast: { lo: 3, mid: 3, hi: 3, unit: "us", source: "s" },
+      atMost: { value: 4, unit: "us", class: "conditional", source: "s", assumptions: [{ id: "a_reads", kind: "reads", on: ["p0"] }] },
+    }],
+    source: "s",
+  };
+  const breaker: Change = {
+    id: "br", text: "reads elsewhere", optional: true, needs: [], excludes: [], touches: ["p0"],
+    breaks: [{ kind: "reads", on: ["p0"] }],
+    effects: [{ kind: "time", target: "p0", forecast: { lo: 12, mid: 12, hi: 12, unit: "us", source: "s" } }],
+    source: "s",
+  };
+  const unk: Change = {
+    id: "unk", text: "unknown", optional: true, needs: [], excludes: [], touches: ["p0"],
+    unknownEffects: ["cache eviction"], effects: [], source: "s",
+  };
+  // Alone c1 is excluded for +10%; with --without a_reads that exclusion reopens!
+  const rAlone = searchChanges(m, t, mkFile(m, t, [c1]), { targets: [10] });
+  assert.equal(rAlone.targets[10].verdict, "excluded");
+  const rWithout = searchChanges(m, t, mkFile(m, t, [c1]), { targets: [10], without: ["a_reads"] });
+  assert.equal(rWithout.targets[10].verdict, "unlikely");
+  assert.equal(rWithout.withoutDiff?.byTarget[10].reopened, true);
+  // With breaker present, c1's conditional bound does not prune {c1, br}
+  const rBreak = searchChanges(m, t, mkFile(m, t, [c1, breaker]), { targets: [10] });
+  assert.equal(rBreak.targets[10].verdict, "possible in the model");
+  // With unknownEffects present, cannot exclude
+  const rUnk = searchChanges(m, t, mkFile(m, t, [c1, unk]), { targets: [10] });
+  assert.equal(rUnk.targets[10].verdict, "unlikely");
+});
+
+test("7. memory enabler (frees room with time cost) and condition-based enabler (worth alone vs on top of S)", () => {
+  // Memory: dev0 has 50 MiB free; B needs 200 MiB and saves 30 us; A frees 200 MiB at 5 us cost -> {A,B} saves 25 us (+14.3%)
+  const m = mkModel([mkNode("p0", "dev0", "g0")], [], { dev0MemMiB: 250, dev0ResMiB: 200, stepUs: 200 });
+  const t = mkCsv(["p0"], [[2, 2, "t1", 200]]);
+  const memA: Change = {
+    id: "freeM", text: "free 200 MiB", optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [
+      { kind: "memory", target: "dev0", forecast: { lo: 200, mid: 200, hi: 200, unit: "MiB", source: "s" }, atMost: { value: 200, unit: "MiB", class: "proven", source: "s" } },
+      { kind: "time", target: "p0", forecast: { lo: -5, mid: -5, hi: -5, unit: "us", source: "s" }, atLeastCost: { value: 5, unit: "us", class: "proven", source: "s" } },
+    ],
+    source: "s",
+  };
+  const memB: Change = {
+    id: "useM", text: "needs 200 MiB", optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [
+      { kind: "memory", target: "dev0", forecast: { lo: -200, mid: -200, hi: -200, unit: "MiB", source: "s" }, atLeastCost: { value: 200, unit: "MiB", class: "proven", source: "s" } },
+      { kind: "time", target: "p0", forecast: { lo: 30, mid: 30, hi: 30, unit: "us", source: "s" }, atMost: { value: 30, unit: "us", class: "proven", source: "s" } },
+    ],
+    source: "s",
+  };
+  const rMem = searchChanges(m, t, mkFile(m, t, [memA, memB]), { targets: [10] });
+  assert.equal(rMem.targets[10].verdict, "possible in the model");
+  assert.deepEqual(rMem.targets[10].minimalSets.map((s) => s.ids), [["freeM", "useM"]]);
+  const sumA = rMem.changes.find((c) => c.id === "freeM")!;
+  assert.ok(sumA.worth.opensWayFor[10].includes("useM"), "Rule 6: freeM opens the way for useM");
+  assert.equal(sumA.worth.frees.memoryBytes.dev0, 200 * 1048576);
+  // Without freeM, useM is pruned by memory deficit certificate
+  const rNoA = searchChanges(m, t, mkFile(m, t, [memB]), { targets: [10] });
+  assert.equal(rNoA.targets[10].verdict, "excluded");
+  assert.ok(rNoA.targets[10].certificates.some((c) => c.reason.includes("memory")));
+
+  // Condition-based enabler: B worth 0.05 ms alone, 0.14 ms on top of A (review #3)
+  const m2 = mkModel([mkNode("p0", "dev0", "g0")], [], { stepUs: 10000 });
+  const t2 = mkCsv(["p0"], [[3, 2, "t1", 10000]]);
+  const cA: Change = {
+    id: "loadA", text: "load ahead", optional: true, needs: [], excludes: [], touches: ["p0"],
+    enablesConditions: ["loaded_ahead"],
+    effects: [{ kind: "time", target: "p0", forecast: { lo: 400, mid: 400, hi: 400, unit: "us", source: "s" } }],
+    source: "s",
+  };
+  const cB: Change = {
+    id: "readyB", text: "ready in 4 more layers", optional: true, needs: [], excludes: [], touches: ["p0"],
+    conditions: [{ id: "loaded_ahead", text: "attention loaded ahead", class: "predicted", source: "s", holdsFor: ["*"], unmetByDefault: true, satisfiedBy: ["loadA"] }],
+    effects: [
+      { kind: "time", target: "p0", forecast: { lo: 50, mid: 50, hi: 50, unit: "us", source: "s" } },
+      { kind: "time", target: "p0", forecast: { lo: 90, mid: 90, hi: 90, unit: "us", source: "s" }, requiresCondition: "loaded_ahead" },
+    ],
+    source: "s",
+  };
+  const rCond = searchChanges(m2, t2, mkFile(m2, t2, [cA, cB]), { targets: [5] });
+  const bSum = rCond.changes.find((c) => c.id === "readyB")!;
+  const aSum = rCond.changes.find((c) => c.id === "loadA")!;
+  assert.ok(bSum.worth.aloneGainPct!.mid < 0.6 && bSum.worth.aloneGainPct!.mid > 0.4, "B alone ~+0.5% (0.05 ms / 10 ms)");
+  assert.ok((bSum.worth.onTopOf.loadA ?? 0) > 1.4, "B on top of A ~+1.5% (0.14 ms / 9.6 ms)");
+  assert.ok(aSum.worth.opensWayFor[5].includes("readyB"), "loadA opens the way for readyB via condition");
+});
+
+test("8. fixed-text steps (CERTIFICATE_FORMAT section 6): +0.9%, not +3.3%", () => {
+  const m = mkModel([mkNode("step", "dev0", "g0")], [], { stepUs: 42100 });
+  const rows: Array<Array<string | number>> = [];
+  for (let i = 0; i < 50; i++) rows.push([2, 2, "slow", 40000]);
+  for (let i = 0; i < 10; i++) rows.push([6, 6, "fast", 52600]);
+  const t = mkCsv(["step"], rows);
+  const draft: Change = {
+    id: "more_draft", text: "one more draft", optional: true, needs: [], excludes: [], touches: ["step"],
+    effects: [
+      { kind: "steps", target: "fast", forecast: { lo: 0.86, mid: 0.86, hi: 0.86, unit: "tok/step", source: "s" } },
+      { kind: "time", target: "step", where: { text: "fast" }, forecast: { lo: -5, mid: -5, hi: -5, unit: "ms", source: "s" } },
+    ],
+    source: "s",
+  };
+  const ev = evalSet(prepModel(m, t), mkFile(m, t, [draft]), new Set(["more_draft"]), "mid");
+  assert.ok(ev.feasible);
+  assert.ok(Math.abs(ev.gainPct - 0.887) < 0.02, `expected ~+0.89% (not +3.3%), got ${ev.gainPct.toFixed(3)}%`);
+});
+
+test("9. result vs worth separation: candidate excluded alone in the only target-reaching set shows both", () => {
+  const m = mkModel([mkNode("p0", "dev0", "g0"), mkNode("p1", "dev0", "g1")], [{ from: "p0", to: "p1", kind: "data", source: "ir" }], { stepUs: 100 });
+  const t = mkCsv(["p0", "p1"], [[2, 2, "t1", 50, 50]]);
+  const a: Change = {
+    id: "candA", text: "small gain on p0", optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [{ kind: "time", target: "p0", forecast: { lo: 3, mid: 3, hi: 3, unit: "us", source: "s" }, atMost: { value: 3, unit: "us", class: "proven", source: "s" } }],
+    source: "s",
+  };
+  const b: Change = {
+    id: "candB", text: "small gain on p1", optional: true, needs: [], excludes: [], touches: ["p1"],
+    effects: [{ kind: "time", target: "p1", forecast: { lo: 3, mid: 3, hi: 3, unit: "us", source: "s" }, atMost: { value: 3, unit: "us", class: "proven", source: "s" } }],
+    source: "s",
+  };
+  // Alone each is excluded for +5% (at most +3.09%); together they reach 94 us (+6.38%)!
+  const rep = searchChanges(m, t, mkFile(m, t, [a, b]), { targets: [5] });
+  assert.equal(rep.targets[5].verdict, "possible in the model");
+  assert.deepEqual(rep.targets[5].minimalSets.map((s) => s.ids), [["candA", "candB"]]);
+  const sumA = rep.changes.find((c) => c.id === "candA")!;
+  assert.equal(sumA.result[5].status, "excluded");
+  assert.deepEqual(sumA.worth.inTargetSets[5], [["candA", "candB"]]);
+  const txt = formatSearchReport(rep);
+  const lineA = txt.split("\n").find((l) => l.includes("candA") && l.includes("worth:"));
+  assert.ok(lineA && lineA.includes("excluded") && lineA.includes("candB"), `expected both result and worth on candA line: ${lineA}`);
+  assert.ok(!/\breject\b|\bclosed\b/i.test(txt), "report must never write reject or closed");
+});
+
+test("10. what is still missing: planted critical/half-critical/off-critical graph -> prose + missing.v1 JSON", () => {
+  // Serial p_crit (100 us) -> parallel p_half (dev0) || p_other (dev1); plus p_off (dev1, 10 us, always behind p_half/p_other)
+  // Step 0: p_half=100, p_other=60 (p_half critical). Step 1: p_half=60, p_other=100 (p_other critical).
+  // Mean step = 100 + 100 = 200 us = 0.200 ms. For +10%, target = 200/1.1 = 181.818 us, missing = 18.182 us = 0.0182 ms.
+  // p_crit counts 100% ("full"), p_half counts ~50% ("part"), p_off counts 0% ("little").
+  const m = mkModel(
+    [mkNode("p_crit", "dev0", "g_crit"), mkNode("p_half", "dev0", "g_half"), mkNode("p_other", "dev1", "g_other"), mkNode("p_off", "dev1", "g_off")],
+    [
+      { from: "p_crit", to: "p_half", kind: "data", source: "ir" },
+      { from: "p_crit", to: "p_other", kind: "data", source: "ir" },
+      { from: "p_crit", to: "p_off", kind: "data", source: "ir" },
+      { from: "p_off", to: "p_other", kind: "order", source: "ir" }, // wait: keep p_off truly off-critical by putting it on dev1 parallel to p_half? Wait: exclusive dev1 requires order!
+    ],
+    { dev0MemMiB: 200, dev0ResMiB: 120, stepUs: 200, dev1: true },
+  );
+  // Make dev1 non-exclusive OR put p_off on dev1 with 10 us before p_other? No: if p_off -> p_other on dev1, p_off is on the dev1 chain!
+  // Better: put p_off on a non-exclusive link device or make dev1 non-exclusive so p_off runs in parallel with p_half/p_other!
+  m.devices[1].exclusive = false;
+  m.edges = [
+    { from: "p_crit", to: "p_half", kind: "data", source: "ir" },
+    { from: "p_crit", to: "p_other", kind: "data", source: "ir" },
+    { from: "p_crit", to: "p_off", kind: "data", source: "ir" },
+  ];
+  const t = mkCsv(["p_crit", "p_half", "p_other", "p_off"], [
+    [2, 2, "t1", 100, 100, 60, 10],
+    [2, 2, "t1", 100, 60, 100, 10],
+  ]);
+  const tiny: Change = {
+    id: "tiny", text: "save 2 us on p_crit", optional: true, needs: [], excludes: [], touches: ["p_crit"],
+    effects: [{ kind: "time", target: "p_crit", forecast: { lo: 2, mid: 2, hi: 2, unit: "us", source: "s" }, atMost: { value: 2, unit: "us", class: "conditional", source: "s", assumptions: [{ id: "a_r", kind: "reads", on: ["p_crit"] }] } }],
+    source: "s",
+  };
+  const rep = searchChanges(m, t, mkFile(m, t, [tiny]), { targets: [10] });
+  const miss = rep.targets[10].missing;
+  assert.ok(miss && miss.format === MISSING_FORMAT_VERSION && miss.sets.length >= 1);
+  const s0 = miss.sets[0];
+  // Best set is ["tiny"]: step = 198 us, target = 200/1.1 = 181.818 us, missing = 16.182 us = 0.01618 ms
+  assert.ok(Math.abs(s0.missingMs - (198 - 200 / 1.1) / 1000) < 1e-4);
+  const critRow = s0.parts.find((p) => p.part === "p_crit")!;
+  const halfRow = s0.parts.find((p) => p.part === "p_half")!;
+  const offRow = s0.parts.find((p) => p.part === "p_off")!;
+  assert.equal(critRow.band, "full");
+  assert.ok(Math.abs(critRow.counts - 1) < 0.05);
+  assert.equal(halfRow.band, "part");
+  assert.ok(halfRow.counts > 0.4 && halfRow.counts < 0.8);
+  assert.equal(offRow.band, "little");
+  assert.ok(offRow.counts < 0.05 && offRow.needCut === null);
+  assert.equal(s0.freeMemoryBytes.dev0, 80 * 1048576);
+  assert.ok(s0.summary.includes("p_crit") && s0.summary.includes("missing"));
+  assert.ok(s0.assumptionsToBreak.sets.length >= 1);
+});
+
+test("11. 220 seeded random graphs (<= 10 changes) match brute-force oracle with zero false prunes", () => {
+  const rng = mkPrng(20261228);
+  let totalPruned = 0, totalTargetsHit = 0;
+  for (let g = 0; g < 220; g++) {
+    const nNodes = 2 + Math.floor(rng() * 3); // 2..4 nodes
+    const nodes: ModelNode[] = [], edges: ModelEdge[] = [];
+    for (let i = 0; i < nNodes; i++) nodes.push(mkNode(`n${i}`, i === nNodes - 1 && nNodes > 2 ? "dev1" : "dev0", `g${i}`));
+    for (let i = 0; i < nNodes - 1; i++) {
+      if (i + 1 === nNodes - 1 && nNodes > 2) edges.push({ from: "n0", to: `n${i + 1}`, kind: "data", source: "r" });
+      else edges.push({ from: `n${i}`, to: `n${i + 1}`, kind: "data", source: "r" });
+    }
+    const nSteps = 2 + Math.floor(rng() * 2);
+    const cols = nodes.map((n) => n.id), rows: Array<Array<string | number>> = [];
+    for (let s = 0; s < nSteps; s++) rows.push([2, 2, "t1", ...nodes.map(() => Math.round(40 + rng() * 80))]);
+    const freeMem = Math.round(20 + rng() * 80);
+    const m = mkModel(nodes, edges, { dev0MemMiB: 100 + freeMem, dev0ResMiB: 100, stepUs: 200, dev1: nNodes > 2 });
+    const t = mkCsv(cols, rows);
+    const useBus = rng() < 0.35;
+    const resources: SharedResource[] = useBus ? [{
+      id: "bus0", kind: "bus", device: "dev0", rate: 500e9, rateClass: "proven",
+      cachedUs: { n0: 25 }, baseUse: { n0: 20 * 1048576 },
+      k: { mid: rng() < 0.5 ? 0 : 0.15, source: "mb" }, source: "mb",
+    }] : [];
+    const nCh = 4 + Math.floor(rng() * 5); // 4..8 changes
+    const changes: Change[] = [];
+    for (let i = 0; i < nCh; i++) {
+      const id = `c${i}`, tgt = `n${Math.floor(rng() * nNodes)}`;
+      const optional = !(i === 0 && rng() < 0.25);
+      const effects: Change["effects"] = [];
+      const delta = Math.round((rng() * 34 - 8) * 10) / 10;
+      const bounded = rng() < 0.65;
+      const hasWhen = i > 0 && rng() < 0.2;
+      const when = hasWhen ? { allOf: [`c${Math.floor(rng() * i)}`] } : undefined;
+      effects.push({
+        kind: "time", target: tgt,
+        forecast: { lo: delta - 1, mid: delta, hi: delta + 1, unit: "us", source: "r" },
+        ...(bounded && delta >= 0 ? { atMost: { value: delta + 2, unit: "us", class: rng() < 0.5 ? "proven" : "conditional", source: "r" } } : {}),
+        ...(bounded && delta < 0 ? { atLeastCost: { value: Math.max(0, -delta - 1), unit: "us", class: "proven", source: "r" } } : {}),
+        when,
+      });
+      if (rng() < 0.25) {
+        const mb = Math.round(rng() * 80 - 40);
+        effects.push({
+          kind: "memory", target: "dev0",
+          forecast: { lo: mb, mid: mb, hi: mb, unit: "MiB", source: "r" },
+          ...(mb > 0 ? { atMost: { value: mb, unit: "MiB", class: "proven", source: "r" } } : {}),
+          ...(mb < 0 ? { atLeastCost: { value: -mb, unit: "MiB", class: "proven", source: "r" } } : {}),
+        });
+      }
+      const uses = useBus && rng() < 0.35 ? [{ resource: "bus0", node: "n0", amount: Math.round(rng() * 14 - 7), unit: "MiB" }] : undefined;
+      changes.push({
+        id, text: id, optional, needs: i > 0 && rng() < 0.15 ? [`c${Math.floor(rng() * i)}`] : [],
+        excludes: [], touches: [tgt], effects, uses, source: "r",
+      });
+    }
+    if (nCh >= 2 && rng() < 0.3) { changes[0].excludes.push("c1"); changes[1].excludes.push("c0"); }
+    const file = mkFile(m, t, changes, { resources });
+    const target = [5, 10, 15][g % 3];
+    const oracle = bruteMinimalSets(m, t, file, target);
+    const rep = searchChanges(m, t, file, { targets: [target] });
+    const got = rep.targets[target].minimalSets.map((s) => [...s.ids].sort())
+      .sort((a, b) => a.length - b.length || a.join(",").localeCompare(b.join(",")));
+    assert.deepEqual(got, oracle, `graph ${g} target +${target}% mismatch`);
+    totalPruned += rep.targets[target].nodesPruned;
+    if (oracle.length) totalTargetsHit++;
+  }
+  assert.ok(totalPruned > 20, `expected active pruning across 220 random graphs, got ${totalPruned}`);
+  assert.ok(totalTargetsHit > 20, `expected non-trivial target hits, got ${totalTargetsHit}`);
+});
+
+test("12. workload mismatch -> unknown, early stop -> not found + coverage, sensitivity order, and CLI smoke test", () => {
+  const m = mkModel([mkNode("p0", "dev0", "g0")], [], { stepUs: 100 });
+  const t = mkCsv(["p0"], [[2, 2, "t1", 100]]);
+  const c1: Change = { id: "a", text: "a", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 2, mid: 10, hi: 20, unit: "us", source: "s" } }], source: "s" };
+  const c2: Change = { id: "b", text: "b", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 4, mid: 5, hi: 6, unit: "us", source: "s" } }], source: "s" };
+  // Workload mismatch -> unknown naming diff
+  const bad = { ...mkFile(m, t, [c1]), workload: { ...modelWorkload(m, t), answerSteps: [200] } };
+  const chk = checkChanges(m, t, bad);
+  assert.equal(chk.ok, false);
+  assert.ok(chk.workloadMismatch.some((d) => d.includes("answerSteps")));
+  const rBad = searchChanges(m, t, bad, { targets: [5] });
+  assert.equal(rBad.targets[5].verdict, "unknown");
+  // Sensitivity ordering: `a` has huge swing (2..20 us) vs `b` (4..6 us)
+  const rSens = searchChanges(m, t, mkFile(m, t, [c1, c2]), { targets: [15] });
+  assert.equal(rSens.targets[15].minimalSets[0].sensitivity[0].id, "a");
+  // Early stop -> not found with coverage < 1 and maxOpenBoundPct
+  const many = Array.from({ length: 7 }, (_, i) => ({
+    id: `m${i}`, text: `m${i}`, optional: true, needs: [], excludes: [], touches: ["p0"],
+    effects: [{ kind: "time" as const, target: "p0", forecast: { lo: 0.5, mid: 0.5, hi: 0.5, unit: "us", source: "s" } }], source: "s",
+  }));
+  const rCut = searchChanges(m, t, mkFile(m, t, many), { targets: [50], maxNodes: 15 });
+  assert.equal(rCut.targets[50].verdict, "not found");
+  assert.ok(rCut.targets[50].coverage > 0 && rCut.targets[50].coverage < 1);
+  // CLI smoke test
+  const dir = tmp("discover-2b-cli-");
+  const mp = path.join(dir, "m.json"), tp = path.join(dir, "t.csv"), cp = path.join(dir, "c.json");
+  fs.writeFileSync(mp, JSON.stringify(m));
+  fs.writeFileSync(tp, "rows,accepted,text,p0\n2,2,t1,100\n");
+  fs.writeFileSync(cp, JSON.stringify(mkFile(m, t, [c1, c2])));
+  const bin = path.resolve(import.meta.dirname, "../bin/loom-pi");
+  const out = execFileSync(bin, ["discover", "search", mp, tp, cp, "--target", "5,15", "--json"], { encoding: "utf-8" });
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.targets["5"].verdict, "possible in the model");
+  assert.equal(parsed.targets["15"].verdict, "possible in the model");
+  const txt = execFileSync(bin, ["discover", "search", mp, tp, cp, "--target", "5,15"], { encoding: "utf-8" });
+  assert.ok(txt.includes("possible in the model"));
+});

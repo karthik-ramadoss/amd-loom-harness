@@ -2,7 +2,7 @@
 import * as fs from "node:fs";
 import { type AnswerSteps, type AssumptionKind, type Candidate, type CandidateEffect, type ChangeCondition, type ChangeVariant, type EvidenceClass, type Workload, workloadDiffs } from "./evidence.ts";
 import { type ExecutionModel, type Quantity, type StepTable, isColumnRef, unitScale } from "./model.ts";
-import { type EdgeRef, type ReplayResult, analyzeGraph, replay } from "./replay.ts";
+import { type EdgeRef, type GraphData, type ReplayResult, analyzeGraph, replay } from "./replay.ts";
 import { type ResourceDeficit, type ResourceUse, type SharedResource, evalShared } from "./share.ts";
 
 export const CHANGES_FORMAT_VERSION = "loom.discover.changes.v1" as const;
@@ -25,7 +25,8 @@ export interface ChangesFile { format: typeof CHANGES_FORMAT_VERSION; workload: 
 export interface ActiveCond { change: string; id: string; text: string; class: EvidenceClass; status: "active" | "violated" | "unmet"; }
 export interface ModelCtx {
   model: ExecutionModel; table: StepTable; workload: Workload; baseDurs: Float64Array[]; nodeIdx: Map<string, number>;
-  groupNodes: Map<string, string[]>; topoOrder: string[]; baseReplay: ReplayResult; baseTotalUs: number; totalTokens: number; baseFreeBytes: Record<string, number>;
+  groupNodes: Map<string, string[]>; topoOrder: string[]; graph: GraphData; sinks: number[]; endBuf: Float64Array[];
+  baseReplay: ReplayResult; baseTotalUs: number; totalTokens: number; baseFreeBytes: Record<string, number>;
 }
 export interface SetEvalResult {
   feasible: boolean; reason?: string; gainPct: number; stepMs: number; tokensPerSec: number; totalUs: number;
@@ -63,7 +64,23 @@ export function prepModel(model: ExecutionModel, table: StepTable): ModelCtx {
   const baseReplay = replay(model, table); let baseTotalUs = 0, totalTokens = 0;
   for (let s = 0; s < S; s++) { baseTotalUs += baseReplay.perStepUs[s]; totalTokens += table.accepted[s]; }
   const baseFreeBytes = Object.fromEntries(Object.entries(baseReplay.memory.byDevice).map(([d, m]) => [d, m.freeBytes]));
-  return { model, table, workload: modelWorkload(model, table), baseDurs, nodeIdx, groupNodes, topoOrder: g.order.map((i) => model.nodes[i].id), baseReplay, baseTotalUs, totalTokens, baseFreeBytes };
+  const sinks: number[] = []; for (let u = 0; u < N; u++) if (!g.succs[u].length) sinks.push(u);
+  const endBuf = Array.from({ length: N }, () => new Float64Array(S));
+  return { model, table, workload: modelWorkload(model, table), baseDurs, nodeIdx, groupNodes, topoOrder: g.order.map((i) => model.nodes[i].id), graph: g, sinks, endBuf, baseReplay, baseTotalUs, totalTokens, baseFreeBytes };
+}
+export function fastPerStepUs(ctx: ModelCtx, durs: ArrayLike<number>[] = ctx.baseDurs): Float64Array {
+  const { order, preds } = ctx.graph, N = order!.length, S = ctx.table.steps, end = ctx.endBuf;
+  for (let oi = 0; oi < N; oi++) {
+    const u = order![oi], ps = preds[u], k = ps.length, eu = end[u], du = durs[u];
+    if (k === 0) for (let s = 0; s < S; s++) eu[s] = du[s];
+    else if (k === 1) { const e0 = end[ps[0]]; for (let s = 0; s < S; s++) eu[s] = e0[s] + du[s]; }
+    else if (k === 2) { const e0 = end[ps[0]], e1 = end[ps[1]]; for (let s = 0; s < S; s++) { const a = e0[s], b = e1[s]; eu[s] = (a > b ? a : b) + du[s]; } }
+    else { const e0 = end[ps[0]]; for (let s = 0; s < S; s++) eu[s] = e0[s]; for (let j = 1; j < k; j++) { const ej = end[ps[j]]; for (let s = 0; s < S; s++) if (ej[s] > eu[s]) eu[s] = ej[s]; } for (let s = 0; s < S; s++) eu[s] += du[s]; }
+  }
+  const out = new Float64Array(S);
+  if (ctx.sinks.length === 1) out.set(end[ctx.sinks[0]]);
+  else for (const u of ctx.sinks) { const eu = end[u]; for (let s = 0; s < S; s++) if (eu[s] > out[s]) out[s] = eu[s]; }
+  return out;
 }
 
 export const resolveTargets = (ctx: ModelCtx, target: string): string[] => ctx.nodeIdx.has(target) ? [target] : (ctx.groupNodes.get(target) ?? []);
@@ -97,7 +114,7 @@ export function checkChanges(model: ExecutionModel, table: StepTable, file: Chan
   return { ok: errors.length === 0 && workloadMismatch.length === 0, errors, workloadMismatch, contradictions };
 }
 
-export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>, q: "lo" | "mid" | "hi", opts?: { without?: Set<string>; overridesQ?: Record<string, "lo" | "mid" | "hi"> }): SetEvalResult {
+export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>, q: "lo" | "mid" | "hi", opts?: { without?: Set<string>; overridesQ?: Record<string, "lo" | "mid" | "hi">; fast?: boolean }): SetEvalResult {
   const without = opts?.without ?? new Set<string>(), S = ctx.table.steps;
   const fail = (reason: string, activeConditions: ActiveCond[] = [], freeBytes = { ...ctx.baseFreeBytes }, resourceDeficits?: ResourceDeficit[]): SetEvalResult =>
     ({ feasible: false, reason, gainPct: -Infinity, stepMs: Infinity, tokensPerSec: 0, totalUs: Infinity, freeBytes, activeConditions, resourceDeficits, usesPredictedK: false });
@@ -139,21 +156,24 @@ export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>,
       }
     }
   }
-  const nodeTimes: Record<string, number[]> = {}, fullTimes: Record<string, number[]> = {};
+  for (const [d, fb] of Object.entries(freeBytes)) if (fb < -1e-6) return fail(`memory deficit on ${d}: ${(-fb).toFixed(0)} B`, activeConditions, freeBytes);
+  const fast = !!opts?.fast && !dropEdges.length, durs: ArrayLike<number>[] = fast ? ctx.baseDurs.slice() : [], nodeTimes: Record<string, number[]> = {}, fullTimes: Record<string, number[]> = {};
+  let dirty = false;
   for (const n of ctx.model.nodes) {
     const i = ctx.nodeIdx.get(n.id)!, td = timeDelta[n.id], bn = sh.busNodes[n.id], disp = sh.dispAddUs[n.id] ?? 0;
-    const arr = new Array<number>(S);
+    if (fast && !td && !bn && !disp) continue;
+    const arr = fast ? new Float64Array(S) : new Array<number>(S);
     for (let s = 0; s < S; s++) {
       const base = ctx.baseDurs[i][s], saved = td ? td[s] : 0;
       const v = bn ? (base === 0 && bn.B === 0 ? 0 : (() => { const A = Math.max(0, (bn.A ?? base) - saved); return Math.max(A, bn.B) + bn.k * Math.min(A, bn.B); })()) : Math.max(0, base - saved);
       arr[s] = Math.max(0, v + disp);
     }
-    fullTimes[n.id] = arr; if (td || bn || disp) nodeTimes[n.id] = arr;
+    if (fast) { durs[i] = arr; dirty = true; } else { fullTimes[n.id] = arr as number[]; if (td || bn || disp) nodeTimes[n.id] = arr as number[]; }
   }
-  const ov = Object.keys(nodeTimes).length || dropEdges.length ? { ...(Object.keys(nodeTimes).length ? { nodeTimes } : {}), ...(dropEdges.length ? { dropEdges, allowOverlap: true } : {}) } : undefined;
-  const rep = ov ? replay(ctx.model, ctx.table, ov) : ctx.baseReplay;
-  for (const [d, fb] of Object.entries(freeBytes)) if (fb < -1e-6) return fail(`memory deficit on ${d}: ${(-fb).toFixed(0)} B`, activeConditions, freeBytes);
+  const ov = !fast && (Object.keys(nodeTimes).length || dropEdges.length) ? { ...(Object.keys(nodeTimes).length ? { nodeTimes } : {}), ...(dropEdges.length ? { dropEdges, allowOverlap: true } : {}) } : undefined;
+  const rep = fast ? undefined : ov ? replay(ctx.model, ctx.table, ov) : ctx.baseReplay;
+  const perStep = fast ? (dirty ? fastPerStepUs(ctx, durs) : ctx.baseReplay.perStepUs) : rep!.perStepUs;
   const stepShares = new Float64Array(S); let totalUs = 0;
-  for (let s = 0; s < S; s++) { stepShares[s] = stepMult[s] * (stepTokDelta[s] ? ctx.table.accepted[s] / Math.max(1e-9, ctx.table.accepted[s] + stepTokDelta[s]) : 1); totalUs += stepShares[s] * rep.perStepUs[s]; }
-  return { feasible: true, gainPct: totalUs > 0 ? (ctx.baseTotalUs / totalUs - 1) * 100 : Infinity, stepMs: totalUs / S / 1e3, tokensPerSec: totalUs > 0 ? ctx.totalTokens / (totalUs / 1e6) : 0, totalUs, replay: rep, nodeTimes: fullTimes, stepShares, freeBytes, activeConditions, usesPredictedK: sh.usesPredictedK };
+  for (let s = 0; s < S; s++) { stepShares[s] = stepMult[s] * (stepTokDelta[s] ? ctx.table.accepted[s] / Math.max(1e-9, ctx.table.accepted[s] + stepTokDelta[s]) : 1); totalUs += stepShares[s] * perStep[s]; }
+  return { feasible: true, gainPct: totalUs > 0 ? (ctx.baseTotalUs / totalUs - 1) * 100 : Infinity, stepMs: totalUs / S / 1e3, tokensPerSec: totalUs > 0 ? ctx.totalTokens / (totalUs / 1e6) : 0, totalUs, ...(rep ? { replay: rep, nodeTimes: fullTimes } : {}), stepShares, freeBytes, activeConditions, usesPredictedK: sh.usesPredictedK };
 }

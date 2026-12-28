@@ -13,9 +13,11 @@ import {
   type ChangesFile,
   checkChanges,
   evalSet,
+  fastPerStepUs,
   modelWorkload,
   prepModel,
 } from "../lib/discover/changes.ts";
+import { replay } from "../lib/discover/replay.ts";
 import {
   MODEL_FORMAT_VERSION,
   type ExecutionModel,
@@ -696,4 +698,48 @@ test("14. exclusion certificates hold against the best case (hi) across 200 seed
   }
   assert.ok(total > 500, `expected >500 certificates, got ${total}`);
   assert.equal(wrong, 0, `${wrong} wrong exclusion certificates against hi best case`);
+});
+
+test("15. fastPerStepUs and fast evalSet match replay() to <= 1e-6 us across 300 random DAGs", () => {
+  const rng = mkPrng(314159);
+  let maxDiffUs = 0, checks = 0;
+  for (let g = 0; g < 300; g++) {
+    const N = 1 + Math.floor(rng() * 18), S = 1 + Math.floor(rng() * 8), twoDevs = N >= 3 && rng() < 0.5;
+    const nodes: ModelNode[] = [], edges: ModelEdge[] = [];
+    for (let i = 0; i < N; i++) nodes.push(mkNode(`n${i}`, twoDevs && rng() < 0.4 ? "dev1" : "dev0", `g${i % 4}`));
+    const edgeP = [0.0, 0.25, 0.5, 0.85][g % 4];
+    for (let i = 0; i < N; i++) for (let j = i + 1; j < N; j++) {
+      if (rng() < edgeP) edges.push({ from: `n${i}`, to: `n${j}`, kind: rng() < 0.7 ? "data" : "order", source: "r", ...(rng() < 0.15 ? { profilerOnly: true } : {}) });
+    }
+    const cols = nodes.map((n) => n.id), rows: Array<Array<string | number>> = [];
+    for (let s = 0; s < S; s++) rows.push([1 + Math.floor(rng() * 4), 1 + Math.floor(rng() * 4), s % 2 ? "t2" : "t1", ...nodes.map(() => rng() < 0.12 ? 0 : Math.round(rng() * 50000) / 100)]);
+    const m = mkModel(nodes, edges, { stepUs: 1000, dev1: twoDevs });
+    for (const d of m.devices) d.exclusive = false;
+    const t = mkCsv(cols, rows), ctx = prepModel(m, t);
+    const fBase = fastPerStepUs(ctx), rBase = replay(m, t).perStepUs;
+    for (let s = 0; s < S; s++) { const d = Math.abs(fBase[s] - rBase[s]); if (d > maxDiffUs) maxDiffUs = d; assert.ok(d <= 1e-6, `graph ${g} base step ${s}: diff ${d}`); checks++; }
+    const modDurs: ArrayLike<number>[] = ctx.baseDurs.slice(), nodeTimes: Record<string, number[]> = {};
+    const nMod = 1 + Math.floor(rng() * Math.min(N, 6));
+    for (let k = 0; k < nMod; k++) {
+      const idx = Math.floor(rng() * N), arr = new Float64Array(S);
+      for (let s = 0; s < S; s++) arr[s] = rng() < 0.15 ? 0 : Math.round(rng() * 60000) / 100;
+      modDurs[idx] = arr; nodeTimes[nodes[idx].id] = Array.from(arr);
+    }
+    const fMod = fastPerStepUs(ctx, modDurs), rMod = replay(m, t, { nodeTimes }).perStepUs;
+    for (let s = 0; s < S; s++) { const d = Math.abs(fMod[s] - rMod[s]); if (d > maxDiffUs) maxDiffUs = d; assert.ok(d <= 1e-6, `graph ${g} mod step ${s}: diff ${d}`); checks++; }
+    if (g % 10 === 0) {
+      const res: SharedResource[] = [{ id: "bus0", kind: "bus", device: "dev0", rate: 500e9, cachedUs: { n0: 15 }, baseUse: { n0: 10 * 1048576 }, k: { mid: 0.2, source: "mb" }, source: "mb" }];
+      const c0: Change = { id: "c0", text: "c0", optional: true, needs: [], excludes: [], touches: ["n0"], effects: [{ kind: "time", target: "n0", forecast: { lo: 5, mid: 10, hi: 20, unit: "us", source: "r" } }, { kind: "steps", target: "t1", forecast: { lo: 0.9, mid: 0.95, hi: 0.98, unit: "share", source: "r" } }], uses: [{ resource: "bus0", node: "n0", amount: 5, unit: "MiB" }], source: "r" };
+      const file = mkFile(m, t, [c0], { resources: res });
+      for (const q of ["lo", "mid", "hi"] as const) {
+        const ref = evalSet(ctx, file, new Set(["c0"]), q), fast = evalSet(ctx, file, new Set(["c0"]), q, { fast: true });
+        assert.equal(fast.feasible, ref.feasible);
+        assert.ok(Math.abs(fast.totalUs - ref.totalUs) <= 1e-6, `graph ${g} evalSet ${q} totalUs diff`);
+        assert.ok(Math.abs(fast.stepMs - ref.stepMs) <= 1e-6, `graph ${g} evalSet ${q} stepMs diff`);
+        assert.ok(Math.abs(fast.gainPct - ref.gainPct) <= 1e-6, `graph ${g} evalSet ${q} gainPct diff`);
+      }
+    }
+  }
+  assert.ok(checks >= 600, `expected >=600 step checks across 300 graphs, got ${checks}`);
+  assert.ok(maxDiffUs <= 1e-6, `maxDiffUs=${maxDiffUs} > 1e-6`);
 });

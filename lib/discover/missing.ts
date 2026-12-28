@@ -1,5 +1,5 @@
 /** Replay-based "what is still missing" (`loom.discover.missing.v1`) and search report formatter (`Step 2b`). */
-import { type ChangesFile, type ModelCtx, type SetEvalResult, evalSet } from "./changes.ts";
+import { type ChangesFile, type ModelCtx, type SetEvalResult, evalSet, fastPerStepUs } from "./changes.ts";
 import { type CertAssumption, type EvidenceClass, type OpeningsResult, type Workload, openings } from "./evidence.ts";
 import { replay } from "./replay.ts";
 import type { SearchReport } from "./search.ts";
@@ -27,15 +27,15 @@ export function computeMissing(
   for (const ids of topSets.slice(0, 3)) {
     const sel = new Set(ids), ev = evalSet(ctx, file, sel, "mid", { without });
     if (!ev.feasible || !ev.replay) continue;
-    const lo = evalSet(ctx, file, sel, "lo", { without }), hi = evalSet(ctx, file, sel, "hi", { without });
+    const lo = evalSet(ctx, file, sel, "lo", { without, fast: true }), hi = evalSet(ctx, file, sel, "hi", { without, fast: true });
     const t0 = ev.stepMs, missingMs = Math.max(0, t0 - targetMs);
     const dropEdges = file.changes.filter((c) => sel.has(c.id)).flatMap((c) => c.dropEdges ?? []);
-    const baseTimes = ev.nodeTimes!, shS = ev.stepShares!;
+    const baseTimes = ev.nodeTimes!, shS = ev.stepShares!, setDurs = ctx.model.nodes.map((n) => Float64Array.from(baseTimes[n.id]));
     const stepMsWith = (nids: string[], cut: number) => {
-      const nt = { ...baseTimes };
-      for (const nid of nids) nt[nid] = baseTimes[nid].map((v) => v * (1 - cut));
-      const r = replay(ctx.model, ctx.table, { nodeTimes: nt, ...(dropEdges.length ? { dropEdges, allowOverlap: true } : {}) });
-      let tot = 0; for (let s = 0; s < S; s++) tot += shS[s] * r.perStepUs[s];
+      let perStep: ArrayLike<number>;
+      if (!dropEdges.length) { const d: ArrayLike<number>[] = setDurs.slice(); for (const nid of nids) { const i = ctx.nodeIdx.get(nid)!, src = setDurs[i], a = new Float64Array(S); for (let s = 0; s < S; s++) a[s] = src[s] * (1 - cut); d[i] = a; } perStep = fastPerStepUs(ctx, d); }
+      else { const nt = { ...baseTimes }; for (const nid of nids) nt[nid] = baseTimes[nid].map((v) => v * (1 - cut)); perStep = replay(ctx.model, ctx.table, { nodeTimes: nt, dropEdges, allowOverlap: true }).perStepUs; }
+      let tot = 0; for (let s = 0; s < S; s++) tot += shS[s] * perStep[s];
       return tot / S / 1e3;
     };
     const parts: MissingPartLeverage[] = [];

@@ -317,3 +317,120 @@ test("CLI `loom-pi gpu report` works and existing `loom-pi gpu usage` output is 
   assert.equal(rUsage.status, 0, rUsage.stderr);
   assert.match(rUsage.stdout, /no box runs in the last 24 h \(box-runs\.jsonl\)/);
 });
+
+test("H1 fix 1: boundedExtraS and lockShare* use device-seconds while held stays machine wall-clock", () => {
+  const mixed = summarizeGpuUse([
+    run({ devices: ["dev0"], start: "2026-12-20T00:00:00Z", end: "2026-12-20T01:00:00Z", origin: "lock", exact: true, name: "d0" }),
+    run({ devices: ["dev1"], start: "2026-12-20T00:00:00Z", end: "2026-12-20T01:00:00Z", origin: "ssh", exact: false, name: "d1" }),
+  ]);
+  assert.equal(mixed.total.exactHeldS, 3600);
+  assert.equal(mixed.total.boundedHeldS, 3600);
+  assert.equal(mixed.total.boundedExtraS, 3600);
+  assert.equal(mixed.total.lockShareExact, 1);
+  assert.equal(mixed.total.lockShareUpper, 0.5);
+  const bothExact = summarizeGpuUse([
+    run({ devices: ["dev0"], start: "2026-12-20T00:00:00Z", end: "2026-12-20T01:00:00Z", origin: "lock", exact: true, name: "d0" }),
+    run({ devices: ["dev1"], start: "2026-12-20T00:00:00Z", end: "2026-12-20T01:00:00Z", origin: "ssh", exact: true, name: "d1" }),
+  ]);
+  assert.equal(bothExact.total.exactHeldS, 3600);
+  assert.equal(bothExact.total.lockShareExact, 0.5);
+  assert.equal(bothExact.total.lockShareUpper, 0.5);
+  assert.match(formatGpuUseReport(mixed), /machine-held/i);
+  assert.match(formatGpuUseReport(mixed), /dev-s/i);
+});
+
+test("H1 fix 2: readGpuUse passes LockSource.devicesOf to summarizeGpuUse for whole-box locks", () => {
+  const dir = tmp("rdna-gpu-use-f2-");
+  const sd = path.join(dir, ".loom-distro");
+  fs.mkdirSync(sd, { recursive: true });
+  fs.writeFileSync(path.join(sd, "gpu-locks.log"), [
+    j({ ts: "2026-12-20T00:00:00Z", gpu: "box-a", event: "acquire", id: "L1", who: "w", purpose: "p" }),
+    j({ ts: "2026-12-20T01:00:00Z", gpu: "box-a", event: "release", id: "L1", who: "w", purpose: "p", heldS: 3600 }),
+  ].join("\n") + "\n");
+  const rep = readGpuUse({ locks: [{ stateDir: sd, project: "proj-x", devicesOf: () => ["dev0", "dev1"] }] });
+  assert.deepEqual(rep.byMachine["box-a"].perDeviceExactS, { dev0: 3600, dev1: 3600 });
+});
+
+test("H1 fix 3: cancelled leases with remoteMayRun count as open", () => {
+  const dir = tmp("rdna-gpu-use-f3-");
+  const sd = path.join(dir, ".loom-distro");
+  const evDir = path.join(sd, "rdna-admission", "v1");
+  fs.mkdirSync(evDir, { recursive: true });
+  fs.writeFileSync(path.join(sd, "gpu-locks.log"), [
+    j({ ts: "2026-12-20T00:00:00Z", gpu: "box-a", event: "acquire", id: "L-open", who: "w", purpose: "rem-may-run" }),
+    j({ ts: "2026-12-20T01:00:00Z", gpu: "box-a", event: "acquire", id: "L-done", who: "w", purpose: "rem-stopped" }),
+  ].join("\n") + "\n");
+  fs.writeFileSync(path.join(evDir, "events.jsonl"), [
+    j({ version: 1, eventId: "e1", runId: "r1", ts: "2026-12-20T00:00:00Z", project: "proj-x", type: "leased", leaseId: "L-open", gpu: "box-a", who: "w" }),
+    j({ version: 1, eventId: "e2", runId: "r1", ts: "2026-12-20T00:05:00Z", project: "proj-x", type: "cancelled", jobName: "j1", remoteMayRun: true, why: "job_stop" }),
+    j({ version: 1, eventId: "e3", runId: "r2", ts: "2026-12-20T01:00:00Z", project: "proj-x", type: "leased", leaseId: "L-done", gpu: "box-a", who: "w" }),
+    j({ version: 1, eventId: "e4", runId: "r2", ts: "2026-12-20T01:05:00Z", project: "proj-x", type: "cancelled", jobName: "j2", remoteMayRun: false, why: "job_stop" }),
+  ].join("\n") + "\n");
+  const rep = readGpuUse({ locks: [{ stateDir: sd, project: "proj-x" }] });
+  assert.equal(rep.total.openCount, 1);
+  assert.deepEqual(rep.open.map((r) => r.id), ["L-open"]);
+  assert.equal(rep.total.runsBounded, 1);
+  assert.equal(rep.total.boundedHeldS, 300);
+});
+
+test("H1 fix 8: broken event lines in rdna events.jsonl are counted into brokenLines", () => {
+  const dir = tmp("rdna-gpu-use-f8-");
+  const sd = path.join(dir, ".loom-distro");
+  const evDir = path.join(sd, "rdna-admission", "v1");
+  fs.mkdirSync(evDir, { recursive: true });
+  fs.writeFileSync(path.join(sd, "gpu-locks.log"), "");
+  fs.writeFileSync(path.join(evDir, "events.jsonl"), "{torn event line 1\nnot-json-2\n");
+  const rep = readGpuUse({ locks: [{ stateDir: sd, project: "proj-x" }] });
+  assert.equal(rep.brokenLines, 2);
+});
+
+test("H1 fix 4: open runs started before since or improvement window count whenever startMs <= untilMs", () => {
+  const runs: GpuRunRecord[] = [
+    run({ start: "2026-12-26T23:00:00Z", end: null, name: "prior-open" }),
+    run({ start: "2026-12-27T10:00:00Z", end: "2026-12-27T11:00:00Z", name: "in-win" }),
+    run({ start: "2026-12-28T01:00:00Z", end: null, name: "after-until" }),
+  ];
+  const improvements: ImprovementRecord[] = [
+    { project: "proj-x", from: "v0", to: "v1", time: "2026-12-27T08:00:00Z", gains: "base", source: "s0" },
+    { project: "proj-x", from: "v1", to: "v2", time: "2026-12-27T18:00:00Z", gains: "+5%", source: "s1" },
+  ];
+  const rep = summarizeGpuUse(runs, { since: "2026-12-27T00:00:00Z", until: "2026-12-28T00:00:00Z", improvements });
+  assert.equal(rep.total.openCount, 1);
+  assert.equal(rep.improvements[0].openCount, 1);
+  assert.equal(rep.byDay["2026-12-27"].openCount, 1);
+  assert.equal(rep.byMachineDay["box-a 2026-12-27"].openCount, 1);
+  assert.equal(rep.byDay["2026-12-26"], undefined);
+});
+
+test("H1 fix 5: timezone-less date-times count as broken lines; invalid since/until throw", () => {
+  const parsed = parseGpuRuns([
+    j({ gpu: "box-a", devices: [], start: "2026-12-27T20:00:00", end: "2026-12-27T21:00:00", who: "w", name: "no-tz", origin: "q", exact: true }),
+    j({ gpu: "box-a", devices: [], start: "2026-12-27T12:00:00-08:00", end: "2026-12-27T13:00:00-08:00", who: "w", name: "with-tz", origin: "q", exact: true }),
+  ]);
+  assert.equal(parsed.runs.length, 1);
+  assert.equal(parsed.brokenLines, 1);
+  assert.equal(parsed.runs[0].name, "with-tz");
+  assert.throws(() => summarizeGpuUse([], { since: "not-a-date" }), /since/i);
+  assert.throws(() => summarizeGpuUse([], { until: "2026-12-27T20:00:00" }), /until/i);
+  const badCli = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(ROOT, "scripts/launch.mjs"), "gpu", "report", "--since", "not-a-date"], { cwd: ROOT, encoding: "utf-8" });
+  assert.notEqual(badCli.status, 0);
+});
+
+test("H1 fix 6: dedupRuns updates project/devices/startMs on upgrade and never merges distinct non-empty ids", () => {
+  const up = summarizeGpuUse([
+    run({ id: "run-9", devices: [], start: "2026-12-20T12:00:00Z", end: null, project: "unknown", name: "j" }),
+    run({ id: "run-9", devices: ["dev0"], start: "2026-12-20T12:01:00Z", end: "2026-12-20T12:11:00Z", project: "proj-x", name: "j" }),
+  ]);
+  assert.equal(up.duplicatesDropped, 1);
+  assert.equal(up.byProject["proj-x"].exactHeldS, 600);
+  assert.equal(up.byProject["unknown"], undefined);
+  assert.deepEqual(up.byMachine["box-a"].perDeviceExactS, { dev0: 600 });
+
+  const distinct = summarizeGpuUse([
+    run({ id: "A", devices: ["dev0"], start: "2026-12-20T12:00:00Z", end: "2026-12-20T12:10:00Z", who: "w", name: "job" }),
+    run({ id: "B", devices: ["dev0"], start: "2026-12-20T12:00:00Z", end: "2026-12-20T12:10:00Z", who: "w", name: "job" }),
+  ]);
+  assert.equal(distinct.duplicatesDropped, 0);
+  assert.equal(distinct.total.runsExact, 2);
+  assert.equal(distinct.overlaps.length, 1);
+});

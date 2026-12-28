@@ -4,17 +4,18 @@ import type { EvidenceLevel } from "./model.ts";
 export const CERTIFICATE_FORMAT_VERSION = "loom.discover.certificate.v1" as const;
 export type EvidenceClass = "proven" | "conditional" | "predicted" | "unknown";
 export type EvidenceScope = "traces" | "workload" | "model";
+export type OrderKind = "program" | "overlap" | "profiler";
 export type AssumptionKind =
   | "time-kept" | "order-kept" | "placement-kept" | "reads"
   | "rate" | "tokens-kept" | "overlap-free" | "recording" | "complete";
 export type CandidateEffect =
-  | "time" | "bytes" | "reads-elsewhere" | "order"
-  | "placement" | "tokens" | "memory" | "neighbors";
+  | "time" | "bytes" | "reads-elsewhere" | "order" | "placement" | "tokens" | "memory" | "neighbors";
 
 export interface ClassInput { class: EvidenceClass; reason: string; }
 export interface Classification { class: EvidenceClass; mayPrune: boolean; reason: string; inputs: ClassInput[]; }
+export type AnswerSteps = number | number[] | { min: number; max: number } | null;
 export interface Workload {
-  name?: string; answerSteps?: number; rowsPerStep?: number | string;
+  name?: string; answerSteps?: AnswerSteps; rowsPerStep?: number | string;
   contextLength?: number | string; sampling?: string; texts?: string; package?: string; chats?: number;
 }
 export interface NumberWithWorkload { value: number; unit: string; class: EvidenceClass; reason: string; workload: Workload; }
@@ -24,15 +25,22 @@ export interface CertAssumption { id: string; kind: AssumptionKind; on: string[]
 export interface Certificate {
   format: typeof CERTIFICATE_FORMAT_VERSION;
   claim: { targetPct: number; status: "excluded"; result: string; worth: string; maxGainPct: number; todayNs: number; boundNs: number; targetNs: number };
-  class: EvidenceClass; scope: EvidenceScope; workload: Workload;
+  class: EvidenceClass; scope: EvidenceScope; order?: OrderKind; workload: Workload;
   family: { device: string; group: string; parts: string[]; downTo: "zero" | "limit"; limitBytes?: number; readElsewhereBytes?: number; cacheBytes?: number; rateBytesPerSec?: number };
-  assumptions: CertAssumption[];
-  need: { totalNs: number; fromParts: string[]; note: string };
-  recording?: { path?: string; sha256?: string; steps: number };
-  numbers?: { file?: string; sha256?: string };
-  checker?: { version: string; result: string };
+  assumptions: CertAssumption[]; need: { totalNs: number; fromParts: string[]; note: string };
+  recording?: { path?: string; sha256?: string; steps: number; order?: OrderKind };
+  numbers?: { file?: string; sha256?: string }; checker?: { version: string; result: string };
 }
-export interface Candidate { id?: string; touches: string[]; effects: CandidateEffect[]; unknownEffects?: string[]; }
+export interface ChangeCondition { text: string; class: EvidenceClass; source: string; holdsFor: string[]; }
+export interface ChangeVariant {
+  where: { format?: string; rows?: number | number[] | string; [k: string]: unknown };
+  choice: "as-is" | (string & {});
+  saves: { value: number; spread?: number; class: EvidenceClass; source: string };
+}
+export interface Candidate {
+  id?: string; touches: string[]; effects: CandidateEffect[]; beside?: string[];
+  unknownEffects?: string[]; conditions?: ChangeCondition[]; variants?: ChangeVariant[];
+}
 export interface BrokenAssumption { assumption: CertAssumption; why: string; mustShow: string; }
 export interface EscapeResult { status: "applies" | "escapes" | "unknown"; applies: boolean; broken: BrokenAssumption[]; reason: string; }
 export interface OpeningSet { size: number; assumptions: Array<{ kind: AssumptionKind; on: string[]; ids: string[] }>; }
@@ -74,11 +82,23 @@ export function liftScope(from: EvidenceScope, to: EvidenceScope, c: Classificat
   };
 }
 
+export function checkConditions(conditions: ChangeCondition[], place: string): Classification {
+  if (!conditions.length) return { class: "proven", mayPrune: true, reason: "no conditions", inputs: [] };
+  const miss = conditions.filter((c) => !c.holdsFor.includes(place) && !c.holdsFor.includes("*"));
+  if (miss.length) return { class: "unknown", mayPrune: false, reason: `condition not shown for ${place}: ${miss.map((c) => c.text).join("; ")}`, inputs: miss.map((c) => ({ class: "unknown" as const, reason: `${c.text} (not shown for ${place})` })) };
+  return classify(conditions.map((c) => ({ class: c.class, reason: c.text })));
+}
+
+const fmtVal = (v: unknown): string => (typeof v === "object" && v !== null ? JSON.stringify(v) : String(v));
+const stepSortKey = (s: AnswerSteps | undefined): number => (typeof s === "number" ? s : Array.isArray(s) && s.length ? s[0] : s && typeof s === "object" ? s.min : 0);
+
 export function workloadDiffs(a: Workload, b: Workload): string[] {
   const diffs: string[] = [];
   for (const k of WK_KEYS) {
-    if (a[k] === undefined && b[k] === undefined) continue;
-    if (String(a[k]) !== String(b[k])) diffs.push(`${k}: ${String(a[k])} vs ${String(b[k])}`);
+    const va = a[k], vb = b[k];
+    if (va === undefined && vb === undefined) continue;
+    if (va === null || vb === null) diffs.push(`${k}: unknown (${fmtVal(va)} vs ${fmtVal(vb)})`);
+    else if (fmtVal(va) !== fmtVal(vb)) diffs.push(`${k}: ${fmtVal(va)} vs ${fmtVal(vb)}`);
   }
   return diffs;
 }
@@ -87,8 +107,7 @@ export function subtractNumbers(a: NumberWithWorkload, b: NumberWithWorkload): N
   if (a.unit !== b.unit) return { ok: false, value: null, cmp: null, class: "unknown", reason: `unit mismatch: ${a.unit} vs ${b.unit}` };
   const diffs = workloadDiffs(a.workload, b.workload);
   if (diffs.length) return { ok: false, value: null, cmp: null, class: "unknown", reason: `workload mismatch (${diffs.join("; ")})`, diffs };
-  const c = classify([{ class: a.class, reason: a.reason }, { class: b.class, reason: b.reason }]);
-  const value = a.value - b.value;
+  const c = classify([{ class: a.class, reason: a.reason }, { class: b.class, reason: b.reason }]), value = a.value - b.value;
   return { ok: true, value, cmp: value < 0 ? -1 : value > 0 ? 1 : 0, unit: a.unit, class: c.class, reason: c.reason };
 }
 
@@ -100,39 +119,47 @@ export function compareByWorkload(as: NumberWithWorkload[], bs: NumberWithWorklo
     const b = bs.find((x) => workloadDiffs(a.workload, x.workload).length === 0);
     if (b) out.push({ workload: a.workload, a, b, result: subtractNumbers(a, b) });
   }
-  return out.sort((x, y) => (x.workload.answerSteps ?? 0) - (y.workload.answerSteps ?? 0));
+  return out.sort((x, y) => stepSortKey(x.workload.answerSteps) - stepSortKey(y.workload.answerSteps));
 }
 
+const nameMatches = (t: string, target: string): boolean => t === target || target.endsWith(`.${t}`) || t.endsWith(`.${target}`);
 function touchesOn(touches: string[], on: string[]): boolean {
   if (on.includes("*")) return true;
-  const set = new Set(on);
-  for (const t of touches) {
-    if (set.has(t)) return true;
-    for (const o of on) if (o.endsWith(`.${t}`) || t.endsWith(`.${o}`)) return true;
-  }
+  for (const t of touches) for (const o of on) if (nameMatches(t, o)) return true;
   return false;
 }
 
-export function escapes(cert: Pick<Certificate, "class" | "assumptions">, cand: Candidate): EscapeResult {
+export function escapes(
+  cert: Pick<Certificate, "class" | "assumptions"> & { family?: Partial<Certificate["family"]> },
+  cand: Candidate,
+  place?: string,
+): EscapeResult {
   if (!mayPrune(cert.class)) return { status: "unknown", applies: false, broken: [], reason: `certificate class "${cert.class}" cannot prune` };
   if (cand.unknownEffects?.length) return { status: "unknown", applies: false, broken: [], reason: `candidate has unknown effects: ${cand.unknownEffects.join(", ")}` };
+  if (place && cand.conditions?.length) { const cc = checkConditions(cand.conditions, place); if (cc.class === "unknown") return { status: "unknown", applies: false, broken: [], reason: cc.reason }; }
+  const known: string[] = [...(cert.family?.parts ?? [])];
+  if (cert.family?.device) known.push(cert.family.device);
+  if (cert.family?.group) known.push(cert.family.group);
+  for (const a of cert.assumptions) for (const o of a.on) if (o !== "*") known.push(o);
+  const unknown = [...cand.touches, ...(cand.beside ?? [])].filter((t) => !known.some((k) => nameMatches(t, k)));
+  if (unknown.length) return { status: "unknown", applies: false, broken: [], reason: `unknown part(s) not in certificate: ${[...new Set(unknown)].join(", ")}` };
+
   const eff = new Set(cand.effects), broken: BrokenAssumption[] = [];
   const hit = (a: CertAssumption, why: string, mustShow: string) => broken.push({ assumption: a, why, mustShow });
+  let timeKeptHit = false, hasTimeKept = false;
   for (const a of cert.assumptions) {
     if (NON_CAND.has(a.kind)) continue;
-    if (a.kind === "time-kept" && touchesOn(cand.touches, a.on) && (eff.has("time") || eff.has("bytes") || eff.has("memory")))
-      hit(a, "modifies a part whose recorded time was held fixed", "re-evaluate step time with the modified part");
-    else if (a.kind === "order-kept" && eff.has("order"))
-      hit(a, "changes launch order, concurrency, or synchronization", "replay the modified dependency graph");
-    else if (a.kind === "placement-kept" && eff.has("placement"))
-      hit(a, "moves or splits work across devices", "recompute device balance and transfer costs");
-    else if (a.kind === "reads" && touchesOn(cand.touches, a.on) && (eff.has("bytes") || eff.has("reads-elsewhere") || eff.has("memory")))
-      hit(a, "changes bytes read in these launches (prefetch, cache, format)", "establish net bytes read inside the family's launches");
-    else if (a.kind === "tokens-kept" && eff.has("tokens"))
-      hit(a, "changes accepted tokens per step", "evaluate throughput at fixed text with the new acceptance rate");
-    else if (a.kind === "overlap-free" && eff.has("neighbors"))
-      hit(a, "adds or removes co-running neighbours", "measure or bound co-run slowdown on shared hardware");
+    if (a.kind === "time-kept") {
+      hasTimeKept = true;
+      if (cand.effects.length > 0 && touchesOn(cand.touches, a.on)) { timeKeptHit = true; hit(a, "modifies a part whose recorded time was held fixed", "re-evaluate step time with the modified part"); }
+      else if (eff.has("neighbors") && cand.beside?.length && touchesOn(cand.beside, a.on)) { timeKeptHit = true; hit(a, "runs beside a kept part and can slow it", "measure or bound co-run slowdown on the kept part"); }
+    } else if (a.kind === "order-kept" && eff.has("order")) hit(a, "changes launch order, concurrency, or synchronization", "replay the modified dependency graph");
+    else if (a.kind === "placement-kept" && eff.has("placement")) hit(a, "moves or splits work across devices", "recompute device balance and transfer costs");
+    else if (a.kind === "reads" && touchesOn(cand.touches, a.on) && (eff.has("bytes") || eff.has("reads-elsewhere") || eff.has("memory"))) hit(a, "changes bytes read in these launches (prefetch, cache, format)", "establish net bytes read inside the family's launches");
+    else if (a.kind === "tokens-kept" && eff.has("tokens")) hit(a, "changes accepted tokens per step", "evaluate throughput at fixed text with the new acceptance rate");
+    else if (a.kind === "overlap-free" && eff.has("neighbors")) hit(a, "adds or removes co-running neighbours", "measure or bound co-run slowdown on shared hardware");
   }
+  if (eff.has("neighbors") && !timeKeptHit && hasTimeKept && !cand.beside?.length) return { status: "unknown", applies: false, broken, reason: "candidate has neighbors effect without naming which parts it runs beside" };
   return broken.length
     ? { status: "escapes", applies: false, broken, reason: `breaks ${broken.map((b) => b.assumption.kind).join(", ")}` }
     : { status: "applies", applies: true, broken: [], reason: "candidate preserves every certificate assumption" };
@@ -148,17 +175,23 @@ export function openings(
   if (prunable.length > maxCerts) reasons.push(`capped at ${maxCerts} of ${prunable.length} certificates`);
   if (!M) return { sets: [], certificatesTotal: prunable.length, certificatesUsed: 0, truncated: reasons.length > 0, ...(reasons.length ? { truncatedReason: reasons.join("; ") } : {}) };
 
-  const byKey = new Map<string, { key: string; kind: AssumptionKind; on: string[]; ids: string[]; mask: number }>();
-  for (let i = 0; i < M; i++) {
-    for (const a of used[i].assumptions) {
-      if (NON_CAND.has(a.kind)) continue;
-      const on = [...a.on].sort(), key = `${a.kind}\0${on.join(",")}`;
-      const e = byKey.get(key) ?? { key, kind: a.kind, on, ids: [], mask: 0 };
+  const byPart = new Map<string, { kind: AssumptionKind; target: string; ids: string[]; mask: number }>();
+  for (let i = 0; i < M; i++) for (const a of used[i].assumptions) {
+    if (NON_CAND.has(a.kind)) continue;
+    for (const target of a.on) {
+      const key = `${a.kind}\0${target}`, e = byPart.get(key) ?? { kind: a.kind, target, ids: [], mask: 0 };
       if (!e.ids.includes(a.id)) e.ids.push(a.id);
-      e.mask |= 1 << i; byKey.set(key, e);
+      e.mask |= 1 << i; byPart.set(key, e);
     }
   }
-  const items = [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key)), full = (1 << M) - 1, found: number[][] = [];
+  const byMask = new Map<string, { key: string; kind: AssumptionKind; on: string[]; ids: string[]; mask: number }>();
+  for (const e of byPart.values()) {
+    const mk = `${e.kind}\0${e.mask}`, g = byMask.get(mk) ?? { key: "", kind: e.kind, on: [], ids: [], mask: e.mask };
+    g.on.push(e.target); for (const id of e.ids) if (!g.ids.includes(id)) g.ids.push(id);
+    byMask.set(mk, g);
+  }
+  for (const g of byMask.values()) { g.on.sort(); g.ids.sort(); g.key = `${g.kind}\0${g.on.join(",")}`; }
+  const items = [...byMask.values()].sort((a, b) => a.key.localeCompare(b.key)), full = (1 << M) - 1, found: number[][] = [];
   const isSup = (pick: number[]) => found.some((f) => f.every((x) => pick.includes(x)));
   const search = (start: number, sz: number, cur: number[], mask: number, collect: boolean): boolean => {
     if (cur.length === sz) { if (mask !== full || isSup(cur)) return false; if (collect) found.push([...cur]); return true; }

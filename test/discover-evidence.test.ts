@@ -11,7 +11,10 @@ import {
   CERTIFICATE_FORMAT_VERSION,
   type Candidate,
   type Certificate,
+  type ChangeCondition,
+  type ChangeVariant,
   type NumberWithWorkload,
+  checkConditions,
   classify,
   compareByWorkload,
   compareNumbers,
@@ -213,7 +216,7 @@ test("4. regression #1 (prefetch): (a) contradiction -> unknown listed first; (b
 
   // (a) Limit without knowing about prefetch: 100 MB / 500 GB/s = 200 us; T=1 (180 us) and T=2 (190 us) contradict it!
   const naiveSpec: GroupLimitSpec = {
-    device: "dev0", group: "proj", bytes: 100_000_000, cacheBytes: 0, rateBytesPerSec: 500e9, source: "weights",
+    device: "dev0", group: "proj", bytes: 100_000_000, cacheBytes: 0, rateBytesPerSec: 500e9, rateClass: "proven", source: "weights",
   };
   const repA = analyzeLimits(model, table6, { targets: [5, 10, 20], groupLimits: [naiveSpec] });
   assert.equal(repA.contradictions.length, 1);
@@ -227,13 +230,11 @@ test("4. regression #1 (prefetch): (a) contradiction -> unknown listed first; (b
   const txtA = formatLimitsReport(repA);
   assert.ok(txtA.indexOf("CONTRADICTION") >= 0 && txtA.indexOf("CONTRADICTION") < txtA.indexOf("dev0"));
 
-  // (b) With prefetch modeled: 30 MB read elsewhere -> net 70 MB / 500 GB/s = 140 us (below every recorded step!).
-  // Mean proj = 218.33 us, limit = 140 us -> saves 78.33 us on 338.33 us (+30.1%): wait, test exclusion with 95 MB - 15 MB = 80 MB -> 160 us (saves 58.33 us = +20.8%),
-  // or 100 MB - 15 MB = 85 MB -> 170 us (saves 48.33 us on 338.33 us = +16.7% -> excludes +20%!).
+  // (b) With prefetch modeled: 100 MB - 15 MB = 85 MB -> 170 us (saves 48.33 us on 338.33 us = +16.7% -> excludes +20%!).
   const withPrefetchSpec: GroupLimitSpec = {
     device: "dev0", group: "proj", bytes: 100_000_000,
     readElsewhereBytes: 15_000_000, readElsewhereBy: ["dev0:prefetch"],
-    cacheBytes: 0, rateBytesPerSec: 500e9, source: "weights+prefetch",
+    cacheBytes: 0, rateBytesPerSec: 500e9, rateClass: "proven", source: "weights+prefetch",
   };
   const repB = analyzeLimits(model, table6, { targets: [5, 10, 20], groupLimits: [withPrefetchSpec] });
   assert.equal(repB.contradictions.length, 0);
@@ -291,8 +292,10 @@ test("5. escapes: applies, each assumption kind, unknownEffects never applies, n
   assert.ok(escapes(fastCert, { touches: ["L0.slow_arm"], effects: ["time"] }).broken.some((b) => b.assumption.kind === "time-kept"));
   assert.ok(escapes(fastCert, { touches: ["L0.fast_arm"], effects: ["order"] }).broken.some((b) => b.assumption.kind === "order-kept"));
   assert.ok(escapes(fastCert, { touches: ["L0.fast_arm"], effects: ["placement"] }).broken.some((b) => b.assumption.kind === "placement-kept"));
-  assert.ok(escapes(fastCert, { touches: ["drafter"], effects: ["tokens"] }).broken.some((b) => b.assumption.kind === "tokens-kept"));
-  assert.ok(escapes(fastCert, { touches: ["L0.fast_arm"], effects: ["neighbors"] }).broken.some((b) => b.assumption.kind === "overlap-free"));
+  assert.ok(escapes(fastCert, { touches: ["L0.fast_arm"], effects: ["tokens"] }).broken.some((b) => b.assumption.kind === "tokens-kept"));
+  assert.ok(escapes(fastCert, { touches: ["L0.fast_arm"], effects: ["neighbors"], beside: ["L0.slow_arm"] }).broken.some((b) => b.assumption.kind === "overlap-free"));
+  // Neighbors without naming what it runs beside -> unknown (never applies).
+  assert.equal(escapes(fastCert, { touches: ["L0.fast_arm"], effects: ["neighbors"] }).status, "unknown");
 
   // Predicted certificate cannot prune -> never applies.
   const predCert: Certificate = { ...fastCert, class: "predicted" };
@@ -336,7 +339,7 @@ test("7. limits: required, need, tips, whole-ns certificate, sound hidden-node f
   const model = twoDeviceModel();
   const table = parseTable(twoDevCsv);
   const projLim: GroupLimitSpec = {
-    device: "dev0", group: "proj", bytes: 95_000_000, cacheBytes: 5_000_000, rateBytesPerSec: 500e9, source: "spec",
+    device: "dev0", group: "proj", bytes: 95_000_000, cacheBytes: 5_000_000, rateBytesPerSec: 500e9, rateClass: "proven", source: "spec",
   }; // net 90 MB / 500 GB/s = 180 us; today 200 us -> saves 20 us on 320 us = +6.67% -> open at +5%, excluded at +10%!
   const rep = analyzeLimits(model, table, { targets: [5, 10, 20], groupLimits: [projLim] });
 
@@ -411,10 +414,136 @@ test("8. CERTIFICATE_FORMAT §4b: excluded carries result + worth: not examined,
 
   const byRowsSpec: GroupLimitSpec = {
     device: "dev0", group: "proj", bytesByRows: { "1": 90_000_000, "2": 92_000_000, "3": 94_000_000, "4": 96_000_000 },
-    rateBytesPerSec: 500e9, source: "byRows",
+    rateBytesPerSec: 500e9, rateClass: "proven", source: "byRows",
   };
   const repRows = analyzeLimits(model, table, { targets: [10], groupLimits: [byRowsSpec] });
   const rowsCert = repRows.families.find((f) => f.group === "proj")!.targets[10].certificate!;
   assert.equal(Number.isInteger(rowsCert.family.limitBytes), true);
   assert.equal(rowsCert.family.limitBytes, 93_000_000);
+  assert.equal(rowsCert.order, "program");
+});
+
+test("9. review fixes: group slack, unknown names, any effect on kept part, missing rateClass, not-run steps, openings per part, answerSteps, conditions & variants", () => {
+  const mkNode = (id: string, device: string, group: string) => ({
+    id, device, group, layer: 0,
+    time: { column: id, unit: "us", level: "measured" as const, source: "t" },
+    floor: { ...q(null, "us", "estimated", "n"), reason: "n" },
+    bytes: q(null, "B", "estimated", "n"), ops: q(null, "ops", "estimated", "n"), hidden: false,
+  });
+  // Probe case 1: g1 critical (100 us), g2 hidden behind long on d1 (100 us vs 300 us); group limit 100 us.
+  // All 100 us can sit in g2 -> step 300 instead of 400 = +33.3%, so +25% MUST stay open (not excluded)!
+  const slackModel: ExecutionModel = {
+    ...twoDeviceModel(),
+    devices: [
+      { id: "d0", kind: "gpu", exclusive: true, capacities: {} },
+      { id: "d1", kind: "gpu", exclusive: true, capacities: {} },
+    ],
+    nodes: [mkNode("g1", "d0", "g"), mkNode("g2", "d0", "g"), mkNode("long", "d1", "x")],
+    edges: [
+      { from: "g1", to: "g2", kind: "data", source: "p" },
+      { from: "g1", to: "long", kind: "data", source: "p" },
+    ],
+  };
+  const slackTable = parseTable("rows,accepted,text,g1,g2,long\n1,1,a,100,100,300\n1,1,b,100,100,300\n");
+
+  // Missing rateClass is refused (error, never defaults to proven).
+  assert.throws(() => analyzeLimits(slackModel, slackTable, {
+    targets: [25],
+    groupLimits: [{ device: "d0", group: "g", bytes: 100, rateBytesPerSec: 1e6, source: "s" } as unknown as GroupLimitSpec],
+  }), /rateClass/);
+
+  const repSlack = analyzeLimits(slackModel, slackTable, {
+    targets: [25, 50],
+    groupLimits: [{ device: "d0", group: "g", bytes: 100, rateBytesPerSec: 1e6, rateClass: "proven", source: "s" }],
+  });
+  const gFam = repSlack.families.find((x) => x.group === "g")!;
+  assert.ok(Math.abs(gFam.gainAtLimit! * 100 - 33.333) < 0.2, `expected +33.3%, got +${(gFam.gainAtLimit! * 100).toFixed(1)}%`);
+  assert.equal(gFam.targets[25].status, "open");
+  assert.equal(gFam.targets[50].status, "excluded");
+  // Probe case 4: answerSteps is per-answer length from `text` column ([1, 1]), NOT total steps (2).
+  assert.deepEqual(repSlack.workload.answerSteps, [1, 1]);
+  // Missing/blank text -> answerSteps: null -> comparisons are unknown.
+  const blankTable = parseTable("rows,accepted,text,g1,g2,long\n1,1,,100,100,300\n1,1,,100,100,300\n");
+  const repBlank = analyzeLimits(slackModel, blankTable, { targets: [50] });
+  assert.equal(repBlank.workload.answerSteps, null);
+  const cmpNull = subtractNumbers(
+    { value: 1, unit: "ms", class: "conditional", reason: "a", workload: repBlank.workload },
+    { value: 2, unit: "ms", class: "conditional", reason: "b", workload: repBlank.workload },
+  );
+  assert.equal(cmpNull.ok, false);
+  assert.equal(cmpNull.class, "unknown");
+
+  // Probe cases 2 & 3: unknown names & new loader part give `unknown` naming the part.
+  const cert50 = gFam.targets[50].certificate!;
+  const typo = escapes(cert50, { touches: ["drafer_typo"], effects: ["time"] });
+  assert.equal(typo.status, "unknown");
+  assert.match(typo.reason, /drafer_typo/);
+  const newLoader = escapes(cert50, { touches: ["new_prefetch"], effects: ["reads-elsewhere"] });
+  assert.equal(newLoader.status, "unknown");
+  assert.match(newLoader.reason, /new_prefetch/);
+
+  // Probe case 5: openings compares per part -> shared `z` gives size-1 opening [["z"]].
+  const mkC = (id: string, on: string[]) => ({
+    class: "conditional" as const,
+    assumptions: [{ id, kind: "time-kept" as const, on, class: "conditional" as const, source: "s" }],
+  });
+  const op = openings([mkC("a", ["y", "z"]), mkC("b", ["x", "z"])]);
+  assert.equal(op.sets[0].size, 1);
+  assert.deepEqual(op.sets[0].assumptions[0].on, ["z"]);
+
+  // Kept-part probe + E2 loading ahead escaping BOTH hot_experts and attn_proj certificates.
+  const m2 = twoDeviceModel();
+  const t2 = parseTable(twoDevCsv);
+  const rep2 = analyzeLimits(m2, t2, {
+    targets: [5, 10],
+    groupLimits: [{ device: "dev0", group: "proj", bytes: 95_000_000, cacheBytes: 5_000_000, rateBytesPerSec: 500e9, rateClass: "proven", source: "spec" }],
+  });
+  const fastCert = rep2.families.find((f) => f.group === "fast_arm")!.targets[5].certificate!;
+  const projCert = rep2.families.find((f) => f.group === "proj")!.targets[10].certificate!;
+  const e2LoadAhead: Candidate = { id: "e2-load-ahead", touches: ["L0.proj"], effects: ["reads-elsewhere", "order"] };
+  // Escapes fast_arm cert (which holds L0.proj fixed!) via time-kept & order-kept.
+  const escFast = escapes(fastCert, e2LoadAhead);
+  assert.equal(escFast.status, "escapes");
+  assert.ok(escFast.broken.some((b) => b.assumption.kind === "time-kept"));
+  // Escapes proj limit cert via reads & order-kept.
+  const escProj = escapes(projCert, e2LoadAhead);
+  assert.equal(escProj.status, "escapes");
+  assert.ok(escProj.broken.some((b) => b.assumption.kind === "reads"));
+  // Any single effect on a kept part breaks time-kept (matches probe_2a_kept.mjs).
+  const keptCert = { class: "conditional" as const, family: { parts: ["experts"] }, assumptions: [{ id: "k", kind: "time-kept" as const, on: ["attn_proj", "head"], class: "conditional" as const, source: "s" }] };
+  for (const eff of [["time"], ["reads-elsewhere"], ["order"], ["neighbors"], ["reads-elsewhere", "order"]] as Candidate["effects"][]) {
+    const res = escapes(keptCert, { touches: ["attn_proj"], effects: eff });
+    assert.equal(res.status, "escapes", `${eff.join("+")} must escape time-kept`);
+  }
+
+  // Steps where a part didn't run (0.0 us) are "not run", NOT a contradiction.
+  const notRunCsv = [
+    "rows,accepted,text,L0.proj,L1.proj,L0.fast_arm,L0.slow_arm",
+    "1,2,t1,100,100,100,120",
+    "1,2,t1,0,0,100,120", // proj did not run on last step!
+  ].join("\n") + "\n";
+  const repNR = analyzeLimits(m2, parseTable(notRunCsv), {
+    targets: [10],
+    groupLimits: [{ device: "dev0", group: "proj", bytes: 90_000_000, rateBytesPerSec: 500e9, rateClass: "proven", source: "spec" }],
+  });
+  assert.equal(repNR.contradictions.length, 0);
+  assert.equal(repNR.families.find((f) => f.group === "proj")!.notRunSteps, 1);
+
+  // Order recorded in certificate: program vs profiler.
+  assert.equal(fastCert.order, "program");
+  const mProf: ExecutionModel = { ...twoDeviceModel(), edges: [...twoDeviceModel().edges, { from: "L0.fast_arm", to: "L0.slow_arm", kind: "order", source: "prof", profilerOnly: true }] };
+  const repProf = analyzeLimits(mProf, t2, { targets: [40] });
+  assert.equal(repProf.families.find((f) => f.group === "fast_arm")!.targets[40].certificate!.order, "profiler");
+
+  // New types (9 & 10): conditions & variants per shape/format with "as-is".
+  const conds: ChangeCondition[] = [{ text: "loader <= 0.5 MiB in flight", class: "conditional", source: "exp", holdsFor: ["dev0:k_b"] }];
+  assert.equal(checkConditions(conds, "dev0:k_b").class, "conditional");
+  assert.equal(checkConditions(conds, "dev1:k_b").class, "unknown");
+  assert.equal(escapes(fastCert, { touches: ["L0.fast_arm"], effects: ["time"], conditions: conds }, "dev1:k_b").status, "unknown");
+  const variants: ChangeVariant[] = [
+    { where: { format: "Q8", rows: [1, 2, 3, 4] }, choice: "all-windows", saves: { value: 0.79, spread: 0.05, class: "predicted", source: "E2" } },
+    { where: { format: "Q6", rows: [1, 2, 3, 4] }, choice: "window-C", saves: { value: 0.35, spread: 0.04, class: "predicted", source: "E2" } },
+    { where: { format: "Q6", rows: [5, 6] }, choice: "as-is", saves: { value: 0, class: "proven", source: "identity" } },
+  ];
+  assert.ok(variants.some((v) => v.choice === "as-is"));
 });

@@ -8,6 +8,7 @@ own process group and is stopped with `taskkill /T` on its own pid, which ends o
 Defaults follow the Inkling benchmarks: fixed pool backing, 8 workers, the active-wait device URI (a parked CPU
 leaves the memory fabric clocks low on Strix Halo; see loom-setup/scripts/serve.sh).
 """
+import argparse
 import json
 import os
 import signal
@@ -16,7 +17,79 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_WAIT_STATES = frozenset({"", "pending", "loading", "registering", "starting", "compiling", "initializing"})
+
+def _fetch_json(url, timeout=2):
+    h = (urllib.parse.urlparse(url).hostname or "").lower()
+    fn = _LOCAL_OPENER.open if (h in ("localhost", "::1", "0.0.0.0") or h.startswith("127.")) else urllib.request.urlopen
+    with fn(url, timeout=timeout) as r: return json.loads(r.read().decode("utf-8", errors="replace"))
+
+def _models_state(url):
+    try:
+        j = _fetch_json(url)
+        if isinstance(j, dict) and isinstance(j.get("data"), list): return "ready" if j["data"] else "empty"
+    except (OSError, ValueError): pass
+    return None
+
+def _tail(path, n=1200):
+    try:
+        with open(path, errors="replace") as f: return f.read()[-n:]
+    except (OSError, TypeError): return ""
+
+def _pid_alive(pid):
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return False
+    except PermissionError: return True
+    try:
+        with open(f"/proc/{pid}/stat") as f: return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError: return True
+
+def _parse_status(j):
+    if not isinstance(j, dict): return "waiting", None, []
+    data = j.get("data")
+    if isinstance(data, list) and not data: return "empty", None, []
+    regs, unk = [], []
+    for m in (data if isinstance(data, list) else [j]):
+        d = m.get("loom") if isinstance(m, dict) and isinstance(m.get("loom"), dict) else (m if isinstance(m, dict) else {})
+        reg = d.get("registration") if isinstance(d.get("registration"), str) else (d.get("status") if not isinstance(data, list) and isinstance(d.get("status"), str) else "")
+        if reg == "failed":
+            e = d.get("error") if isinstance(d.get("error"), dict) else {}
+            return "failed", (e.get("code"), e.get("message")), unk
+        regs.append(reg)
+        if reg != "ready" and reg not in _WAIT_STATES: unk.append(reg)
+    return ("ready" if all(r == "ready" for r in regs) else "waiting"), None, unk
+
+def wait_ready(url, *, pid=None, proc=None, timeout=900.0, log_path=None, poll_s=1.0, clock=time.monotonic, sleep=time.sleep):
+    base = url.rstrip("/")[:-10] if url.rstrip("/").endswith("/v1/status") else url.rstrip("/")
+    status_url, models_url, t0, unknown, last = base + "/v1/status", base + "/v1/models", clock(), [], "no response"
+    def fmt(msg, log=True):
+        tail = _tail(log_path) if log else ""
+        return "\n".join([msg] + ([f"unknown registration state(s) seen: {', '.join(unknown)}"] if unknown else []) + ([f"server log:\n{tail}"] if tail else []))
+    while True:
+        if proc is not None and proc.poll() is not None: return 4, fmt(f"loom-serve exited with {proc.returncode} before it was ready")
+        if pid is not None and not _pid_alive(pid): return 4, fmt(f"server process {pid} is gone before it was ready")
+        try:
+            st, err, unk = _parse_status(_fetch_json(status_url))
+            unknown.extend(u for u in unk if u not in unknown)
+            if st == "failed":
+                tag = f" [code={err[0]}: {err[1]}]" if err and (err[0] is not None or err[1]) else ""
+                return 3, fmt(f"model registration failed{tag}")
+            if st == "ready":
+                if _models_state(models_url) != "empty": return 0, fmt(f"ready in {clock() - t0:.2f}s", log=False)
+                last = "empty /v1/models"
+            else: last = f"unknown state {unk[-1]!r}" if unk else ("empty model list" if st == "empty" else st)
+        except urllib.error.HTTPError as e:
+            ms = _models_state(models_url) if e.code == 404 else None
+            if ms == "ready": return 0, fmt(f"ready in {clock() - t0:.2f}s", log=False)
+            last = "empty /v1/models" if ms == "empty" else f"HTTP {e.code}"
+        except (OSError, ValueError) as e: last = str(e)
+        if clock() - t0 >= timeout: return 5, fmt(f"loom-serve was not ready after {timeout:g}s (last: {last})")
+        sleep(min(poll_s, max(0.0, timeout - (clock() - t0))))
 
 DEVICE = "amdgpu://?completion_spin_ns=4294967295"
 DEFAULT_ARGS = ["--pool_backing=fixed"]
@@ -96,38 +169,15 @@ class Server:
             raise
 
     def _wait_ready(self):
-        t0 = time.time()
-        while time.time() - t0 < self.ready_timeout:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"loom-serve exited with {self.proc.returncode} before it was ready:\n{self.tail()}")
-            try:
-                st = urllib.request.urlopen(self.url + "/v1/status", timeout=2).read().decode()
-                if '"failed"' in st:
-                    err_summary = ""
-                    try:
-                        j = json.loads(st)
-                        for m in j.get("data") or []:
-                            e = (m.get("loom") or {}).get("error")
-                            if isinstance(e, dict) and (e.get("message") or e.get("code") is not None):
-                                err_summary = f" [code={e.get('code')}: {e.get('message')}]"
-                                break
-                    except Exception:
-                        pass
-                    raise RuntimeError(f"model registration failed{err_summary}:\n{st[:1200]}\nserver log:\n{self.tail(800)}\nregistration error{err_summary}")
-                if '"ready"' in st:
-                    self.ready_s = time.time() - t0
-                    return self
-            except (OSError, ValueError):
-                pass
-            time.sleep(1)
-        raise RuntimeError(f"loom-serve was not ready after {self.ready_timeout}s:\n{self.tail()}")
+        t0 = time.monotonic()
+        code, msg = wait_ready(self.url, proc=self.proc, timeout=self.ready_timeout, log_path=self.log_path)
+        if code != 0:
+            raise RuntimeError(msg)
+        self.ready_s = time.monotonic() - t0
+        return self
 
     def tail(self, n=3000):
-        try:
-            with open(self.log_path, errors="replace") as f:
-                return f.read()[-n:]
-        except OSError:
-            return ""
+        return _tail(self.log_path, n)
 
     def __exit__(self, *exc):
         if self.proc and self.proc.poll() is None and os.name == "nt":
@@ -149,3 +199,19 @@ class Server:
         if self.log:
             self.log.close()
         return False
+
+
+def _cli(argv=None):
+    p = argparse.ArgumentParser(prog="loom-pi wait-ready")
+    p.add_argument("url")
+    p.add_argument("--pid", type=int)
+    p.add_argument("--timeout", type=float, default=900.0)
+    p.add_argument("--log", dest="log_path")
+    a, now = p.parse_args(argv), [0.0]
+    kw = {"clock": lambda: now[0], "sleep": lambda d: now.__setitem__(0, now[0] + d)} if os.environ.get("LOOM_WAIT_FAKE_CLOCK") == "1" else {}
+    code, msg = wait_ready(a.url, pid=a.pid, timeout=a.timeout, log_path=a.log_path, **kw)
+    print(msg, file=sys.stdout if code == 0 else sys.stderr)
+    return code
+
+if __name__ == "__main__":
+    sys.exit(_cli())

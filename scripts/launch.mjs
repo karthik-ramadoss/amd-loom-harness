@@ -157,6 +157,7 @@ usage:
   loom-pi scout [--max N] [--query TERM]...
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
+  loom-pi wait-ready URL [--pid PID] [--timeout S] [--log FILE]   wait for loom-serve (0 ready, 3 failed, 4 gone, 5 timeout)
 
 options:
   --cli pi|claude|agy         the agent CLI this lane runs on (default agents.cli in loom-distro.json, else pi)
@@ -1580,6 +1581,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 } else if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv[2] === "mail") {
   // loom-pi mail ...: mail between agents (scripts/mail.mjs), its arguments passed as they are.
   const r = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(path.dirname(fileURLToPath(import.meta.url)), "mail.mjs"), ...process.argv.slice(3)], { stdio: "inherit" });
+  process.exit(r.status ?? 1);
+} else if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv[2] === "wait-ready") {
+  const r = spawnSync("python3", ["-I", path.join(ROOT, "scripts", "loom", "loomserve.py"), ...process.argv.slice(3)], { stdio: "inherit" });
   process.exit(r.status ?? 1);
 } else if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main(process.argv.slice(2)).catch((e) => {

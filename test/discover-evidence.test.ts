@@ -547,3 +547,94 @@ test("9. review fixes: group slack, unknown names, any effect on kept part, miss
   ];
   assert.ok(variants.some((v) => v.choice === "as-is"));
 });
+
+test("10. random-graph brute-force check: group limit never understates possible gain", () => {
+  let seed = 7;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const int = (a: number, b: number) => a + Math.floor(rnd() * (b - a + 1));
+  const q = (value: number | null, unit: string, level: "measured" | "estimated" = "measured") =>
+    ({ value, unit, level, source: "s" });
+  const mkNode = (id: string, device: string, group: string) => ({
+    id, device, group, layer: 0,
+    time: { column: id, unit: "us", level: "measured" as const, source: "t" },
+    floor: { ...q(null, "us", "estimated"), reason: "n" },
+    bytes: q(null, "B", "estimated"),
+    ops: q(null, "ops", "estimated"),
+    hidden: false,
+  });
+
+  let tested = 0;
+  let bad = 0;
+  let usedLimit = 0;
+  for (let k = 0; k < 250; k++) {
+    const N = int(3, 7);
+    const ids = Array.from({ length: N }, (_, i) => "n" + i);
+    const g = new Set(ids.filter(() => rnd() < 0.45));
+    if (g.size < 1 || g.size > 3) continue;
+    const nodes = ids.map((id) => mkNode(id, g.has(id) ? "d0" : rnd() < 0.4 ? "d0" : "d1", g.has(id) ? "g" : "x" + id));
+    const edges: ExecutionModel["edges"] = [];
+    for (let i = 0; i < N; i++) {
+      for (let j = i + 1; j < N; j++) {
+        if (rnd() < 0.45) edges.push({ from: ids[i], to: ids[j], kind: "data", source: "p" });
+      }
+    }
+    const steps = Array.from({ length: int(1, 3) }, () => Object.fromEntries(ids.map((id) => [id, int(5, 100)])));
+    const T0 = steps.map((s) => ids.filter((i) => g.has(i)).reduce((a, i) => a + s[i], 0));
+    const L = Math.max(1, Math.floor(Math.min(...T0) * (0.2 + 0.7 * rnd())));
+    const m: ExecutionModel = {
+      format: "loom.discover.model.v1", project: "p", package: { name: "a", hash: "b" },
+      workload: { name: "w", chats: 1, promptLengths: [10], draftDepth: 1, sampling: "g" },
+      anchor: { stepTime: { ...q(1, "us"), runs: 1 }, tokensPerStep: { ...q(1, "tok/step"), runs: 1 } },
+      attribution: { profiledStepTime: q(1, "us"), overhead: { explained: q(0, "us"), unexplained: q(0, "us") } },
+      devices: [...new Set(nodes.map((n) => n.device))].map((id) => ({ id, kind: "gpu" as const, exclusive: true, capacities: {} })),
+      nodes, edges, residents: [], assumptions: [],
+    };
+    const csv = ["rows,accepted,text," + ids.join(","), ...steps.map((s, i) => `1,1,t${i},` + ids.map((x) => s[x]).join(","))].join("\n") + "\n";
+    let rep;
+    try {
+      rep = analyzeLimits(m, parseTable(csv), {
+        targets: [5],
+        groupLimits: [{ device: "d0", group: "g", bytes: L, rateBytesPerSec: 1e6, rateClass: "proven", source: "s" }],
+      });
+    } catch (e) {
+      if (!/refus|invalid|order/i.test((e as Error).message)) throw e;
+      continue;
+    }
+    const fam = rep.families.find((x) => x.group === "g");
+    if (!fam || fam.gainAtLimit == null) continue;
+    tested++;
+    const path = (t: Record<string, number>) => {
+      const end: Record<string, number> = {};
+      let ms = 0;
+      for (const id of ids) {
+        const st = Math.max(0, ...edges.filter((x) => x.to === id).map((x) => end[x.from]));
+        end[id] = st + t[id];
+        ms = Math.max(ms, end[id]);
+      }
+      return ms;
+    };
+    let now = 0;
+    let best = 0;
+    const G = ids.filter((i) => g.has(i));
+    const M = 24;
+    for (const s of steps) {
+      now += path(s);
+      let b = Infinity;
+      const go = (i: number, left: number, t: Record<string, number>) => {
+        if (i === G.length - 1) {
+          b = Math.min(b, path({ ...t, [G[i]]: (left / M) * L }));
+          return;
+        }
+        for (let x = 0; x <= left; x++) go(i + 1, left - x, { ...t, [G[i]]: (x / M) * L });
+      };
+      go(0, M, { ...s });
+      best += b;
+    }
+    const possible = now / best - 1;
+    if (fam.gainAtLimit < possible - 1e-6) bad++;
+    if (fam.gainAtLimit < fam.gainAtZero! - 1e-9) usedLimit++;
+  }
+  assert.ok(tested >= 120, `expected >= 120 tested random models, got ${tested}`);
+  assert.equal(bad, 0, `tool understated possible gain on ${bad}/${tested} random graphs`);
+  assert.ok(usedLimit > 0, "expected group limit to tighten at least one random model");
+});

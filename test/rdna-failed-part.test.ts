@@ -6,7 +6,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { JobStore } from "../lib/jobs.ts";
+import { rdnaDegradedCount } from "../lib/rdna/events.ts";
 import { noticeOnNegativeVerdict, noticeOnPackageQueued, recordPackageParts } from "../lib/rdna/failed-part.ts";
+import { setTrace } from "../lib/shared.ts";
+import { Trace } from "../lib/trace.ts";
 import { tmp } from "./helpers.ts";
 
 function makeWorkspace(mode: "off" | "shadow" = "shadow") {
@@ -153,4 +156,135 @@ test("R1 records alone supply package-parts and waiting-job provenance with dete
   const q = noticeOnPackageQueued(sd, { pkg: "pkg-seven-r1" });
   assert.equal(q.status, "failed-parts");
   assert.match(q.text!, /mc-rule: failed mc-solo-screen on 2026-01-15 \(workload: 8-chat, alone\)/);
+});
+
+const readTraceErrors = (sd: string) => {
+  const dir = path.join(sd, "trace");
+  if (!fs.existsSync(dir)) return [] as any[];
+  return fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).flatMap((f) =>
+    fs.readFileSync(path.join(dir, f), "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l)),
+  ).filter((e) => e.type === "failed_part_error");
+};
+
+const waitDone = async (store: JobStore, name: string) => {
+  for (let i = 0; i < 100 && store.status(name)?.state === "running"; i++) await new Promise((r) => setTimeout(r, 20));
+  return store.status(name)!;
+};
+
+test("error in notice (packages/ file, unreadable dir, or broken record) logs one line and never stops job or note", async () => {
+  // Case A: a regular file in place of packages/
+  const { ws, sd } = makeWorkspace("shadow");
+  fs.writeFileSync(path.join(sd, "packages"), "not-a-directory\n");
+  setTrace(new Trace(path.join(sd, "trace"), { session: "fp-err-a" }));
+  const { tools, shutdown } = await loadTools(ws);
+  const store = new JobStore(path.join(sd, "jobs"));
+  try {
+    const res = await tools.job_start.execute("je1", { name: "job-bad-pkgs", cmd: "echo RAN_FILE_PKGS", pkg: "bundle-bad" }, undefined, undefined, { cwd: ws });
+    assert.match(res.content[0].text, /started job-bad-pkgs/);
+    const st = await waitDone(store, "job-bad-pkgs");
+    assert.equal(st.state, "done");
+    assert.equal(st.exitCode, 0);
+    assert.match(store.tail("job-bad-pkgs", 300), /RAN_FILE_PKGS/);
+    assert.equal(rdnaDegradedCount(sd), 1);
+    assert.equal(readTraceErrors(sd).length, 1, "one error line logged on job_start");
+
+    const nRes = await tools.loom_note.execute("ne1", { kind: "lever", lever: "bad-part", outcome: "rejected", text: "-2.1% on screen-r1 vs +1.0% bar" }, undefined, undefined, { cwd: ws });
+    assert.match(nRes.content[0].text, /^recorded /);
+    assert.equal(readTraceErrors(sd).length, 2, "one error line logged on loom_note");
+  } finally {
+    setTrace(undefined);
+    await shutdown();
+  }
+
+  // Case B: unreadable packages/ directory (chmod 000)
+  if (process.getuid?.() !== 0) {
+    const { ws: ws2, sd: sd2 } = makeWorkspace("shadow");
+    const pdir = path.join(sd2, "packages");
+    fs.mkdirSync(pdir, { recursive: true });
+    fs.chmodSync(pdir, 0o000);
+    setTrace(new Trace(path.join(sd2, "trace"), { session: "fp-err-b" }));
+    const t2 = await loadTools(ws2);
+    const store2 = new JobStore(path.join(sd2, "jobs"));
+    try {
+      const res = await t2.tools.job_start.execute("je2", { name: "job-unr-pkgs", cmd: "echo RAN_UNREAD", pkg: "bundle-unr" }, undefined, undefined, { cwd: ws2 });
+      assert.match(res.content[0].text, /started job-unr-pkgs/);
+      const st = await waitDone(store2, "job-unr-pkgs");
+      assert.equal(st.state, "done");
+      assert.equal(st.exitCode, 0);
+      assert.match(store2.tail("job-unr-pkgs", 300), /RAN_UNREAD/);
+      assert.equal(rdnaDegradedCount(sd2), 1);
+      assert.equal(readTraceErrors(sd2).length, 1);
+    } finally {
+      fs.chmodSync(pdir, 0o755);
+      setTrace(undefined);
+      await t2.shutdown();
+    }
+  }
+
+  // Case C: broken concluded record (missing runs/ts) never stops job_start
+  const { ws: ws3, sd: sd3 } = makeWorkspace("shadow");
+  const evFile = path.join(sd3, "rdna-admission", "v1", "events.jsonl");
+  fs.mkdirSync(path.dirname(evFile), { recursive: true });
+  fs.writeFileSync(evFile, JSON.stringify({ version: 1, type: "concluded", noteId: "n-broken", lever: "part-x", outcome: "rejected" }) + "\n");
+  const t3 = await loadTools(ws3);
+  const store3 = new JobStore(path.join(sd3, "jobs"));
+  try {
+    const res = await t3.tools.job_start.execute("je3", { name: "job-broken-rec", cmd: "echo RAN_BROKEN", pkg: "bundle-x", parts: ["part-x"] }, undefined, undefined, { cwd: ws3 });
+    assert.match(res.content[0].text, /started job-broken-rec/);
+    const st = await waitDone(store3, "job-broken-rec");
+    assert.equal(st.state, "done");
+    assert.equal(st.exitCode, 0);
+  } finally {
+    await t3.shutdown();
+  }
+});
+
+test("only the latest verdict per part counts (r1 rejected -> r2 kept gives no notice; r1 kept -> r2 rejected gives notice)", async () => {
+  const { ws, sd } = makeWorkspace("shadow");
+  const { tools, shutdown } = await loadTools(ws);
+  try {
+    // Part A: r1 rejected, then r2 kept -> latest is positive -> no notice.
+    await tools.loom_note.execute("a1", { kind: "lever", lever: "part-rebound", outcome: "rejected", stage: "screen-r1", workload: "8-chat", text: "missed bar in r1" }, undefined, undefined, { cwd: ws });
+    await tools.loom_note.execute("a2", { kind: "lever", lever: "part-rebound", outcome: "kept", stage: "screen-r2", workload: "8-chat", text: "fixed and kept in r2" }, undefined, undefined, { cwd: ws });
+
+    // Part B: r1 kept, then r2 rejected -> latest is negative -> notice fires with r2.
+    await tools.loom_note.execute("b1", { kind: "lever", lever: "part-regressed", outcome: "kept", stage: "screen-r1", workload: "decode-1chat", text: "good in r1" }, undefined, undefined, { cwd: ws });
+    await tools.loom_note.execute("b2", { kind: "lever", lever: "part-regressed", outcome: "rejected", stage: "screen-r2", workload: "decode-1chat", text: "regressed in r2" }, undefined, undefined, { cwd: ws });
+
+    recordPackageParts(sd, "pkg-rebound", ["part-rebound"], "2026-01-15T10:00:00Z");
+    const ja = await tools.job_start.execute("ja", { name: "run-rebound", cmd: "echo OK", pkg: "pkg-rebound" }, undefined, undefined, { cwd: ws });
+    assert.doesNotMatch(ja.content[0].text, /Notice \(advisory\)/);
+    assert.equal(noticeOnPackageQueued(sd, { pkg: "pkg-rebound" }).status, "clean");
+
+    recordPackageParts(sd, "pkg-regressed", ["part-regressed"], "2026-01-15T10:00:00Z");
+    const jb = await tools.job_start.execute("jb", { name: "run-regressed", cmd: "echo OK", pkg: "pkg-regressed" }, undefined, undefined, { cwd: ws });
+    assert.match(jb.content[0].text, /Notice \(advisory\)/);
+    assert.match(jb.content[0].text, /part-regressed: failed screen-r2/);
+    assert.doesNotMatch(jb.content[0].text, /screen-r1/);
+  } finally {
+    await shutdown();
+  }
+
+  // Deterministic timestamp ordering (including Z vs .500Z) and double-rejection dedup:
+  const { sd: sd2 } = makeWorkspace("shadow");
+  const evFile = path.join(sd2, "rdna-admission", "v1", "events.jsonl");
+  fs.mkdirSync(path.dirname(evFile), { recursive: true });
+  const evs = [
+    { version: 1, eventId: "e1", ts: "2026-01-15T08:00:00Z", project: "p", type: "concluded", noteId: "n1", lever: "p-fixed", outcome: "rejected", stage: "s1", runs: [] },
+    { version: 1, eventId: "e2", ts: "2026-01-15T08:00:00.500Z", project: "p", type: "concluded", noteId: "n2", lever: "p-fixed", outcome: "kept", stage: "s2", runs: [] },
+    { version: 1, eventId: "e3", ts: "2026-01-15T08:00:00Z", project: "p", type: "concluded", noteId: "n3", lever: "p-broke", outcome: "kept", stage: "s1", runs: [] },
+    { version: 1, eventId: "e4", ts: "2026-01-15T08:00:00.500Z", project: "p", type: "concluded", noteId: "n4", lever: "p-broke", outcome: "rejected", stage: "s2", runs: [] },
+    { version: 1, eventId: "e5", ts: "2026-01-15T08:00:00Z", project: "p", type: "concluded", noteId: "n5", lever: "p-twice", outcome: "rejected", stage: "old-stage", runs: [] },
+    { version: 1, eventId: "e6", ts: "2026-01-15T09:00:00Z", project: "p", type: "concluded", noteId: "n6", lever: "p-twice", outcome: "rejected", stage: "new-stage", runs: [] },
+  ];
+  fs.writeFileSync(evFile, evs.map((e) => JSON.stringify(e)).join("\n") + "\n");
+
+  assert.equal(noticeOnPackageQueued(sd2, { pkg: "p1", parts: ["p-fixed"] }).status, "clean");
+  const qBroke = noticeOnPackageQueued(sd2, { pkg: "p2", parts: ["p-broke"] });
+  assert.equal(qBroke.status, "failed-parts");
+  assert.equal(qBroke.failedParts.length, 1);
+  assert.equal(qBroke.failedParts[0].test, "s2");
+  const qTwice = noticeOnPackageQueued(sd2, { pkg: "p3", parts: ["p-twice"] });
+  assert.equal(qTwice.failedParts.length, 1);
+  assert.equal(qTwice.failedParts[0].test, "new-stage");
 });

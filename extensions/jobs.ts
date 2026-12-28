@@ -8,7 +8,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
 import { isRdnaShadow, rdnaOnJobFinished, rdnaOnJobStart, rdnaOnJobStop } from "../lib/rdna/events.ts";
-import { noticeOnPackageQueued } from "../lib/rdna/failed-part.ts";
+import { guardFailedPart, noticeOnPackageQueued } from "../lib/rdna/failed-part.ts";
 import { MIN_DECIDE_TIMEOUT_S, rdnaDecideJob } from "../lib/rdna/decide.ts";
 import { roofBefore } from "../lib/rdna/roof.ts";
 import { idleMachines } from "../lib/runnerfair.ts";
@@ -214,8 +214,11 @@ export default function (piBase: ExtensionAPI) {
       const evCfg = p.box ? cfg : w.cfg;
       const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, track: w.track, stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: roofBefore(w.cfg, p.lever), pkg: p.pkg, parts: p.parts, workload: p.workload }) : undefined;
       if (rdnaRunId && typeof p.timeoutS === "number" && p.timeoutS >= MIN_DECIDE_TIMEOUT_S) rdnaDecideJob(w.cfg, evCfg.stateDir, { runId: rdnaRunId, cmd: p.cmd, cwd: w.cwd ?? ctx.cwd, timeoutS: p.timeoutS, lever: p.lever, box: p.box, device: p.device, locked });
-      const fpNotice = evCfg ? noticeOnPackageQueued(evCfg.stateDir, { pkg: p.pkg, parts: p.parts, cmd: p.cmd }, w.track && cfg ? { extraStateDirs: [w.cfg.stateDir, cfg.stateDir] } : {}) : undefined;
-      if (fpNotice?.text && evCfg) emitEvent(evCfg, "failed-part", fpNotice.text, { job: p.name, pkg: p.pkg, status: fpNotice.status });
+      const fpNotice = evCfg ? guardFailedPart(evCfg.stateDir, "queued", () => {
+        const n = noticeOnPackageQueued(evCfg.stateDir, { pkg: p.pkg, parts: p.parts, cmd: p.cmd }, w.track && cfg ? { extraStateDirs: [w.cfg.stateDir, cfg.stateDir] } : {});
+        if (n.text) emitEvent(evCfg, "failed-part", n.text, { job: p.name, pkg: p.pkg, status: n.status });
+        return n;
+      }) : undefined;
       const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, ...(rdnaRunId ? { env: { LOOM_RDNA_RUN_ID: rdnaRunId } } : {}), memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir, pkg: p.pkg, parts: p.parts });
       traceEmit("job_start", { name: p.name, cmd: p.cmd.slice(0, 300), pid: m.pid, gpu: !!p.gpu, box: p.box, ...(w.track ? { track: w.track } : {}) });
       // The local agent's requests are held for a GPU job on this machine only.

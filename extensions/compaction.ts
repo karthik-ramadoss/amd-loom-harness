@@ -37,7 +37,7 @@ import { budgetLeftMin, readState } from "../lib/state.ts";
 import { typicalTrialMinutes } from "../lib/submit.ts";
 import { withFeature } from "../lib/features.ts";
 import { emitConcluded } from "../lib/rdna/events.ts";
-import { noticeOnNegativeVerdict } from "../lib/rdna/failed-part.ts";
+import { guardFailedPart, noticeOnNegativeVerdict } from "../lib/rdna/failed-part.ts";
 
 const asList = (v: unknown): string[] => (v instanceof Set ? [...v] : Array.isArray(v) ? v : []).map(String);
 
@@ -187,10 +187,11 @@ export default function (piBase: ExtensionAPI) {
       const advice = lev ? lev.after(e) : [];
       if (note.kind === "lever" && note.outcome && note.outcome !== "open")
         emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, workload: note.workload, withParts: note.withParts, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}`, ...(t ? { extraStateDirs: [main.stateDir], track: t.name } : {}) });
-      if (note.kind === "lever" && note.outcome === "rejected" && note.lever) {
-        const fp = noticeOnNegativeVerdict(c.stateDir, String(note.lever), t ? { extraStateDirs: [main.stateDir] } : {});
-        if (fp.text) { advice.push(fp.text); emitEvent(c, "failed-part", fp.text, { part: note.lever, packages: fp.packages, waitingJobs: fp.waitingJobs }); }
-      }
+      if (note.kind === "lever" && note.outcome === "rejected" && note.lever)
+        guardFailedPart(c.stateDir, "verdict", () => {
+          const fp = noticeOnNegativeVerdict(c.stateDir, String(note.lever), t ? { extraStateDirs: [main.stateDir] } : {});
+          if (fp.text) { advice.push(fp.text); emitEvent(c, "failed-part", fp.text, { part: note.lever, packages: fp.packages, waitingJobs: fp.waitingJobs }); }
+        });
       traceEmit("note", { id: e.id, kind: params.kind, lever: params.lever, outcome: params.outcome, chars: (params.text ?? "").length, ...(t ? { track: t.name } : {}), ...(advice.length ? { advice: advice.length } : {}) });
       const counts = `${t ? `track ${t.name}: ` : ""}${into.notes().length} notes, ${into.levers().length} levers`;
       return { content: [{ type: "text", text: `recorded ${e.id} (${counts})${advice.length ? `\n${advice.join("\n")}` : ""}` }], details: { id: e.id } };

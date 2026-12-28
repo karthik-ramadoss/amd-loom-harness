@@ -1,8 +1,6 @@
-/**
- * Execution model format (`loom.discover.model.v1`), RFC-4180 CSV loader, and model checker.
- */
+/** Execution model format (`loom.discover.model.v1`), CSV loader, and model checker. */
 import * as fs from "node:fs";
-import { analyzeGraph, findUnorderedExclusive, replayCore } from "./replay.ts";
+import { analyzeGraph, checkExclusiveOrder, replayCore } from "./replay.ts";
 
 export const MODEL_FORMAT_VERSION = "loom.discover.model.v1" as const;
 export type EvidenceLevel = "measured" | "calibrated" | "estimated" | "assumed" | "proved";
@@ -15,15 +13,8 @@ export interface AnchorMetric extends Quantity { spread?: number | null; runs: n
 export interface TableColumnRef extends Meta { column: string; }
 export type TimeSpec = TableColumnRef | Quantity;
 export type FloorSpec = (TableColumnRef | Quantity) & { reason: string };
-export interface Device {
-  id: string; kind: DeviceKind; exclusive: boolean;
-  capacities: { memory?: { total: Quantity; used: Quantity; reserve: Quantity }; bandwidth?: { theoretical: Quantity; bestMeasured: Quantity }; power?: Quantity };
-}
-export interface ModelNode {
-  id: string; device: string; group: string; layer: number | null;
-  time: TimeSpec; floor: FloorSpec; bytes: Quantity; ops: Quantity; hidden: boolean;
-  launches?: string[]; assumptions?: string[];
-}
+export interface Device { id: string; kind: DeviceKind; exclusive: boolean; capacities: { memory?: { total: Quantity; used: Quantity; reserve: Quantity }; bandwidth?: { theoretical: Quantity; bestMeasured: Quantity }; power?: Quantity }; }
+export interface ModelNode { id: string; device: string; group: string; layer: number | null; time: TimeSpec; floor: FloorSpec; bytes: Quantity; ops: Quantity; hidden: boolean; launches?: string[]; assumptions?: string[]; }
 export interface ModelEdge { id?: string; from: string; to: string; kind: EdgeKind; source: string; profilerOnly?: boolean; }
 export interface Resident { id: string; device: string; bytes: Quantity; lifetime: string; protected: boolean; }
 export interface Assumption { id: string; text: string; level: EvidenceLevel; source: string; reopen: string; }
@@ -36,17 +27,11 @@ export interface ExecutionModel {
 }
 export interface StepTable { steps: number; rows: Float64Array; accepted: Float64Array; text: string[]; columns: Record<string, Float64Array>; }
 export interface CheckIssue { rule: string; message: string; path?: string; }
-export interface CheckResult {
-  ok: boolean; errors: CheckIssue[]; warnings: CheckIssue[];
-  stepUs?: { realMean: number; profiledMean: number }; unexplainedShare?: { node: number; overhead: number };
-}
-
-const LEVELS = new Set(["measured", "calibrated", "estimated", "assumed", "proved"]);
-const DEV_KINDS = new Set(["gpu", "link", "host", "disk"]), EDGE_KINDS = new Set(["data", "sync", "order"]);
+export interface CheckResult { ok: boolean; errors: CheckIssue[]; warnings: CheckIssue[]; stepUs?: { realMean: number; profiledMean: number }; overlapGap?: { us: number; share: number; pairs: number }; unexplainedShare?: { node: number; overhead: number }; }
+const LEVELS = new Set(["measured", "calibrated", "estimated", "assumed", "proved"]), DEV_KINDS = new Set(["gpu", "link", "host", "disk"]), EDGE_KINDS = new Set(["data", "sync", "order"]);
 const BYTES: Record<string, number> = { B: 1, KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12, KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, TiB: 1024 ** 4 };
 const UNITS: Record<UnitDim, Record<string, number>> = {
-  time: { ns: 1e-3, us: 1, ms: 1e3, s: 1e6 },
-  bytes: BYTES,
+  time: { ns: 1e-3, us: 1, ms: 1e3, s: 1e6 }, bytes: BYTES,
   bandwidth: Object.fromEntries(Object.entries(BYTES).map(([k, v]) => [`${k}/s`, v])),
   power: { mW: 1e-3, W: 1, kW: 1e3 },
   ops: { ops: 1, FLOP: 1, FLOPs: 1, KFLOP: 1e3, KFLOPs: 1e3, MFLOP: 1e6, MFLOPs: 1e6, GFLOP: 1e9, GFLOPs: 1e9, TFLOP: 1e12, TFLOPs: 1e12 },
@@ -111,8 +96,7 @@ export function checkModel(model: ExecutionModel, table: StepTable): CheckResult
     else if (typeof q.value !== "number" || !Number.isFinite(q.value) || (o.nonNeg !== false && q.value < 0)) ok = err("value", `invalid numeric value at ${p}`, p);
     return ok;
   };
-  const uniq = <T>(m: Map<string, T>, id: unknown, v: T, rule: string) =>
-    !nonEmpty(id) || m.has(id) ? err(rule, `invalid or duplicate ${rule} id "${String(id)}"`) : (m.set(id, v), true);
+  const uniq = <T>(m: Map<string, T>, id: unknown, v: T, rule: string) => !nonEmpty(id) || m.has(id) ? err(rule, `invalid or duplicate ${rule} id "${String(id)}"`) : (m.set(id, v), true);
 
   if (model.format !== MODEL_FORMAT_VERSION) err("format", `expected "${MODEL_FORMAT_VERSION}", got "${(model as any).format}"`);
   if (!nonEmpty(model.project) || !nonEmpty(model.package?.name) || !nonEmpty(model.package?.hash) || !nonEmpty(model.workload?.name)) err("schema", "project, package.{name,hash}, and workload.name are required");
@@ -124,10 +108,8 @@ export function checkModel(model: ExecutionModel, table: StepTable): CheckResult
   const attr = model.attribution, resUs = attr?.resolutionUs ?? 0;
   const profOk = chk(attr?.profiledStepTime, "time", "attribution.profiledStepTime", { nonNull: true });
   if (attr?.unprofiledStepTime !== undefined) chk(attr.unprofiledStepTime, "time", "attribution.unprofiledStepTime", { nonNull: true });
-  const expOk = chk(attr?.overhead?.explained, "time", "attribution.overhead.explained", { nonNull: true, nonNeg: false });
-  const unexpOk = chk(attr?.overhead?.unexplained, "time", "attribution.overhead.unexplained", { nonNull: true, nonNeg: false });
+  const expOk = chk(attr?.overhead?.explained, "time", "attribution.overhead.explained", { nonNull: true, nonNeg: false }), unexpOk = chk(attr?.overhead?.unexplained, "time", "attribution.overhead.unexplained", { nonNull: true, nonNeg: false });
   if (typeof resUs !== "number" || !Number.isFinite(resUs) || resUs < 0) err("schema", "attribution.resolutionUs must be >= 0");
-
   const devs = new Map<string, Device>(), assumps = new Map<string, Assumption>(), resMap = new Map<string, Resident>();
   for (const d of model.devices ?? []) {
     uniq(devs, d.id, d, "device");
@@ -184,17 +166,23 @@ export function checkModel(model: ExecutionModel, table: StepTable): CheckResult
     if (!nonEmpty(e.source)) err("source", `edge ${e.from}->${e.to} missing source`);
     if (e.profilerOnly && e.kind !== "order") err("profilerOnly", `profilerOnly on ${e.from}->${e.to} is only allowed on order edges`);
   }
-  let stepUs: CheckResult["stepUs"], unexplainedShare: CheckResult["unexplainedShare"];
+  let stepUs: CheckResult["stepUs"], overlapGap: CheckResult["overlapGap"], unexplainedShare: CheckResult["unexplainedShare"];
   if (edgesOk && nodeMap.size === (model.nodes?.length ?? 0)) {
     const allEdges = model.edges ?? [], realEdges = allEdges.filter((e) => !e.profilerOnly), gAll = analyzeGraph(model.nodes, allEdges);
     if (!gAll.order) err("cycle", "graph contains a cycle");
     else {
       const gReal = allEdges.length === realEdges.length ? gAll : analyzeGraph(model.nodes, realEdges);
-      for (const u of findUnorderedExclusive(model.devices, model.nodes, gReal)) err("exclusive-order", `exclusive device "${u.device}" has unordered nodes "${u.a}" and "${u.b}"`);
+      const ex = checkExclusiveOrder(model.devices, model.nodes, gReal, gAll);
+      for (const u of ex.errors) err("exclusive-order", `exclusive device "${u.device}" has unordered nodes "${u.a}" and "${u.b}"`);
       if (timeOkAll && table?.steps > 0 && profOk) {
         const profUs = toUnit(attr.profiledStepTime, "time"), profRun = replayCore(model, table, allEdges, undefined, false, gAll);
         const realRun = allEdges.length === realEdges.length ? profRun : replayCore(model, table, realEdges, undefined, false, gReal);
         stepUs = { realMean: realRun.stepUs.mean, profiledMean: profRun.stepUs.mean };
+        if (ex.overlaps.length) {
+          const us = Math.max(0, profRun.stepUs.mean - realRun.stepUs.mean), share = profRun.stepUs.mean > 0 ? us / profRun.stepUs.mean : 0;
+          overlapGap = { us, share, pairs: ex.overlaps.length };
+          warnings.push({ rule: "exclusive-overlap", message: `exclusive-device hidden overlap (${ex.overlaps.length} pair(s)): ${us.toFixed(2)} us/step (${(share * 100).toFixed(2)}%) unknown cost; step in [${realRun.stepUs.mean.toFixed(2)}, ${profRun.stepUs.mean.toFixed(2)}] us` });
+        }
         const diffPct = profUs > 0 ? Math.abs(profRun.stepUs.mean - profUs) / profUs : (profRun.stepUs.mean === 0 ? 0 : 1);
         if (diffPct > 0.01) err("sum-mismatch", `profiled replay mean (${profRun.stepUs.mean.toFixed(2)} us) differs from profiledStepTime (${profUs.toFixed(2)} us) by ${(diffPct * 100).toFixed(2)}% (> 1%)`);
         const baseRef = attr.unprofiledStepTime ?? model.anchor.stepTime;
@@ -202,7 +190,7 @@ export function checkModel(model: ExecutionModel, table: StepTable): CheckResult
           const sumUs = toUnit(baseRef, "time") + toUnit(attr.overhead.explained, "time") + toUnit(attr.overhead.unexplained, "time");
           if (Math.abs(sumUs - profUs) / profUs > 0.01) err("attribution-sum", `unprofiled + explained + unexplained (${sumUs.toFixed(2)} us) differs from profiledStepTime (${profUs.toFixed(2)} us) by > 1%`);
         }
-        for (const n of model.nodes) if (realRun.nodes[n.id].criticalSteps > 0) {
+        for (const n of model.nodes) if (realRun.nodes[n.id].criticalSteps > 0 || profRun.nodes[n.id].criticalSteps > 0) {
           const bad = [...(["time", "floor", "bytes", "ops"] as const).filter((k) => n[k].level === "assumed"), ...(n.assumptions ?? []).filter((id) => assumps.get(id)?.level === "assumed")];
           if (bad.length) warnings.push({ rule: "assumed-critical", message: `critical-path node "${n.id}" uses assumed ${bad.join(", ")}` });
         }
@@ -213,5 +201,5 @@ export function checkModel(model: ExecutionModel, table: StepTable): CheckResult
       }
     }
   }
-  return { ok: errors.length === 0, errors, warnings, stepUs, unexplainedShare };
+  return { ok: errors.length === 0, errors, warnings, stepUs, overlapGap, unexplainedShare };
 }

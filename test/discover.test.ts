@@ -324,6 +324,60 @@ test("2. checker refuses each broken rule on its own small file, and emits warni
   const rProfReplay = replay(mProf, parseTable(baseCsv));
   assert.equal(rProfReplay.stepUs.mean, 110);
   assert.equal(rProfReplay.profiledStepUs.mean, 160);
+  assert.equal(rProfReplay.stepRangeUs.gapUs, 50);
+
+  // Hidden overlap on one exclusive device (ANSWER_1A_2.md):
+  // 1) Allowed if at least one is hidden:true and ordered by profilerOnly edge(s); warning reports overlap us & %; replay reports range & gapNodes
+  const mHid = baseModel();
+  mHid.anchor.stepTime = { ...q(100, "us", "measured", "bench"), spread: 1, runs: 3 };
+  mHid.attribution.unprofiledStepTime = q(100, "us", "measured", "same-prompts");
+  mHid.attribution.profiledStepTime = q(120, "us", "measured", "profile-run");
+  mHid.attribution.overhead.explained = q(20, "us", "measured", "profiler-serial");
+  mHid.nodes = [
+    { id: "main0", device: "dev0", group: "main", layer: 0, time: { column: "arm_a", unit: "us", level: "measured", source: "trace" }, floor: { ...q(50, "us", "proved", "roof"), reason: "bw" }, bytes: q(10, "MiB", "proved", "ir"), ops: q(1, "GFLOP", "proved", "ir"), hidden: false, launches: ["L0"] },
+    { id: "side0", device: "dev0", group: "side", layer: 0, time: q(20, "us", "measured", "trace"), floor: { ...q(10, "us", "proved", "roof"), reason: "bw" }, bytes: q(2, "MiB", "proved", "ir"), ops: q(1, "GFLOP", "proved", "ir"), hidden: true, launches: ["L1"] },
+    { id: "main1", device: "dev1", group: "main", layer: 0, time: { column: "arm_b", unit: "us", level: "measured", source: "trace" }, floor: { ...q(30, "us", "proved", "roof"), reason: "bw" }, bytes: q(10, "MiB", "proved", "ir"), ops: q(1, "GFLOP", "proved", "ir"), hidden: false, launches: ["L2"] },
+    { id: "side1", device: "dev1", group: "side", layer: 0, time: q(10, "us", "measured", "trace"), floor: { ...q(5, "us", "proved", "roof"), reason: "bw" }, bytes: q(1, "MiB", "proved", "ir"), ops: q(1, "GFLOP", "proved", "ir"), hidden: true, launches: ["L3"] },
+  ];
+  mHid.edges = [
+    { from: "main0", to: "side0", kind: "order", source: "profiler", profilerOnly: true },
+    { from: "main1", to: "side1", kind: "order", source: "profiler", profilerOnly: true },
+  ];
+  const tHid = parseTable("rows,accepted,text,arm_a,arm_b\n1,2,s0,100,60\n1,2,s1,100,60\n");
+  const rHidChk = checkModel(mHid, tHid);
+  assert.equal(rHidChk.ok, true, `hidden+profilerOnly overlap should pass: ${JSON.stringify(rHidChk.errors)}`);
+  assert.ok(rHidChk.warnings.some((w) => w.rule === "exclusive-overlap" && /20\.00 us/.test(w.message)));
+  assert.equal(rHidChk.overlapGap?.us, 20);
+  const rHidRep = replay(mHid, tHid);
+  assert.equal(rHidRep.stepRangeUs.lo, 100);
+  assert.equal(rHidRep.stepRangeUs.hi, 120);
+  assert.equal(rHidRep.stepRangeUs.gapUs, 20);
+  assert.deepEqual(rHidRep.gapNodes.map((g) => [g.id, g.meanDeltaUs]), [["side0", 20]]);
+
+  // 2) Hidden node WITHOUT profilerOnly edge -> still refused
+  const mHidNoEdge = structuredClone(mHid);
+  mHidNoEdge.edges = [{ from: "main1", to: "side1", kind: "order", source: "profiler", profilerOnly: true }];
+  assert.equal(checkModel(mHidNoEdge, tHid).ok, false);
+
+  // 3) Two hidden:false nodes ordered only by profilerOnly -> still refused
+  const mNonHidProf = structuredClone(mHid);
+  mNonHidProf.nodes[1].hidden = false;
+  assert.equal(checkModel(mNonHidProf, tHid).ok, false);
+
+  // 4) Non-consecutive hidden:false nodes (A -> H -> B via profilerOnly, no real A -> B) -> still refused!
+  const mBridge = structuredClone(mHid);
+  mBridge.nodes.push({ id: "main0_b", device: "dev0", group: "main", layer: 0, time: q(10, "us", "measured", "trace"), floor: { ...q(5, "us", "proved", "roof"), reason: "bw" }, bytes: q(1, "MiB", "proved", "ir"), ops: q(1, "GFLOP", "proved", "ir"), hidden: false, launches: ["L4"] });
+  mBridge.edges.push({ from: "side0", to: "main0_b", kind: "order", source: "profiler", profilerOnly: true });
+  mBridge.attribution.profiledStepTime = q(130, "us", "measured", "profile-run");
+  mBridge.attribution.overhead.explained = q(30, "us", "measured", "profiler-serial");
+  assert.equal(checkModel(mBridge, tHid).ok, false);
+  // Adding the real edge main0 -> main0_b makes it valid
+  mBridge.edges.push({ from: "main0", to: "main0_b", kind: "order", source: "stream" });
+  assert.equal(checkModel(mBridge, tHid).ok, true);
+
+  // 5) Dropping a cross-device order edge on a model with hidden overlap works without allowOverlap
+  mBridge.edges.push({ id: "xdev", from: "main0_b", to: "main1", kind: "order", source: "launch" });
+  assert.equal(replay(mBridge, tHid, { dropEdges: ["xdev"] }).optimistic, false);
 });
 
 test("3. dropping an order edge shortens the step; dropping a data or sync edge is refused", () => {

@@ -112,7 +112,7 @@ export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>,
   const activeConditions: ActiveCond[] = [], condStatus = new Map<string, ActiveCond["status"]>(), blocked = new Set<string>();
   for (const c of chosen) for (const cd of c.conditions ?? []) {
     const st: ActiveCond["status"] = without.has(cd.id) ? "active" : cd.violatedBy?.some((v) => selected.has(v)) ? "violated" : cd.unmetByDefault && !enabledConds.has(cd.id) && !cd.satisfiedBy?.some((v) => selected.has(v)) ? "unmet" : "active";
-    condStatus.set(`${c.id}\0${cd.id}`, st); activeConditions.push({ change: c.id, id: cd.id, text: cd.text, class: cd.class, status: st });
+    condStatus.set(`${c.id}\0${cd.id}`, st); activeConditions.push({ change: c.id, id: cd.id, text: cd.text, class: cd.class ?? "unknown", status: st });
     if (st === "violated") blocked.add(c.id);
   }
   const effOk = (c: Change, e: Effect, val: number) =>

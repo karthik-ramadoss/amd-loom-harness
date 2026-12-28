@@ -6,7 +6,6 @@ import { type MissingReport, computeMissing } from "./missing.ts";
 import { type ExecutionModel, type Quantity, type StepTable, isColumnRef, unitScale } from "./model.ts";
 import { type EdgeRef, replay } from "./replay.ts";
 import { boundShared } from "./share.ts";
-
 export { MISSING_FORMAT_VERSION, type MissingForSet, type MissingPartLeverage, type MissingReport, formatSearchReport } from "./missing.ts";
 export type TargetVerdict = "excluded" | "unlikely" | "not found" | "possible in the model" | "unknown";
 export interface PruneCertificate { node: { used: string[]; excluded: string[]; open: string[] }; class: EvidenceClass; scope: EvidenceScope; boundGainPct: number; todayNs: number; boundNs: number; targetNs: number; reason: string; assumptions: CertAssumption[]; }
@@ -20,10 +19,8 @@ export interface TargetSearchResult { targetPct: number; verdict: TargetVerdict;
 export interface WithoutDiff { dropped: string[]; byTarget: Record<number, { reopened: boolean; beforeVerdict: TargetVerdict; afterVerdict: TargetVerdict; addedSets: string[][]; removedSets: string[][] }>; }
 export interface SearchOptions { targets?: number[]; without?: string[]; maxNodes?: number; groupLimits?: GroupLimitSpec[]; recordingPath?: string; recordingSha256?: string; }
 export interface SearchReport { project: string; steps: number; workload: Workload; workloadMismatch: string[]; baseStepMs: number; baseTokensPerSec: number; targets: Record<number, TargetSearchResult>; changes: ChangeSummary[]; withoutDiff?: WithoutDiff; }
-
 const nameMatch = (a: string, b: string) => a === "*" || b === "*" || a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
 const breaksKind = (c: Change, kind: CertAssumption["kind"], on: string[]) => (c.breaks ?? []).some((b) => b.kind === kind && b.on.some((x) => on.some((y) => nameMatch(x, y))));
-
 function closeNode(U: Set<string>, X: Set<string>, O: Set<string>, byId: Map<string, Change>): boolean {
   for (let ch = true; ch; ) {
     ch = false;
@@ -37,13 +34,16 @@ function closeNode(U: Set<string>, X: Set<string>, O: Set<string>, byId: Map<str
   return true;
 }
 function boundUsable(b: BoundSpec | undefined, ownerId: string, uoList: Change[], cands: Map<string, ReturnType<typeof toCandidate>>, allParts: string[], without: Set<string>, contradicted: boolean): { ok: boolean; cls: EvidenceClass; assumps: CertAssumption[] } {
-  if (!b || contradicted || !mayPrune(b.class)) return { ok: false, cls: "unknown", assumps: [] };
-  const assumps: CertAssumption[] = (b.assumptions ?? []).map((a) => ({ id: a.id, kind: a.kind, on: a.on, class: a.class ?? b.class, source: a.source ?? b.source }));
-  for (const a of assumps) {
-    if (without.has(a.id) || without.has(a.kind)) return { ok: false, cls: "unknown", assumps: [] };
-    for (const x of uoList) if (breaksKind(x, a.kind, a.on) || ((a.kind !== "time-kept" || x.id !== ownerId) && escapes({ class: b.class, assumptions: [a], family: { parts: allParts } }, cands.get(x.id)!).status !== "applies")) return { ok: false, cls: "unknown", assumps: [] };
+  if (!b || contradicted || !b.class || !mayPrune(b.class)) return { ok: false, cls: "unknown", assumps: [] };
+  let cls: EvidenceClass = b.class; const assumps: CertAssumption[] = [];
+  for (const a of b.assumptions ?? []) {
+    if (!a.class || !mayPrune(a.class) || without.has(a.id) || without.has(a.kind)) return { ok: false, cls: "unknown", assumps: [] };
+    if (a.class === "conditional") cls = "conditional";
+    const ca: CertAssumption = { id: a.id, kind: a.kind, on: a.on, class: a.class, source: a.source ?? b.source };
+    for (const x of uoList) if (breaksKind(x, ca.kind, ca.on) || ((ca.kind !== "time-kept" || x.id !== ownerId) && escapes({ class: cls, assumptions: [ca], family: { parts: allParts } }, cands.get(x.id)!).status !== "applies")) return { ok: false, cls: "unknown", assumps: [] };
+    assumps.push(ca);
   }
-  return { ok: true, cls: b.class, assumps };
+  return { ok: true, cls, assumps };
 }
 
 function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<string>, O0: Set<string>, targetPct: number, without: Set<string>, byId: Map<string, Change>, cands: Map<string, ReturnType<typeof toCandidate>>, allParts: string[], badFams: Set<string>, badBounds: Set<string>): { prune: boolean; boundGainPct: number; cls: EvidenceClass; cert?: PruneCertificate } {
@@ -57,16 +57,19 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
   const whenPoss = (w?: Effect["when"]) => (!w?.allOf || w.allOf.every((id) => U.has(id) || O.has(id))) && (!w?.noneOf || w.noneOf.every((id) => !U.has(id)));
   const whenGuar = (w?: Effect["when"]) => (!w?.allOf || w.allOf.every((id) => U.has(id))) && (!w?.noneOf || w.noneOf.every((id) => !U.has(id) && !O.has(id)));
   const enabledPoss = new Set<string>([...without, ...uoList.flatMap((c) => c.enablesConditions ?? [])]);
-  const condPoss = (c: Change, e: Effect) => !(c.conditions ?? []).some((cd) => !without.has(cd.id) && cd.violatedBy?.some((v) => U.has(v))) && (!e.requiresCondition || enabledPoss.has(e.requiresCondition) || !(c.conditions?.find((x) => x.id === e.requiresCondition) && !c.conditions.find((x) => x.id === e.requiresCondition)!.satisfiedBy?.some((v) => U.has(v) || O.has(v))));
-
-  // Memory relaxation (Rule 6a-6b)
+  const condBlock = (c: Change, e: Effect): EvidenceClass | null => {
+    for (const cd of c.conditions ?? []) if (cd.class && mayPrune(cd.class) && !without.has(cd.id) && cd.violatedBy?.some((v) => U.has(v))) return cd.class;
+    const cd = e.requiresCondition && !enabledPoss.has(e.requiresCondition) ? c.conditions?.find((x) => x.id === e.requiresCondition) : undefined;
+    return cd && cd.unmetByDefault && cd.class && mayPrune(cd.class) && !without.has(cd.id) && !cd.satisfiedBy?.some((v) => U.has(v) || O.has(v)) ? cd.class : null;
+  };
   for (const [dev, free0] of Object.entries(ctx.baseFreeBytes)) {
     let minCost = 0, maxFreed = 0, memUnb = false; const mCls: Array<{ class: EvidenceClass; reason: string }> = [], mAss: CertAssumption[] = [];
     for (const c of uList) for (const e of c.effects) if (e.kind === "memory" && e.target === dev && whenGuar(e.when) && e.atLeastCost) {
       const bu = useB(e.atLeastCost, c.id, `${c.id}.${e.target}`);
       if (bu.ok) { minCost += e.atLeastCost.value * effScale("memory", e.atLeastCost.unit); mCls.push({ class: bu.cls, reason: `memCost ${c.id}` }); mAss.push(...bu.assumps); }
     }
-    for (const c of uoList) for (const e of c.effects) if (e.kind === "memory" && e.target === dev && whenPoss(e.when) && condPoss(c, e) && (forecastVal(e, "hi") > 0 || e.atMost)) {
+    for (const c of uoList) for (const e of c.effects) if (e.kind === "memory" && e.target === dev && whenPoss(e.when) && (forecastVal(e, "hi") > 0 || e.atMost)) {
+      const cb = condBlock(c, e); if (cb) { mCls.push({ class: cb, reason: `cond ${c.id}` }); continue; }
       const bu = useB(e.atMost, c.id, `${c.id}.${e.target}`);
       if (!bu.ok) memUnb = true; else { maxFreed += e.atMost!.value * effScale("memory", e.atMost!.unit); mCls.push({ class: bu.cls, reason: `memFree ${c.id}` }); mAss.push(...bu.assumps); }
     }
@@ -75,11 +78,10 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
       if (cl.mayPrune) return { prune: true, boundGainPct: -Infinity, cls: cl.class, cert: mkCert(cl.class, Infinity, -Infinity, `memory deficit on ${dev}: need ${Math.round(-(free0 - minCost + maxFreed))} B`, mAss) };
     }
   }
-
-  // Shared-resource bounds (k = 0 ONLY!) + per-node relaxed times (Rules 2.1-2.2)
   const clsIn: Array<{ class: EvidenceClass; reason: string }> = [], assumps: CertAssumption[] = [];
   const benByNode = new Map<string, Map<string, Effect[]>>(), bytesByNode = new Map<string, Map<string, Effect[]>>();
-  for (const c of uoList) for (const e of c.effects) if (whenPoss(e.when) && condPoss(c, e) && (e.kind === "time" || e.kind === "bytes") && (forecastVal(e, "hi") > 0 || e.atMost)) {
+  for (const c of uoList) for (const e of c.effects) if (whenPoss(e.when) && (e.kind === "time" || e.kind === "bytes") && (forecastVal(e, "hi") > 0 || e.atMost)) {
+    const cb = condBlock(c, e); if (cb) { clsIn.push({ class: cb, reason: `cond ${c.id}` }); continue; }
     const dest = e.kind === "time" ? benByNode : bytesByNode;
     for (const nid of resolveTargets(ctx, e.target)) { const m = dest.get(nid) ?? dest.set(nid, new Map()).get(nid)!; (m.get(c.id) ?? m.set(c.id, []).get(c.id)!).push(e); }
   }
@@ -93,7 +95,7 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
     const ni = ctx.nodeIdx.get(n.id)!, bm = benByNode.get(n.id), activeIds = bm ? [...bm.keys()] : [];
     const bf = sh.busFloors[n.id], disp = sh.dispFloorUs[n.id] ?? 0;
     if (disp > 0 && sh.dispFloorClass[n.id]) clsIn.push({ class: sh.dispFloorClass[n.id], reason: `disp ${n.id}` });
-    const readsBroken = without.has("reads") || without.has("rate") || badFams.has(`${n.device}\0${n.group}`) || uoList.some((c) => breaksKind(c, "reads", [n.id, n.group]) || breaksKind(c, "rate", [n.device]));
+    const readsBroken = without.has("reads") || without.has("rate") || badFams.has(`${n.device}\0${n.group}`) || uoList.some((c) => breaksKind(c, "reads", [n.id, n.group]) || breaksKind(c, "rate", [n.device]) || (c.uses ?? []).some((u) => u.node === n.id && u.amount < 0));
     const timeBroken = without.has("time-kept") || uoList.some((c) => breaksKind(c, "time-kept", [n.id, n.group]) || breaksKind(c, "overlap-free", [n.id, n.group, n.device]));
     let floorScale = 1, hasFloor = false, fCol: Float64Array | null = null, fVal = 0, fUnit = 1;
     if (!readsBroken && (isColumnRef(n.floor) || n.floor.value !== null)) {
@@ -107,36 +109,41 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
       if (hasFloor) { fUnit = unitScale("time", n.floor.unit) ?? 1; fCol = isColumnRef(n.floor) ? ctx.table.columns[n.floor.column] : null; fVal = isColumnRef(n.floor) ? 0 : (n.floor as Quantity).value! * fUnit; clsIn.push({ class: fc, reason: `floor ${n.id}` }); }
     }
     let mode: "kept" | "single" | "joint" | "floor" = "floor", maxSaveUs = 0, guarCostUs = 0;
-    if (activeIds.length === 0 && !timeBroken) {
+    if (!bf?.forced && activeIds.length === 0 && !timeBroken) {
       mode = "kept"; clsIn.push({ class: "conditional", reason: `time-kept ${n.id}` });
       for (const c of uList) for (const e of c.effects) {
         if (e.kind !== "time" || !e.atLeastCost || !whenGuar(e.when) || e.where) continue;
         const tgts = resolveTargets(ctx, e.target); if (tgts.length !== 1 || tgts[0] !== n.id) continue;
         const bu = useB(e.atLeastCost, c.id, `${c.id}.${e.target}`); if (bu.ok) { guarCostUs += e.atLeastCost.value * effScale("time", e.atLeastCost.unit); clsIn.push({ class: bu.cls, reason: `cost ${c.id}` }); assumps.push(...bu.assumps); }
       }
-    } else if (activeIds.length === 1 && !timeBroken) {
+    } else if (!bf?.forced && activeIds.length === 1 && !timeBroken) {
       let ok = true, sum = 0;
       for (const e of bm!.get(activeIds[0])!) { const bu = useB(e.atMost, activeIds[0], `${activeIds[0]}.${e.target}`); if (!bu.ok) ok = false; else { sum += e.atMost!.value * effScale("time", e.atMost!.unit); clsIn.push({ class: bu.cls, reason: `atMost ${activeIds[0]}` }); assumps.push(...bu.assumps); } }
       if (ok) { mode = "single"; maxSaveUs = sum; clsIn.push({ class: "conditional", reason: `time-kept ${n.id}` }); }
-    } else if (activeIds.length >= 2 && !timeBroken) {
+    } else if (!bf?.forced && activeIds.length >= 2 && !timeBroken) {
       const jl = (file.jointLimits ?? []).find((j) => j.kind === "time" && resolveTargets(ctx, j.target).includes(n.id) && activeIds.every((id) => j.changes.includes(id)));
       const bu = jl ? useB(jl.atMost, "") : { ok: false, cls: "unknown" as EvidenceClass, assumps: [] };
       if (jl && bu.ok) { mode = "joint"; maxSaveUs = jl.atMost.value * effScale("time", jl.atMost.unit); clsIn.push({ class: bu.cls, reason: `joint ${n.id}` }); assumps.push(...bu.assumps); }
     }
-    const arr = new Array<number>(S); if (bf) clsIn.push({ class: bf.cls, reason: `bus ${n.id}` });
+    const arr = new Array<number>(S); let useBA = false, useBB = false;
     for (let s = 0; s < S; s++) {
       const base = ctx.baseDurs[ni][s], l2a = hasFloor ? (fCol ? fCol[s] * fUnit : fVal) * floorScale : 0;
       let t = mode === "kept" ? base + guarCostUs : mode === "single" || mode === "joint" ? Math.max(l2a, base - maxSaveUs) : l2a;
-      if (bf) { const bLb = base === 0 && bf.B === 0 ? 0 : Math.max(bf.A !== null ? bf.A : bf.useBaseA ? base : 0, bf.B); t = bf.forced ? Math.max(l2a, bLb) : Math.min(t, Math.max(l2a, bLb)); }
+      if (bf) {
+        const aLb = bf.A !== null && bf.useBaseA ? Math.min(bf.A, base) : bf.A !== null ? bf.A : bf.useBaseA ? base : 0, bLb = base === 0 && bf.B === 0 ? 0 : Math.max(aLb, bf.B);
+        if (bLb > l2a) { if (bf.B > aLb || (bf.B === aLb && bf.bCls === "proven")) useBB = true; else useBA = true; }
+        t = bf.forced ? Math.max(l2a, bLb) : Math.min(t, Math.max(l2a, bLb));
+      }
       arr[s] = Math.max(0, t + disp);
     }
+    if (useBA && bf?.aCls) clsIn.push({ class: bf.aCls, reason: `busA ${n.id}` }); if (useBB && bf?.bCls) clsIn.push({ class: bf.bCls, reason: `busB ${n.id}` });
     nodeTimes[n.id] = arr;
   }
   if (without.has("tokens-kept") || uoList.some((c) => breaksKind(c, "tokens-kept", ["*"]))) return { prune: false, boundGainPct: Infinity, cls: "unknown" };
   const stepCh = new Map<string, Effect[]>(), minShare = new Float64Array(S).fill(1);
   const shOf = (b: BoundSpec, s: number) => isShareUnit(b.unit) ? b.value : ctx.table.accepted[s] / (ctx.table.accepted[s] + b.value * effScale("steps", b.unit));
-  for (const c of uoList) for (const e of c.effects) if (e.kind === "steps" && whenPoss(e.when) && condPoss(c, e)) {
-    const v = forecastVal(e, "hi"); if ((isShareUnit(e.forecast.unit) ? v < 1 : v > 0) || e.atMost) (stepCh.get(c.id) ?? stepCh.set(c.id, []).get(c.id)!).push(e);
+  for (const c of uoList) for (const e of c.effects) if (e.kind === "steps" && whenPoss(e.when)) {
+    const v = forecastVal(e, "hi"); if ((isShareUnit(e.forecast.unit) ? v < 1 : v > 0) || e.atMost) { const cb = condBlock(c, e); if (cb) clsIn.push({ class: cb, reason: `cond ${c.id}` }); else (stepCh.get(c.id) ?? stepCh.set(c.id, []).get(c.id)!).push(e); }
   }
   if (stepCh.size === 1) {
     const [cid, effs] = [...stepCh.entries()][0];
@@ -158,7 +165,6 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
   const cl = classify(clsIn.length ? clsIn : [{ class: "conditional", reason: "recording" }]);
   return (cl.mayPrune && boundNs > targetNs) ? { prune: true, boundGainPct, cls: cl.class, cert: mkCert(cl.class, boundNs, boundGainPct, `certified bound +${boundGainPct.toFixed(2)}% < +${targetPct}%`, assumps) } : { prune: false, boundGainPct, cls: cl.class };
 }
-
 function evalEntry(ctx: ModelCtx, file: ChangesFile, ids: string[], without: Set<string>): MinimalSetEntry {
   const sel = new Set(ids), lo = evalSet(ctx, file, sel, "lo", { without }), mid = evalSet(ctx, file, sel, "mid", { without }), hi = evalSet(ctx, file, sel, "hi", { without });
   const sensitivity = ids.map((id) => { const eL = evalSet(ctx, file, sel, "mid", { without, overridesQ: { [id]: "lo" } }), eH = evalSet(ctx, file, sel, "mid", { without, overridesQ: { [id]: "hi" } }); return { id, loGainPct: eL.gainPct, hiGainPct: eH.gainPct, swingPct: Math.abs(eH.gainPct - eL.gainPct) }; }).sort((a, b) => b.swingPct - a.swingPct || a.id.localeCompare(b.id));
@@ -170,14 +176,12 @@ function fallbackSets(ctx: ModelCtx, file: ChangesFile, mand: Set<string>, byId:
   add(mand); for (const c of file.changes) add(new Set([...mand, c.id]));
   return cands.sort((a, b) => b.gainPct - a.gainPct || a.ids.length - b.ids.length).slice(0, 3).map((x) => x.ids);
 }
-
 function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: Set<string>, maxNodes: number, badFams: Set<string>, badBounds: Set<string>, famCerts: Record<number, Array<{ class: EvidenceClass; assumptions: CertAssumption[] }>>) {
   const byId = new Map(file.changes.map((c) => [c.id, c])), cands = new Map(file.changes.map((c) => [c.id, toCandidate(c)]));
   const allParts = [...new Set([...ctx.model.nodes.flatMap((n) => [n.id, n.group, n.device]), ...ctx.model.devices.map((d) => d.id)])];
   const mand = new Set(file.changes.filter((c) => !c.optional).map((c) => c.id)), opt = file.changes.filter((c) => c.optional).map((c) => c.id);
   const hiScore = new Map(file.changes.map((c) => [c.id, c.effects.reduce((s, e) => s + (e.kind === "time" ? Math.max(0, forecastVal(e, "hi")) : e.kind === "steps" ? 50 : 0), 0)]));
   const allFeas = new Map<string, { ids: string[]; gainPct: number }>(), targetRes: Record<number, TargetSearchResult> = {}, hitByTarget = new Map<number, string[][]>();
-
   for (const targetPct of targets) {
     const U0 = new Set(mand), X0 = new Set<string>(), O0 = new Set(opt), okRoot = closeNode(U0, X0, O0, byId);
     const totalLeaves = Math.pow(2, O0.size), certs: PruneCertificate[] = [], hits: string[][] = [], feas: Array<{ ids: string[]; gainPct: number }> = [];

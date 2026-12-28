@@ -4,36 +4,34 @@ import { unitScale } from "./model.ts";
 
 export type ResourceKind = "bus" | "cache" | "registers" | "other";
 export interface SharedResource {
-  id: string; kind: ResourceKind; device?: string; rate?: number; rateClass?: EvidenceClass;
-  capacity?: number; capacityUnit?: string; capacityClass?: EvidenceClass;
-  cachedUs?: Record<string, number>; cachedUsClass?: EvidenceClass; baseUse?: Record<string, number>;
+  id: string; kind: ResourceKind; device?: string; rate?: number; rateClass?: EvidenceClass; capacity?: number; capacityUnit?: string; capacityClass?: EvidenceClass;
+  cachedUs?: Record<string, number>; cachedUsClass?: EvidenceClass; baseUse?: Record<string, number>; baseUseClass?: EvidenceClass;
   k?: { lo?: number; mid: number; hi?: number; source: string; condition?: string };
-  overCapacity?: { mode: "infeasible" | "displace"; usPerUnit?: number; targetNode?: string; class?: EvidenceClass; source?: string };
-  source: string;
+  overCapacity?: { mode: "infeasible" | "displace"; usPerUnit?: number; targetNode?: string; class?: EvidenceClass; source?: string }; source: string;
 }
-export interface ResourceUse { resource: string; node: string; amount: number; unit: string; fromNode?: string; toNode?: string; cachedUs?: number; condition?: string; }
+export interface ResourceUse { resource: string; node: string; amount: number; unit: string; fromNode?: string; toNode?: string; cachedUs?: number; cachedUsClass?: EvidenceClass; condition?: string; }
 export interface ResourceDeficit { resource: string; node: string; needed: number; capacity: number; missing: number; }
 export interface BusNodeSpec { A: number | null; B: number; k: number; }
-export interface BusFloorSpec { A: number | null; useBaseA: boolean; B: number; cls: EvidenceClass; forced: boolean; }
+export interface BusFloorSpec { A: number | null; useBaseA: boolean; aCls: EvidenceClass | null; B: number; bCls: EvidenceClass | null; forced: boolean; }
 export interface SharedEvalResult { feasible: boolean; deficits: ResourceDeficit[]; busNodes: Record<string, BusNodeSpec>; dispAddUs: Record<string, number>; usesPredictedK: boolean; conditions: string[]; }
 export interface SharedBoundResult { infeasible: boolean; infeasibleClass?: EvidenceClass; infeasibleReason?: string; deficits: ResourceDeficit[]; busFloors: Record<string, BusFloorSpec>; dispFloorUs: Record<string, number>; dispFloorClass: Record<string, EvidenceClass>; }
 
 export const toResUnits = (amount: number, unit: string): number => amount * (unitScale("bytes", unit) ?? unitScale("time", unit) ?? 1);
 const defUnit = (r: SharedResource) => r.capacityUnit ?? (r.kind === "bus" || r.kind === "cache" ? "B" : "count");
+const weak = (a: EvidenceClass, b: EvidenceClass): EvidenceClass => (a === "conditional" || b === "conditional" ? "conditional" : "proven");
+const prunable = (c?: EvidenceClass): c is "proven" | "conditional" => Boolean(c && mayPrune(c));
 const kAt = (k: SharedResource["k"], q: "lo" | "mid" | "hi"): number => !k ? 0 : q === "mid" ? k.mid : q === "lo" ? Math.max(k.lo ?? k.mid, k.hi ?? k.mid) : Math.min(k.lo ?? k.mid, k.hi ?? k.mid);
 const spanNodes = (u: ResourceUse, order: string[], pos: Map<string, number>): string[] => {
   const a = u.fromNode ? pos.get(u.fromNode) : undefined, b = u.toNode ? pos.get(u.toNode) : undefined;
   return a !== undefined && b !== undefined ? order.slice(Math.min(a, b), Math.max(a, b) + 1) : [u.node];
 };
-function peakOver(r: SharedResource, posUses: ResourceUse[], negUses: ResourceUse[], order: string[], pos: Map<string, number>) {
+function peakOver(r: SharedResource, posUses: ResourceUse[], negUses: ResourceUse[], order: string[], pos: Map<string, number>, useBase: boolean) {
   const cap = toResUnits(r.capacity!, defUnit(r)), load = new Map<string, number>(), touched = new Set<string>();
-  const add = (list: ResourceUse[], sign: 1 | -1 | 0) => {
-    for (const u of list) { const a = toResUnits(u.amount, u.unit); if ((sign === 1 && a <= 0) || (sign === -1 && a >= 0)) continue; for (const nid of spanNodes(u, order, pos)) { touched.add(nid); load.set(nid, (load.get(nid) ?? 0) + a); } }
-  };
+  const add = (list: ResourceUse[], sign: 1 | -1 | 0) => { for (const u of list) { const a = toResUnits(u.amount, u.unit); if ((sign === 1 && a <= 0) || (sign === -1 && a >= 0)) continue; for (const nid of spanNodes(u, order, pos)) { touched.add(nid); load.set(nid, (load.get(nid) ?? 0) + a); } } };
   if (posUses === negUses) add(posUses, 0); else { add(posUses, 1); add(negUses, -1); }
-  let over = 0, node = "";
-  for (const nid of touched) { const o = (r.baseUse?.[nid] ?? 0) + (load.get(nid) ?? 0) - cap; if (o > over) { over = o; node = nid; } }
-  return { cap, over, node };
+  let over = 0, node = "", usedBase = false;
+  for (const nid of touched) { const b = useBase ? Math.max(0, r.baseUse?.[nid] ?? 0) : 0, o = b + (load.get(nid) ?? 0) - cap; if (o > over) { over = o; node = nid; usedBase = b > 0; } }
+  return { cap, over, node, usedBase };
 }
 
 export function evalShared(resources: SharedResource[], uses: ResourceUse[], nodeOrder: string[], q: "lo" | "mid" | "hi"): SharedEvalResult {
@@ -44,7 +42,7 @@ export function evalShared(resources: SharedResource[], uses: ResourceUse[], nod
     const ru = uses.filter((u) => u.resource === r.id); if (!ru.length) continue;
     for (const u of ru) if (u.condition && !conditions.includes(u.condition)) conditions.push(u.condition);
     if (r.capacity !== undefined) {
-      const { cap, over, node } = peakOver(r, ru, ru, nodeOrder, pos);
+      const { cap, over, node } = peakOver(r, ru, ru, nodeOrder, pos, true);
       if (over > 1e-9) {
         if (r.overCapacity?.mode === "displace" && r.overCapacity.usPerUnit != null) { const t = r.overCapacity.targetNode ?? node; dispAddUs[t] = (dispAddUs[t] ?? 0) + over * r.overCapacity.usPerUnit; }
         else { feasible = false; deficits.push({ resource: r.id, node, needed: cap + over, capacity: cap, missing: over }); }
@@ -63,7 +61,7 @@ export function evalShared(resources: SharedResource[], uses: ResourceUse[], nod
   return { feasible, deficits, busNodes, dispAddUs, usesPredictedK, conditions };
 }
 
-/** Sound pruning bound for shared resources. NEVER uses k > 0 (only k = 0: max(A_min, B_min)). */
+/** Sound pruning bound for shared resources. NEVER uses k > 0 or unprunable/missing classes (only k = 0: max(A_min, B_min)). */
 export function boundShared(resources: SharedResource[], usedUses: ResourceUse[], openUses: ResourceUse[], nodeOrder: string[], benTimeNodes: Set<string>, dropped: Set<string>): SharedBoundResult {
   const pos = new Map(nodeOrder.map((id, i) => [id, i])), deficits: ResourceDeficit[] = [];
   const busFloors: Record<string, BusFloorSpec> = {}, dispFloorUs: Record<string, number> = {}, dispFloorClass: Record<string, EvidenceClass> = {};
@@ -71,24 +69,27 @@ export function boundShared(resources: SharedResource[], usedUses: ResourceUse[]
   for (const r of resources) {
     const uu = usedUses.filter((u) => u.resource === r.id), ou = openUses.filter((u) => u.resource === r.id), all = [...uu, ...ou];
     if (!all.length) continue;
-    if (r.capacity !== undefined && r.capacityClass && mayPrune(r.capacityClass) && !dropped.has(r.id)) {
-      const { cap, over, node } = peakOver(r, uu, all, nodeOrder, pos);
+    const dropR = dropped.has(r.id), baseOk = !dropR && !dropped.has("reads") && prunable(r.baseUseClass);
+    if (r.capacity !== undefined && prunable(r.capacityClass) && !dropR) {
+      const { cap, over, node, usedBase } = peakOver(r, uu, all, nodeOrder, pos, baseOk);
       if (over > 1e-9) {
-        if (r.overCapacity?.mode === "displace" && r.overCapacity.usPerUnit != null) { const dc = r.overCapacity.class ?? r.capacityClass; if (mayPrune(dc)) { const t = r.overCapacity.targetNode ?? node; dispFloorUs[t] = (dispFloorUs[t] ?? 0) + over * r.overCapacity.usPerUnit; dispFloorClass[t] = dc; } }
-        else { infeasible = true; infeasibleClass = r.capacityClass; infeasibleReason = `resource ${r.id} over capacity on ${node} by ${over.toFixed(1)}`; deficits.push({ resource: r.id, node, needed: cap + over, capacity: cap, missing: over }); }
+        const cCls = usedBase ? weak(r.capacityClass, r.baseUseClass!) : r.capacityClass;
+        if (r.overCapacity?.mode === "displace" && r.overCapacity.usPerUnit != null) { if (prunable(r.overCapacity.class)) { const t = r.overCapacity.targetNode ?? node, wc = weak(cCls, r.overCapacity.class); dispFloorUs[t] = (dispFloorUs[t] ?? 0) + over * r.overCapacity.usPerUnit; dispFloorClass[t] = dispFloorClass[t] ? weak(dispFloorClass[t], wc) : wc; } }
+        else if (r.overCapacity?.class === undefined || prunable(r.overCapacity.class)) { const ic = r.overCapacity?.class ? weak(cCls, r.overCapacity.class) : cCls; infeasible = true; infeasibleClass = infeasibleClass === "proven" ? "proven" : ic; infeasibleReason = `resource ${r.id} over capacity on ${node} by ${over.toFixed(1)}`; deficits.push({ resource: r.id, node, needed: cap + over, capacity: cap, missing: over }); }
       }
     }
-    if (r.kind === "bus" && r.rate && r.rate > 0 && r.rateClass && mayPrune(r.rateClass) && !dropped.has("rate") && !dropped.has(r.id)) {
-      const forcedNodes = new Set(uu.map((u) => u.node));
+    if (r.kind === "bus" && r.rate && r.rate > 0) {
+      const rateOk = !dropR && !dropped.has("rate") && prunable(r.rateClass), forcedNodes = new Set(uu.map((u) => u.node));
       for (const nid of new Set(all.map((u) => u.node))) {
-        const posU = uu.filter((u) => u.node === nid).reduce((s, u) => s + Math.max(0, toResUnits(u.amount, u.unit)), 0);
-        const negAll = all.filter((u) => u.node === nid).reduce((s, u) => s + Math.min(0, toResUnits(u.amount, u.unit)), 0);
-        const B = (Math.max(0, (r.baseUse?.[nid] ?? 0) + posU + negAll) / r.rate) * 1e6;
-        const cands = [r.cachedUs?.[nid], ...all.filter((u) => u.node === nid).map((u) => u.cachedUs)].filter((x): x is number => x !== undefined);
-        const rawA = cands.length ? Math.min(...cands) : null, hasBen = benTimeNodes.has(nid), A = hasBen ? null : rawA;
-        const useBaseA = !hasBen && negAll >= 0 && rawA === null && !dropped.has("time-kept");
-        const cls: EvidenceClass = (A !== null || useBaseA) && (r.cachedUsClass === "conditional" || r.rateClass === "conditional" || useBaseA) ? "conditional" : r.rateClass;
-        if (!busFloors[nid] || B > busFloors[nid].B) busFloors[nid] = { A, useBaseA, B, cls, forced: forcedNodes.has(nid) };
+        const uuN = uu.filter((u) => u.node === nid), allN = all.filter((u) => u.node === nid), posU = uuN.reduce((s, u) => s + Math.max(0, toResUnits(u.amount, u.unit)), 0), negAll = allN.reduce((s, u) => s + Math.min(0, toResUnits(u.amount, u.unit)), 0);
+        const baseB = baseOk ? Math.max(0, r.baseUse?.[nid] ?? 0) : 0, B = rateOk ? (Math.max(0, baseB + posU + negAll) / r.rate) * 1e6 : 0, bCls: EvidenceClass | null = rateOk && B > 0 ? (baseB > 0 ? weak(r.rateClass!, r.baseUseClass!) : r.rateClass!) : null;
+        const cands = [...(r.cachedUs?.[nid] !== undefined ? [{ v: r.cachedUs[nid], cls: r.cachedUsClass }] : []), ...allN.filter((u) => u.cachedUs !== undefined).map((u) => ({ v: u.cachedUs!, cls: u.cachedUsClass }))];
+        const hasBen = benTimeNodes.has(nid), hasGuarA = r.cachedUs?.[nid] !== undefined || uuN.some((u) => u.cachedUs !== undefined), baseAOk = !hasBen && !dropR && negAll >= 0 && !dropped.has("time-kept");
+        let A: number | null = null, useBaseA = false, aCls: EvidenceClass | null = null;
+        if (!hasBen && !dropR && !cands.length) { useBaseA = baseAOk; aCls = useBaseA ? "conditional" : null; }
+        else if (!hasBen && !dropR && cands.every((x) => prunable(x.cls))) { const cCls: EvidenceClass = cands.some((x) => x.cls === "conditional") ? "conditional" : "proven"; if (hasGuarA) { A = Math.min(...cands.map((x) => x.v)); aCls = cCls; } else if (baseAOk) { A = Math.min(...cands.map((x) => x.v)); useBaseA = true; aCls = "conditional"; } }
+        const prev = busFloors[nid], f = forcedNodes.has(nid);
+        busFloors[nid] = !prev ? { A, useBaseA, aCls, B, bCls, forced: f } : { A: prev.A !== null && A !== null ? Math.min(prev.A, A) : null, useBaseA: prev.useBaseA && useBaseA, aCls: prev.aCls && aCls ? weak(prev.aCls, aCls) : null, B: Math.min(prev.B, B), bCls: prev.bCls && bCls ? weak(prev.bCls, bCls) : null, forced: prev.forced || f };
       }
     }
   }

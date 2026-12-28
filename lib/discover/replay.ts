@@ -9,7 +9,7 @@ export interface NodeReplayStats { id: string; device: string; group: string; la
 export interface GapNode { id: string; device: string; group: string; layer: number | null; hidden: boolean; meanDeltaUs: number; steps: number; }
 export interface DeviceMemoryCheck { device: string; totalBytes: number; reserveBytes: number; availableBytes: number; residentBytes: number; protectedBytes: number; freeBytes: number; missingBytes: number; feasible: boolean; }
 export interface ReplayResult {
-  steps: number; optimistic: boolean; stepUs: Quantiles; profiledStepUs: Quantiles; stepRangeUs: { lo: number; hi: number; gapUs: number; share: number }; gapNodes: GapNode[];
+  steps: number; optimistic: boolean; stepUs: Quantiles; profiledStepUs: Quantiles; stepRangeUs: { lo: number; hi: number; gapUs: number; share: number }; crossDeviceProfilerUs: number; gapNodes: GapNode[];
   perStepUs: number[]; tokensPerSec: number; meanAccepted: number; nodes: Record<string, NodeReplayStats>;
   criticalPath: Array<Pick<NodeReplayStats, "id" | "device" | "group" | "layer" | "meanCriticalUs" | "criticalSteps"> & { share: number }>;
   memory: { feasible: boolean; status: "ok" | "not possible"; byDevice: Record<string, DeviceMemoryCheck> };
@@ -49,6 +49,26 @@ export function checkExclusiveOrder(devices: Device[], nodes: ModelNode[], gReal
   }
   return { errors, overlaps };
 }
+export function overlapEdges(devices: Device[], nodes: ModelNode[], realEdges: ModelEdge[], allEdges: ModelEdge[], overlaps: Array<{ a: string; b: string }>): ModelEdge[] {
+  const excl = new Set(devices.filter((d) => d.exclusive).map((d) => d.id)), devOf = new Map(nodes.map((n) => [n.id, n.device]));
+  const extra: ModelEdge[] = [], seen = new Set(realEdges.map((e) => `${e.from}\0${e.to}`));
+  for (const e of allEdges) if (e.profilerOnly) { const d = devOf.get(e.from); if (d && d === devOf.get(e.to) && excl.has(d) && !seen.has(`${e.from}\0${e.to}`)) { seen.add(`${e.from}\0${e.to}`); extra.push(e); } }
+  for (const o of overlaps) if (!seen.has(`${o.a}\0${o.b}`)) { seen.add(`${o.a}\0${o.b}`); extra.push({ from: o.a, to: o.b, kind: "order", source: "overlap", profilerOnly: true }); }
+  return extra.length ? [...realEdges, ...extra] : realEdges;
+}
+function droppedExclusivePairs(devices: Device[], nodes: ModelNode[], dropped: Set<ModelEdge>, gBefore: GraphData, gAfter: GraphData) {
+  const excl = new Set(devices.filter((d) => d.exclusive).map((d) => d.id)), N = nodes.length, broken: Array<{ device: string; a: string; b: string }> = [];
+  const bfs = (adj: number[][], s: number) => { const vis = new Uint8Array(N), st = [s]; vis[s] = 1; while (st.length) for (const w of adj[st.pop()!]) if (!vis[w]) { vis[w] = 1; st.push(w); } return vis; };
+  for (const e of dropped) {
+    const u = gBefore.idx.get(e.from)!, v = gBefore.idx.get(e.to)!, du = nodes[u].device;
+    if (bfs(gAfter.succs, u)[v]) continue;
+    if (du === nodes[v].device && excl.has(du)) { broken.push({ device: du, a: e.from, b: e.to }); continue; }
+    const anc = bfs(gBefore.preds, u), desc = bfs(gBefore.succs, v), aByD = new Map<string, number[]>(), dByD = new Map<string, number[]>();
+    for (let i = 0; i < N; i++) { const d = nodes[i].device; if (excl.has(d)) { if (anc[i]) (aByD.get(d) ?? aByD.set(d, []).get(d)!).push(i); if (desc[i]) (dByD.get(d) ?? dByD.set(d, []).get(d)!).push(i); } }
+    for (const [d, as] of aByD) { const bs = dByD.get(d); if (bs) outer: for (const a of as) { const ra = bfs(gAfter.succs, a); for (const b of bs) if (a !== b && !ra[b]) { broken.push({ device: d, a: nodes[a].id, b: nodes[b].id }); break outer; } } }
+  }
+  return broken;
+}
 const pct = (s: Float64Array, p: number) => { if (!s.length) return 0; const k = (s.length - 1) * p, lo = Math.floor(k), hi = Math.ceil(k); return lo === hi ? s[lo] : s[lo] + (s[hi] - s[lo]) * (k - lo); };
 const quantiles = (arr: Float64Array): Quantiles => {
   const s = Float64Array.from(arr).sort(); let sum = 0; for (let i = 0; i < arr.length; i++) sum += arr[i];
@@ -67,29 +87,36 @@ function checkMemory(model: ExecutionModel): ReplayResult["memory"] {
   }
   return { feasible, status: feasible ? "ok" : "not possible", byDevice };
 }
-export function replayCore(model: ExecutionModel, table: StepTable, edges: ModelEdge[], overrides: ReplayOverrides | undefined, optimistic: boolean, pre?: GraphData, critMask?: Uint8Array, gapCtx?: GapCtx): ReplayResult {
-  const N = model.nodes.length, S = table.steps, g = pre ?? analyzeGraph(model.nodes, edges, true);
+export function replayCore(model: ExecutionModel, table: StepTable, edges: ModelEdge[], overrides?: ReplayOverrides, overlapDevs?: Set<string>, pre?: GraphData, critMask?: Uint8Array, gapCtx?: GapCtx): ReplayResult {
+  const N = model.nodes.length, S = table.steps, optimistic = !!overlapDevs?.size, g = pre ?? analyzeGraph(model.nodes, edges, true);
   if (!g.order) throw new Error("cannot replay: graph contains a cycle");
   const { idx, succs, preds, order } = g;
-  for (const k of Object.keys(overrides?.nodeTimes ?? {})) if (!idx.has(k)) throw new Error(`unknown node in override: "${k}"`);
+  if (overrides !== undefined) {
+    if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) throw new Error("invalid overrides object");
+    for (const k of Object.keys(overrides)) if (k !== "nodeTimes" && k !== "dropEdges" && k !== "allowOverlap") throw new Error(`unknown override key: "${k}"`);
+    if ((overrides.allowOverlap !== undefined && typeof overrides.allowOverlap !== "boolean") || (overrides.dropEdges !== undefined && !Array.isArray(overrides.dropEdges)) || (overrides.nodeTimes !== undefined && (!overrides.nodeTimes || typeof overrides.nodeTimes !== "object" || Array.isArray(overrides.nodeTimes)))) throw new Error("invalid override field type");
+    for (const k of Object.keys(overrides.nodeTimes ?? {})) if (!idx.has(k)) throw new Error(`unknown node in override: "${k}"`);
+  }
   const durs: Float64Array[] = new Array(N), meanDur = new Float64Array(N);
   for (let i = 0; i < N; i++) {
-    const n = model.nodes[i], scale = unitScale("time", n.time.unit) ?? 1, col = isColumnRef(n.time) ? table.columns[n.time.column] : null;
+    const n = model.nodes[i], scale = unitScale("time", n.time.unit), col = isColumnRef(n.time) && table?.columns && Object.hasOwn(table.columns, n.time.column) ? table.columns[n.time.column] : null;
+    if (scale === undefined) throw new Error(`invalid time unit "${n.time.unit}" for node "${n.id}"`);
     if (isColumnRef(n.time) && !col) throw new Error(`unknown table column "${n.time.column}" for node "${n.id}"`);
     const scalar = isColumnRef(n.time) ? 0 : (n.time as Quantity).value! * scale, ov = overrides?.nodeTimes?.[n.id];
+    if (ov !== undefined && typeof ov !== "number" && !Array.isArray(ov)) { if (!ov || typeof ov !== "object") throw new Error(`invalid nodeTimes override for "${n.id}"`); for (const [k, val] of Object.entries(ov)) if ((k !== "setUs" && k !== "scale" && k !== "addUs") || typeof val !== "number" || !Number.isFinite(val)) throw new Error(`invalid nodeTimes override "${k}" for "${n.id}"`); }
     if (Array.isArray(ov) && ov.length !== S) throw new Error(`override array length for "${n.id}" (${ov.length}) != steps (${S})`);
     const arr = new Float64Array(S); let sum = 0;
     for (let s = 0; s < S; s++) {
-      let v = typeof ov === "number" ? ov : Array.isArray(ov) ? ov[s] : (col ? col[s] * scale : scalar);
+      let v = typeof ov === "number" ? ov : Array.isArray(ov) ? (typeof ov[s] === "number" ? ov[s] : NaN) : (col ? col[s] * scale : scalar);
       if (ov && typeof ov === "object" && !Array.isArray(ov)) { if (ov.setUs !== undefined) v = ov.setUs; if (ov.scale !== undefined) v *= ov.scale; if (ov.addUs !== undefined) v += ov.addUs; }
       if (!Number.isFinite(v) || v < 0) throw new Error(`invalid node time override for "${n.id}" at step ${s}: ${v}`);
       arr[s] = v; sum += v;
     }
     durs[i] = arr; meanDur[i] = S ? sum / S : 0;
   }
-  const exclIdx = new Map((optimistic ? model.devices.filter((d) => d.exclusive) : []).map((d, i) => [d.id, i]));
+  const exclIdx = new Map((optimistic ? model.devices.filter((d) => d.exclusive && overlapDevs!.has(d.id)) : []).map((d, i) => [d.id, i]));
   const nodeExcl = new Int32Array(N).fill(-1), exclNodes: number[][] = Array.from({ length: exclIdx.size }, () => []);
-  if (optimistic) for (let i = 0; i < N; i++) { const d = exclIdx.get(model.nodes[i].device); if (d !== undefined) { nodeExcl[i] = d; exclNodes[d].push(i); } }
+  if (optimistic) for (let i = 0; i < N; i++) if (!model.nodes[i].hidden) { const d = exclIdx.get(model.nodes[i].device); if (d !== undefined) { nodeExcl[i] = d; exclNodes[d].push(i); } }
   const end = new Float64Array(N), bestPred = new Int32Array(N), latestEnd = new Float64Array(N), devWork = new Float64Array(exclIdx.size);
   const stepTimes = new Float64Array(S), critTime = new Float64Array(N), critSteps = new Int32Array(N);
   const slackSum = new Float64Array(N), slackMin = new Float64Array(N).fill(Infinity), slackAll = Array.from({ length: N }, () => new Float64Array(S));
@@ -145,40 +172,40 @@ export function replayCore(model: ExecutionModel, table: StepTable, edges: Model
   }
   criticalPath.sort((a, b) => b.share - a.share || b.criticalSteps - a.criticalSteps);
   const stepUs = quantiles(stepTimes);
-  return { steps: S, optimistic, stepUs, profiledStepUs: stepUs, stepRangeUs: { lo: stepUs.mean, hi: stepUs.mean, gapUs: 0, share: 0 }, gapNodes: [], perStepUs: Array.from(stepTimes), tokensPerSec: totalTimeUs > 0 ? totalAccepted / (totalTimeUs / 1e6) : 0, meanAccepted: S ? totalAccepted / S : 0, criticalPath, nodes: nodesOut, memory: checkMemory(model) };
+  return { steps: S, optimistic, stepUs, profiledStepUs: stepUs, stepRangeUs: { lo: stepUs.mean, hi: stepUs.mean, gapUs: 0, share: 0 }, crossDeviceProfilerUs: 0, gapNodes: [], perStepUs: Array.from(stepTimes), tokensPerSec: totalTimeUs > 0 ? totalAccepted / (totalTimeUs / 1e6) : 0, meanAccepted: S ? totalAccepted / S : 0, criticalPath, nodes: nodesOut, memory: checkMemory(model) };
 }
 export function replay(model: ExecutionModel, table: StepTable, overrides?: ReplayOverrides): ReplayResult {
-  const allEdges = model.edges ?? [], realEdges = allEdges.filter((e) => !e.profilerOnly), dropped = new Set<ModelEdge>();
-  let activeEdges = realEdges, activeAll = allEdges, optimistic = false, preReal: GraphData | undefined, preAll: GraphData | undefined;
+  const allEdges = model.edges ?? [], realEdges = allEdges.filter((e) => !e.profilerOnly), dropped = new Set<ModelEdge>(), overlapDevs = new Set<string>();
+  let activeEdges = realEdges, activeAll = allEdges, preReal: GraphData | undefined, preAll: GraphData | undefined;
   if (overrides?.dropEdges?.length) {
+    if (!Array.isArray(overrides.dropEdges)) throw new Error("invalid dropEdges override");
+    const gBefore = analyzeGraph(model.nodes, realEdges, true);
     for (const ref of overrides.dropEdges) {
       const hits = realEdges.filter((e) => typeof ref === "string" ? (e.id === ref || `${e.from}->${e.to}` === ref) : (e.from === ref.from && e.to === ref.to && (!ref.kind || e.kind === ref.kind)));
       if (!hits.length) throw new Error(`unknown edge in dropEdges override: ${typeof ref === "string" ? ref : `${ref.from}->${ref.to}`}`);
       for (const e of hits) { if (e.kind !== "order") throw new Error(`cannot drop ${e.kind} edge ${e.from}->${e.to}; only order edges may be dropped`); dropped.add(e); }
     }
     activeEdges = realEdges.filter((e) => !dropped.has(e)); activeAll = allEdges.filter((e) => !dropped.has(e));
-    preAll = analyzeGraph(model.nodes, activeAll, true);
-    if (!preAll.order) throw new Error("cannot replay: graph contains a cycle");
+    preAll = analyzeGraph(model.nodes, activeAll, true); if (!preAll.order) throw new Error("cannot replay: graph contains a cycle");
     preReal = activeAll.length === activeEdges.length ? preAll : analyzeGraph(model.nodes, activeEdges, true);
-    const { errors } = checkExclusiveOrder(model.devices, model.nodes, preReal, preAll);
-    if (errors.length) {
-      if (!overrides.allowOverlap) throw new Error(`dropping order edge leaves exclusive device "${errors[0].device}" unordered (${errors[0].a}, ${errors[0].b}); pass allowOverlap: true for an optimistic bound`);
-      optimistic = true;
-    }
+    const broken = [...checkExclusiveOrder(model.devices, model.nodes, preReal, preAll).errors, ...droppedExclusivePairs(model.devices, model.nodes, dropped, gBefore, preReal)];
+    if (broken.length) { if (overrides.allowOverlap !== true) throw new Error(`dropping order edge leaves exclusive device "${broken[0].device}" unordered (${broken[0].a}, ${broken[0].b}); pass allowOverlap: true for an optimistic bound`); for (const b of broken) overlapDevs.add(b.device); }
   }
-  const hasProf = activeAll.length !== activeEdges.length, N = model.nodes.length, S = table.steps;
-  const realCrit = hasProf ? new Uint8Array(N * S) : undefined;
-  const res = replayCore(model, table, activeEdges, overrides, optimistic, preReal, realCrit);
-  if (hasProf) {
-    const gA = preAll ?? analyzeGraph(model.nodes, activeAll, true);
-    const realKeys = new Set(activeEdges.map((e) => gA.idx.get(e.from)! * N + gA.idx.get(e.to)!)), profKeys = new Set<number>();
-    for (const e of activeAll) if (e.profilerOnly) { const k = gA.idx.get(e.from)! * N + gA.idx.get(e.to)!; if (!realKeys.has(k)) profKeys.add(k); }
-    const outDelta = new Float64Array(N), outSteps = new Int32Array(N);
-    const profRes = replayCore(model, table, activeAll, overrides ? { nodeTimes: overrides.nodeTimes } : undefined, optimistic, gA, undefined, { realTimes: Float64Array.from(res.perStepUs), realCrit: realCrit!, profKeys, outDelta, outSteps });
-    res.profiledStepUs = profRes.stepUs;
-    const gapUs = Math.max(0, profRes.stepUs.mean - res.stepUs.mean);
-    res.stepRangeUs = { lo: res.stepUs.mean, hi: profRes.stepUs.mean, gapUs, share: profRes.stepUs.mean > 0 ? gapUs / profRes.stepUs.mean : 0 };
+  const hasProf = activeAll.length !== activeEdges.length, N = model.nodes.length, S = table.steps, gA = hasProf ? (preAll ?? analyzeGraph(model.nodes, activeAll, true)) : undefined, gR = hasProf ? (preReal ?? analyzeGraph(model.nodes, activeEdges, true)) : preReal;
+  const exAfter = hasProf && gA?.order && gR?.order ? checkExclusiveOrder(model.devices, model.nodes, gR, gA) : { errors: [], overlaps: [] };
+  const ovEdges = hasProf ? overlapEdges(model.devices, model.nodes, activeEdges, activeAll, exAfter.overlaps) : activeEdges;
+  const hasOv = ovEdges.length !== activeEdges.length, realCrit = hasOv ? new Uint8Array(N * S) : undefined, ovArg = overlapDevs.size ? overlapDevs : undefined, timeOv = overrides ? { nodeTimes: overrides.nodeTimes } : undefined;
+  const res = replayCore(model, table, activeEdges, overrides, ovArg, gR, realCrit);
+  let ovRes: ReplayResult | undefined;
+  if (hasOv) {
+    const gOv = ovEdges.length === activeAll.length ? gA! : analyzeGraph(model.nodes, ovEdges, true);
+    const realKeys = new Set(activeEdges.map((e) => gOv.idx.get(e.from)! * N + gOv.idx.get(e.to)!)), profKeys = new Set<number>(), outDelta = new Float64Array(N), outSteps = new Int32Array(N);
+    for (const e of ovEdges) { const k = gOv.idx.get(e.from)! * N + gOv.idx.get(e.to)!; if (!realKeys.has(k)) profKeys.add(k); }
+    ovRes = replayCore(model, table, ovEdges, timeOv, ovArg, gOv, undefined, { realTimes: Float64Array.from(res.perStepUs), realCrit: realCrit!, profKeys, outDelta, outSteps });
+    const gapUs = Math.max(0, ovRes.stepUs.mean - res.stepUs.mean);
+    res.stepRangeUs = { lo: res.stepUs.mean, hi: ovRes.stepUs.mean, gapUs, share: ovRes.stepUs.mean > 0 ? gapUs / ovRes.stepUs.mean : 0 };
     res.gapNodes = model.nodes.map((n, i) => ({ id: n.id, device: n.device, group: n.group, layer: n.layer, hidden: n.hidden, meanDeltaUs: S ? outDelta[i] / S : 0, steps: outSteps[i] })).filter((g) => g.steps > 0).sort((a, b) => b.meanDeltaUs - a.meanDeltaUs);
   }
+  if (hasProf) { const profRes = ovEdges.length === activeAll.length && ovRes ? ovRes : replayCore(model, table, activeAll, timeOv, ovArg, gA); res.profiledStepUs = profRes.stepUs; res.crossDeviceProfilerUs = Math.max(0, profRes.stepUs.mean - (ovRes ? ovRes.stepUs.mean : res.stepUs.mean)); }
   return res;
 }

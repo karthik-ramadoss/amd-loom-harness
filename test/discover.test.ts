@@ -324,7 +324,8 @@ test("2. checker refuses each broken rule on its own small file, and emits warni
   const rProfReplay = replay(mProf, parseTable(baseCsv));
   assert.equal(rProfReplay.stepUs.mean, 110);
   assert.equal(rProfReplay.profiledStepUs.mean, 160);
-  assert.equal(rProfReplay.stepRangeUs.gapUs, 50);
+  assert.equal(rProfReplay.stepRangeUs.gapUs, 0);
+  assert.equal(rProfReplay.crossDeviceProfilerUs, 50);
 
   // Hidden overlap on one exclusive device (ANSWER_1A_2.md):
   // 1) Allowed if at least one is hidden:true and ordered by profilerOnly edge(s); warning reports overlap us & %; replay reports range & gapNodes
@@ -495,4 +496,231 @@ test("5. memory over total minus reserve returns 'not possible' with exact missi
   assert.equal(ok.memory.status, "ok");
   assert.equal(ok.memory.byDevice.dev0.missingBytes, 0);
   assert.equal(ok.memory.byDevice.dev0.freeBytes, 2 * GiB);
+});
+
+test("6. allowOverlap bounds only unordered exclusive device(s) and excludes hidden work", () => {
+  // Dual-GPU: dev0 has hidden overlap [100, 120]; dev1 has real order x(5)->y(5).
+  const mDual = baseModel();
+  mDual.anchor.stepTime = { ...q(100, "us", "measured", "bench"), runs: 2 };
+  mDual.attribution.profiledStepTime = q(120, "us", "measured", "prof");
+  mDual.attribution.overhead.explained = q(20, "us", "measured", "prof");
+  mDual.nodes = [
+    { id: "m0", device: "dev0", group: "g", layer: 0, time: q(100, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+    { id: "h0", device: "dev0", group: "g", layer: 0, time: q(20, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: true },
+    { id: "x", device: "dev1", group: "g", layer: 0, time: q(5, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+    { id: "y", device: "dev1", group: "g", layer: 0, time: q(5, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+  ];
+  mDual.edges = [
+    { from: "m0", to: "h0", kind: "order", source: "prof", profilerOnly: true },
+    { id: "exy", from: "x", to: "y", kind: "order", source: "sched" },
+  ];
+  const tbl = parseTable("rows,accepted,text\n1,1,s0\n");
+  assert.equal(checkModel(mDual, tbl).ok, true);
+  const bDual = replay(mDual, tbl);
+  const dDual = replay(mDual, tbl, { dropEdges: ["exy"], allowOverlap: true });
+  assert.equal(dDual.optimistic, true);
+  assert.ok(dDual.stepUs.mean <= bDual.stepUs.mean, `dropped edge slowed step: ${dDual.stepUs.mean} > ${bDual.stepUs.mean}`);
+  assert.equal(dDual.stepUs.mean, 100);
+  assert.equal(dDual.stepRangeUs.lo, 100);
+  assert.equal(dDual.stepRangeUs.hi, 120);
+  assert.equal(dDual.stepRangeUs.gapUs, 20);
+  assert.equal(dDual.gapNodes.length, 1);
+
+  // Single-GPU: dev0 has main(100), side(20, hidden) via profilerOnly, real main->t1(5)->t2(5).
+  const mOne = baseModel();
+  mOne.devices = [mOne.devices[0]]; mOne.residents = [];
+  mOne.anchor.stepTime = { ...q(110, "us", "measured", "bench"), runs: 2 };
+  mOne.attribution.profiledStepTime = q(130, "us", "measured", "prof");
+  mOne.attribution.overhead.explained = q(20, "us", "measured", "prof");
+  mOne.nodes = [
+    { id: "main", device: "dev0", group: "g", layer: 0, time: q(100, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+    { id: "side", device: "dev0", group: "g", layer: 0, time: q(20, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: true },
+    { id: "t1", device: "dev0", group: "g", layer: 0, time: q(5, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+    { id: "t2", device: "dev0", group: "g", layer: 0, time: q(5, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+  ];
+  mOne.edges = [
+    { from: "main", to: "side", kind: "order", source: "prof", profilerOnly: true },
+    { from: "side", to: "t1", kind: "order", source: "prof", profilerOnly: true },
+    { from: "main", to: "t1", kind: "order", source: "sched" },
+    { id: "et12", from: "t1", to: "t2", kind: "order", source: "sched" },
+  ];
+  assert.equal(checkModel(mOne, tbl).ok, true);
+  const bOne = replay(mOne, tbl);
+  const dOne = replay(mOne, tbl, { dropEdges: ["et12"], allowOverlap: true });
+  assert.equal(dOne.optimistic, true);
+  assert.equal(bOne.stepUs.mean, 110);
+  assert.equal(dOne.stepUs.mean, 110);
+  assert.equal(dOne.stepRangeUs.lo, 110);
+  assert.equal(dOne.stepRangeUs.hi, 125);
+});
+
+test("7. cross-device profilerOnly edges stay out of overlapGap/stepRangeUs and report separately", () => {
+  const tbl = parseTable("rows,accepted,text\n1,1,s0\n");
+  // Pure cross-device profilerOnly edge a(dev0) -> b(dev1)
+  const mPure = baseModel();
+  mPure.anchor.stepTime = { ...q(100, "us", "measured", "bench"), runs: 2 };
+  mPure.attribution.profiledStepTime = q(200, "us", "measured", "prof");
+  mPure.attribution.overhead.explained = q(100, "us", "measured", "prof");
+  mPure.nodes = [
+    { id: "a", device: "dev0", group: "g", layer: 0, time: q(100, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+    { id: "b", device: "dev1", group: "g", layer: 0, time: q(100, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+  ];
+  mPure.edges = [{ from: "a", to: "b", kind: "order", source: "prof", profilerOnly: true }];
+  const chkPure = checkModel(mPure, tbl);
+  assert.equal(chkPure.ok, true);
+  assert.equal(chkPure.overlapGap, undefined);
+  assert.equal(chkPure.crossDeviceProfiler?.us, 100);
+  assert.ok(chkPure.warnings.some((w) => w.rule === "cross-device-profiler"));
+  const rPure = replay(mPure, tbl);
+  assert.equal(rPure.stepRangeUs.lo, 100);
+  assert.equal(rPure.stepRangeUs.hi, 100);
+  assert.equal(rPure.stepRangeUs.gapUs, 0);
+  assert.deepEqual(rPure.gapNodes, []);
+  assert.equal(rPure.profiledStepUs.mean, 200);
+  assert.equal(rPure.crossDeviceProfilerUs, 100);
+
+  // Mixed: same-device hidden overlap (10 us) + cross-device profilerOnly (100 us)
+  const mMix = structuredClone(mPure);
+  mMix.attribution.profiledStepTime = q(210, "us", "measured", "prof");
+  mMix.attribution.overhead.explained = q(110, "us", "measured", "prof");
+  mMix.nodes.push({ id: "h", device: "dev0", group: "g", layer: 0, time: q(10, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: true });
+  mMix.edges = [
+    { from: "a", to: "h", kind: "order", source: "prof", profilerOnly: true },
+    { from: "h", to: "b", kind: "order", source: "prof", profilerOnly: true },
+  ];
+  const chkMix = checkModel(mMix, tbl);
+  assert.equal(chkMix.ok, true);
+  assert.equal(chkMix.overlapGap?.us, 10);
+  assert.equal(chkMix.crossDeviceProfiler?.us, 100);
+  const rMix = replay(mMix, tbl);
+  assert.equal(rMix.stepRangeUs.lo, 100);
+  assert.equal(rMix.stepRangeUs.hi, 110);
+  assert.equal(rMix.stepRangeUs.gapUs, 10);
+  assert.equal(rMix.gapNodes.length, 1);
+  assert.equal(rMix.gapNodes[0].id, "h");
+  assert.equal(rMix.crossDeviceProfilerUs, 100);
+  assert.equal(rMix.profiledStepUs.mean, 210);
+});
+
+test("8. dropping a real order edge to a hidden node requires allowOverlap and marks optimistic", () => {
+  const m = baseModel();
+  m.devices = [m.devices[0]]; m.residents = [];
+  m.anchor.stepTime = { ...q(140, "us", "measured", "bench"), runs: 2 };
+  m.attribution.profiledStepTime = q(140, "us", "measured", "prof");
+  m.nodes = [
+    { id: "m0", device: "dev0", group: "g", layer: 0, time: q(100, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+    { id: "h0", device: "dev0", group: "g", layer: 0, time: q(40, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: true },
+  ];
+  m.edges = [
+    { id: "real_mh", from: "m0", to: "h0", kind: "order", source: "sched" },
+    { id: "prof_mh", from: "m0", to: "h0", kind: "order", source: "prof", profilerOnly: true },
+  ];
+  const tbl = parseTable("rows,accepted,text\n1,1,s0\n");
+  assert.equal(checkModel(m, tbl).ok, true);
+  assert.throws(() => replay(m, tbl, { dropEdges: ["real_mh"] }), /allowOverlap/i);
+  const opt = replay(m, tbl, { dropEdges: ["real_mh"], allowOverlap: true });
+  assert.equal(opt.optimistic, true);
+  assert.equal(opt.stepUs.mean, 100);
+});
+
+test("9. prototype-safe table.columns rejects 'toString' and allows 'constructor'", () => {
+  const tbl = parseTable("rows,accepted,text,constructor,arm_b\n1,1,ok,100,40\n");
+  assert.equal(Object.hasOwn(tbl.columns, "constructor"), true);
+  assert.equal(tbl.columns.constructor[0], 100);
+
+  const mFloor = baseModel();
+  mFloor.nodes[0].time = q(100, "us");
+  mFloor.nodes[0].floor = { column: "toString", unit: "us", level: "proved", source: "f", reason: "lb" };
+  const cFloor = checkModel(mFloor, tbl);
+  assert.equal(cFloor.ok, false);
+  assert.ok(cFloor.errors.some((e) => e.rule === "unknown-name"));
+
+  const mTime = baseModel();
+  mTime.nodes[0].time = { column: "toString", unit: "us", level: "measured", source: "t" };
+  const cTime = checkModel(mTime, tbl);
+  assert.equal(cTime.ok, false);
+  assert.ok(cTime.errors.some((e) => e.rule === "unknown-name"));
+});
+
+test("10. checkModel returns ok: false instead of throwing on missing nodes, bytes, or anchor", () => {
+  const tbl = parseTable(baseCsv);
+  const mNoNodes = baseModel();
+  delete (mNoNodes as any).nodes;
+  assert.equal(checkModel(mNoNodes, tbl).ok, false);
+
+  const mNoBytes = baseModel();
+  delete (mNoBytes.nodes[0] as any).bytes;
+  assert.equal(checkModel(mNoBytes, tbl).ok, false);
+
+  const mNoAnchor = baseModel();
+  delete (mNoAnchor as any).anchor;
+  assert.equal(checkModel(mNoAnchor, tbl).ok, false);
+});
+
+test("11. checkModel refuses non-boolean flags and runs attribution-sum when profiledStepTime is 0", () => {
+  const tbl = parseTable("rows,accepted,text\n1,1,s0\n");
+  const mFlags = baseModel();
+  mFlags.nodes = [
+    { id: "a", device: "dev0", group: "g", layer: 0, time: q(100, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false },
+    { id: "b", device: "dev0", group: "g", layer: 0, time: q(100, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: "false" as any },
+  ];
+  mFlags.edges = [{ from: "a", to: "b", kind: "order", source: "s", profilerOnly: "false" as any }];
+  mFlags.residents[0].protected = "false" as any;
+  const cFlags = checkModel(mFlags, tbl);
+  assert.equal(cFlags.ok, false);
+  assert.ok(cFlags.errors.some((e) => /hidden/i.test(e.message)));
+  assert.ok(cFlags.errors.some((e) => /profilerOnly/i.test(e.message)));
+  assert.ok(cFlags.errors.some((e) => /protected/i.test(e.message)));
+
+  const mZero = baseModel();
+  mZero.anchor.stepTime = { ...q(100, "us", "measured", "bench"), runs: 2 };
+  mZero.attribution.profiledStepTime = q(0, "us", "measured", "prof");
+  mZero.nodes = [{ id: "a", device: "dev0", group: "g", layer: 0, time: q(0, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false }];
+  mZero.edges = [];
+  const cZero = checkModel(mZero, tbl);
+  assert.equal(cZero.ok, false);
+  assert.ok(cZero.errors.some((e) => e.rule === "attribution-sum"));
+});
+
+test("12. parseTable rejects duplicate required or data CSV headers", () => {
+  assert.throws(() => parseTable("rows,accepted,text,rows,c1\n1,1,ok,99,100\n"), /duplicate/i);
+  assert.throws(() => parseTable("rows,accepted,text,text,c1\n1,1,ok,dup,100\n"), /duplicate/i);
+});
+
+test("13. replay rejects unknown override keys, wrong types, and invalid time.unit", () => {
+  const m = baseModel(), tbl = parseTable(baseCsv);
+  assert.throws(() => replay(m, tbl, { nodeTimes: { arm_a: { set_us: 10 } as any } }), /override/i);
+  assert.throws(() => replay(m, tbl, { nodeTimes: { arm_a: "10" as any } }), /override/i);
+  assert.throws(() => replay(m, tbl, { nodeTimes: { arm_a: { setUs: "10" } as any } }), /override/i);
+  assert.throws(() => replay(m, tbl, { badKey: true } as any), /override/i);
+
+  const mBadUnit = baseModel();
+  mBadUnit.nodes[0].time = q(10, "bogus");
+  assert.throws(() => replay(mBadUnit, tbl), /unit/i);
+});
+
+test("14. table.leftOut warns up to 10% and errors strictly over 10%", () => {
+  const m = baseModel();
+  m.anchor.stepTime = { ...q(100, "us", "measured", "bench"), runs: 2 };
+  m.attribution.profiledStepTime = q(100, "us", "measured", "prof");
+  m.nodes = [{ id: "a", device: "dev0", group: "g", layer: 0, time: q(100, "us"), floor: q(0, "us", "proved", "f", { reason: "r" }), bytes: q(0, "B"), ops: q(0, "ops"), hidden: false }];
+  m.edges = [];
+  const makeCsv = (n: number) => ["rows,accepted,text", ...Array.from({ length: n }, (_, i) => `1,1,s${i}`)].join("\n") + "\n";
+
+  // 449 of 453 left out (> 10%) -> error
+  const cBig = checkModel(m, parseTable(makeCsv(4), { leftOut: 449 }));
+  assert.equal(cBig.ok, false);
+  assert.ok(cBig.errors.some((e) => e.rule === "left-out" && /449/.test(e.message)));
+
+  // 2 of 10 left out (20% > 10%) -> error
+  const c20 = checkModel(m, parseTable(makeCsv(8), { leftOut: 2 }));
+  assert.equal(c20.ok, false);
+  assert.ok(c20.errors.some((e) => e.rule === "left-out"));
+
+  // 1 of 10 left out (exactly 10%) -> warning with count, ok: true
+  const dir = tmp("disc-leftout-"), tf = path.join(dir, "steps.csv");
+  fs.writeFileSync(tf, makeCsv(9));
+  const c10 = checkModel(m, loadTable(tf, { leftOut: 1 }));
+  assert.equal(c10.ok, true);
+  assert.ok(c10.warnings.some((w) => w.rule === "left-out" && /\b1\b/.test(w.message)));
 });

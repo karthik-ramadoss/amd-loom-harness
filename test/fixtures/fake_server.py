@@ -12,9 +12,10 @@ server gives the same text alone and concurrently. FAKE_SERVE_MODE injects the f
                       (what the Inkling champion did on the Windows lab machine)
   failed-registration /v1/status reports the model's registration failed (the server keeps running: the qwen35 t68
                       audit's start_srv leaked such servers)
-  slow-ready          /v1/status returns "loading" for FAKE_SERVE_AFTER polls (default 3), then "ready"
-  fail-after          /v1/status returns "loading" for FAKE_SERVE_AFTER polls (default 1), then "failed" with error
+  slow-ready          /v1/status returns "preparing" for FAKE_SERVE_AFTER polls (default 3), then "ready"
+  fail-after          /v1/status returns "preparing" for FAKE_SERVE_AFTER polls (default 1), then "failed" with error
   empty-models        /v1/models returns data: [] (and /v1/status data: [] if FAKE_SERVE_EMPTY_STATUS=1)
+  cut-answer          the first /v1/status answer breaks off in the middle, then "ready"
   unknown-state       /v1/status returns registration "warming" (forever, or for FAKE_SERVE_AFTER polls then "ready")
   counter-failed      /v1/status is "ready" with a counters.failed field (must not look like a failure)
   exit-immediately    logs a fatal line and exits 1 without serving
@@ -49,12 +50,12 @@ def status_state(poll_n):
     if mode == "failed-registration":
         return "failed", {"code": 12, "message": "view.load failed"}
     if mode == "slow-ready":
-        return ("ready", None) if poll_n > after else ("loading", None)
+        return ("ready", None) if poll_n > after else ("preparing", None)
     if mode == "fail-after":
         if poll_n > after:
             print("compile error: out of registers", flush=True)
             return "failed", {"code": 12, "message": "view.load failed"}
-        return "loading", None
+        return "preparing", None
     if mode == "unknown-state":
         return ("ready", None) if (after > 0 and poll_n > after) else ("warming", None)
     return "ready", None
@@ -85,6 +86,8 @@ class H(BaseHTTPRequestHandler):
             body = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if mode == "cut-answer" and status_polls == 1 and self.path != "/v1/models":
+            self.send_header("Content-Length", str(len(body) + 100))
         self.end_headers()
         self.wfile.write(body)
 

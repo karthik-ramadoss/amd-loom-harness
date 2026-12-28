@@ -191,6 +191,14 @@ test("wait-ready: unknown registration states keep waiting and are reported at t
   });
 });
 
+test("wait-ready: an answer that breaks off in the middle is not a failure", async () => {
+  await withFakeServer({ FAKE_SERVE_MODE: "cut-answer" }, ({ url, pid }) => {
+    const r = waitCli([url, "--pid", String(pid), "--timeout", "10"]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /^ready in 1\.00s\n$/);
+  });
+});
+
 test("loomserve.wait_ready Python API: injected clock/sleep works with zero real waiting", async () => {
   await withFakeServer({ FAKE_SERVE_MODE: "slow-ready", FAKE_SERVE_AFTER: "2" }, ({ url, pid }) => {
     const py = spawnSync("python3", ["-c", `

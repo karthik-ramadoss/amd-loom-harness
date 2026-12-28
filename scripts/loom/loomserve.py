@@ -9,6 +9,7 @@ Defaults follow the Inkling benchmarks: fixed pool backing, 8 workers, the activ
 leaves the memory fabric clocks low on Strix Halo; see loom-setup/scripts/serve.sh).
 """
 import argparse
+import http.client
 import json
 import os
 import signal
@@ -22,7 +23,7 @@ import urllib.parse
 import urllib.request
 
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-_WAIT_STATES = frozenset({"", "pending", "loading", "registering", "starting", "compiling", "initializing"})
+_WAIT_STATES = frozenset({"", "declared", "registered", "preparing", "pending", "loading", "registering", "starting", "compiling", "initializing"})
 
 def _fetch_json(url, timeout=2):
     h = (urllib.parse.urlparse(url).hostname or "").lower()
@@ -33,7 +34,7 @@ def _models_state(url):
     try:
         j = _fetch_json(url)
         if isinstance(j, dict) and isinstance(j.get("data"), list): return "ready" if j["data"] else "empty"
-    except (OSError, ValueError): pass
+    except (OSError, ValueError, http.client.HTTPException): pass
     return None
 
 def _tail(path, n=1200):
@@ -87,7 +88,7 @@ def wait_ready(url, *, pid=None, proc=None, timeout=900.0, log_path=None, poll_s
             ms = _models_state(models_url) if e.code == 404 else None
             if ms == "ready": return 0, fmt(f"ready in {clock() - t0:.2f}s", log=False)
             last = "empty /v1/models" if ms == "empty" else f"HTTP {e.code}"
-        except (OSError, ValueError) as e: last = str(e)
+        except (OSError, ValueError, http.client.HTTPException) as e: last = str(e) or type(e).__name__
         if clock() - t0 >= timeout: return 5, fmt(f"loom-serve was not ready after {timeout:g}s (last: {last})")
         sleep(min(poll_s, max(0.0, timeout - (clock() - t0))))
 

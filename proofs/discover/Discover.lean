@@ -4,4 +4,6 @@ import Discover.Rules
 import Discover.GroupLimit
 import Discover.Certificate
 import Discover.SharedResource
+import Discover.LoadAhead
+import Discover.Proposal
 import Discover.Rule6

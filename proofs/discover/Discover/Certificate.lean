@@ -187,7 +187,7 @@ theorem buildAdj_spec {n a b : Nat} {E : List (Nat × Nat)} (ha : a < n) (hb : b
   intro x hx y hy
   rw [getElem!_pos _ _ (by rw [Array.size_replicate]; exact hx), Array.getElem_replicate] at hy; cases hy
 
-private theorem allWithin_spec {st ns : Array Nat} {ms : Nat} :
+theorem allWithin_spec {st ns : Array Nat} {ms : Nat} :
     ∀ {k : Nat}, allWithin st ns ms k = true → ∀ u < k, st[u]! + ns[u]! ≤ ms
   | 0, _, _, hu => False.elim (Nat.not_lt_zero _ hu)
   | k + 1, h, u, hu => by

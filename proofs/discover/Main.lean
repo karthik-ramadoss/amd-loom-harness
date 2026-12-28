@@ -3,6 +3,8 @@
   Lean's compiler for that single run (no `native_decide`).
 -/
 import Discover.Certificate
+import Discover.LoadAhead
+import Discover.Proposal
 open Discover
 
 private partial def skipWs (bs : ByteArray) (i : Nat) : Nat :=
@@ -66,6 +68,48 @@ private def parseCert (bs : ByteArray) : Option Cert := do
   let steps ← readSteps bs v2 h[0]! i4 (Array.mkEmpty h[3]!)
   some ⟨h[0]!, es, ord.toList, ch.toList, h[3]!, h[4]!, steps⟩
 
+private def readBools (bs : ByteArray) (i : Nat) (k : Nat) (acc : Array Bool) :
+    Option (Array Bool × Nat) := do
+  let (ns, j) ← readNats bs i k (Array.mkEmpty k)
+  some (ns.foldl (fun a v => a.push (v != 0)) acc, j)
+
+private def readStretches (bs : ByteArray) (i : Nat) :
+    Nat → Array StretchSpec → Option (Array StretchSpec × Nat)
+  | 0, acc => some (acc, i)
+  | k + 1, acc => do
+      let (t, j1) ← nextNat bs i
+      let (w, j2) ← nextNat bs j1
+      let (cb, j3) ← nextNat bs j2
+      let (uLen, j4) ← nextNat bs j3
+      let (us, j5) ← readNats bs j4 uLen (Array.mkEmpty uLen)
+      readStretches bs j5 k (acc.push ⟨t, w, us.toList, cb⟩)
+
+private def parseLoadAhead (bs : ByteArray) : Option LoadAheadCert := do
+  let (h, i1) ← readNats bs 0 6 (Array.mkEmpty 6)
+  let (bufs, i2) ← readNats bs i1 h[0]! (Array.mkEmpty h[0]!)
+  let (sts, _) ← readStretches bs i2 h[5]! (Array.mkEmpty h[5]!)
+  some ⟨bufs, h[1]!, h[2]!, h[3]!, h[4]!, sts⟩
+
+private def readBufLives (bs : ByteArray) (i : Nat) :
+    Nat → List BufLife → Option (List BufLife × Nat)
+  | 0, acc => some (acc.reverse, i)
+  | k + 1, acc => do
+      let (b, j1) ← nextNat bs i
+      let (s, j2) ← nextNat bs j1
+      let (e, j3) ← nextNat bs j2
+      readBufLives bs j3 k (⟨b, s, e⟩ :: acc)
+
+private def parseProposal (bs : ByteArray) : Option ProposalCert := do
+  let (h, i1) ← readNats bs 0 8 (Array.mkEmpty 8)
+  let (es, i2) ← readEdges bs i1 h[1]! []
+  let (dev, i3) ← readNats bs i2 h[0]! (Array.mkEmpty h[0]!)
+  let (excl, i4) ← readBools bs i3 h[2]! (Array.mkEmpty h[2]!)
+  let (hid, i5) ← readBools bs i4 h[0]! (Array.mkEmpty h[0]!)
+  let (st, i6) ← readNats bs i5 h[0]! (Array.mkEmpty h[0]!)
+  let (dur, i7) ← readNats bs i6 h[0]! (Array.mkEmpty h[0]!)
+  let (bufs, _) ← readBufLives bs i7 h[3]! []
+  some ⟨h[0]!, es, dev, excl, hid, h[4]!, bufs, st, dur, h[5]!, h[6]!, h[7]!⟩
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | [path] =>
@@ -78,4 +122,22 @@ def main (args : List String) : IO UInt32 := do
           | some (tot, base) => IO.println s!"check={ok} nodes={c.nodes} changed={c.changed.length} steps={c.steps.size}/{c.recordedSteps} percent={c.percent} chain_ns={tot} today_ns={base}"
           | none => IO.println s!"check={ok} nodes={c.nodes} changed={c.changed.length} steps={c.steps.size}/{c.recordedSteps} percent={c.percent} (structural check failed)"
           return if ok then 0 else 1
-  | _ => IO.eprintln "usage: check_cert <path>"; return 2
+  | ["loadahead", path] =>
+      let bs ← IO.FS.readBinFile path
+      match parseLoadAhead bs with
+      | none => IO.eprintln "parse error"; return 2
+      | some c =>
+          let ok := checkLoadAhead c
+          match checkLoadAheadSummary c with
+          | some (lb, tot) => IO.println s!"check={ok} bufs={c.bufSizes.size} stretches={c.stretches.size} percent={c.percent} lb_ns={lb} today_ns={tot}"
+          | none => IO.println s!"check={ok} bufs={c.bufSizes.size} stretches={c.stretches.size} percent={c.percent} (structural check failed)"
+          return if ok then 0 else 1
+  | ["proposal", path] =>
+      let bs ← IO.FS.readBinFile path
+      match parseProposal bs with
+      | none => IO.eprintln "parse error"; return 2
+      | some c =>
+          let ok := checkProposal c
+          IO.println s!"check={ok} nodes={c.nodes} edges={c.edges.length} bufs={c.bufs.length} mem_cap={c.memCap} makespan={c.makespan} base_ns={c.baseNs} percent={c.percent}"
+          return if ok then 0 else 1
+  | _ => IO.eprintln "usage: check_cert [loadahead|proposal] <path>"; return 2

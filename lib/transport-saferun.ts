@@ -18,7 +18,8 @@ import * as br from "./boxrun.ts";
 import { STAGES, type Stage, appendBoxRun, boxDurationS, phaseMarkers } from "./boxruns.ts";
 import { type SpawnFn, type StepRequest, type StepResult, type Transport, registerTransport, spawnCollect, tailOf } from "./transport.ts";
 
-interface ActiveRun { tag: string; box: string; cmd: string; lockName: string; lockId: string; pid: number; host: string; startedAt: string; stateDir: string; }
+interface ActiveRun { tag: string; box: string; cmd: string; lockName: string; lockId: string; pid: number; host: string; startedAt: string; expiresAt?: string; lastProbeAt?: number; stateDir: string; }
+const lockLimitMs = (r: br.BoxRunRequest) => (r.timeoutS !== undefined ? r.timeoutS + 120 : 86_400) * 1000;
 const pidAlive = (pid: number) => { if (!(pid > 0)) return false; try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } };
 const readJson = <T>(p: string): T | undefined => { try { return JSON.parse(fs.readFileSync(p, "utf-8")) as T; } catch { return undefined; } };
 const writeAtomic = (p: string, v: unknown) => { fs.mkdirSync(path.dirname(p), { recursive: true }); const t = `${p}.${process.pid}.${Math.random().toString(36).slice(2, 6)}.tmp`; fs.writeFileSync(t, JSON.stringify(v)); fs.renameSync(t, p); };
@@ -104,23 +105,32 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     }
   };
 
-  /** Recover finished runs whose local runner died (atomic claim so concurrent waiters probe once). */
+  /** Recover finished runs whose local runner died (throttled <=1/min/entry; expired gets one last probe -> unknown). */
+  const probeMinMs = test ? 100 : 60_000;
   const recoverStranded = async () => {
     const names = (() => { try { return fs.readdirSync(activeDir).filter((f) => f.endsWith(".json")); } catch { return []; } })();
     for (const f of names) {
       const af = path.join(activeDir, f), e = readJson<ActiveRun>(af);
       if (!e || e.tag === req.tag || (e.host === os.hostname() && pidAlive(e.pid))) continue;
+      const expired = !!e.expiresAt && now() > Date.parse(e.expiresAt);
+      if (!expired && e.lastProbeAt && now() - e.lastProbeAt < probeMinMs) continue;
       const claim = `${af}.recover`;
       try { fs.writeFileSync(claim, String(process.pid), { flag: "wx" }); } catch {
         try { if (!pidAlive(Number(fs.readFileSync(claim, "utf-8")))) fs.rmSync(claim, { force: true }); } catch {}
         continue;
       }
       try {
-        const w = fs.existsSync(af) ? await ssh(br.waitScript(sr, e.tag, 1), { tries: 1, quiet: true, timeoutMs: 30_000 }) : { code: 124, out: "" };
-        if (w.code === 124 || w.code === 255) continue;
-        writeAtomic(resultFile(e.stateDir, e.tag), { tag: e.tag, box: boxName, cmd: e.cmd, rc: w.code, out: w.out, startedAt: e.startedAt });
-        release(e.stateDir, e.lockName, e.lockId);
+        if (!fs.existsSync(af)) continue;
+        const w = await ssh(br.waitScript(sr, e.tag, 1), { tries: 1, quiet: true, timeoutMs: 30_000 });
+        const still = w.code === 124 || w.code === 255;
+        if (still && !expired) { writeAtomic(af, { ...e, lastProbeAt: now() }); continue; }
+        const rf = resultFile(e.stateDir, e.tag), verdict = still ? "unknown" : br.describeExit(w.code, true);
+        writeAtomic(rf, { tag: e.tag, box: boxName, cmd: e.cmd, rc: still ? 255 : w.code, verdict, out: w.out, startedAt: e.startedAt });
+        release(cfg.stateDir, e.lockName, e.lockId);
         fs.rmSync(af, { force: true });
+        const msg = `recovered stranded ${e.tag} on ${boxName}: ${verdict}${still ? " (lock expired)" : ` (exit ${w.code})`}`;
+        say(`${msg}; saved ${rf}`);
+        emitEvent({ stateDir: e.stateDir, supervise: e.stateDir === cfg.stateDir ? cfg.supervise : { ...cfg.supervise, notify: undefined } }, "result", msg, { box: boxName, tag: e.tag, rc: still ? null : w.code, verdict, resultFile: rf }, () => new Date(now()));
       } finally { fs.rmSync(claim, { force: true }); }
     }
   };
@@ -172,6 +182,10 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   const reattach = saved ? undefined : readJson<ActiveRun>(activeFile(req.tag));
   if ((saved && saved.cmd !== req.cmd) || (reattach && reattach.cmd !== req.cmd)) {
     deps.err?.(`tag ${req.tag} already used with a different command on ${boxName}; use a new tag\n`);
+    return empty(2);
+  }
+  if (reattach && reattach.host === os.hostname() && pidAlive(reattach.pid)) {
+    deps.err?.(`tag ${req.tag} is still running under pid ${reattach.pid} on ${boxName}; wait for it or use a new tag\n`);
     return empty(2);
   }
   if (saved) {
@@ -247,11 +261,16 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   const runOnBox = async (r: br.BoxRunRequest, attach = false): Promise<{ rc: number; out: string; started: boolean }> => {
     const af = activeFile(r.tag);
     if (!attach) {
-      // Detach lock (start + timeoutS + 120 s) and record active.json before bg so a kill mid-start never drops the lock.
-      detachHolder(cfg.stateDir, lockName, lock!.id, new Date(now() + ((r.timeoutS ?? 3600) + 120) * 1000).toISOString());
-      writeAtomic(af, { tag: r.tag, box: boxName, cmd: r.cmd, lockName, lockId: lock!.id, pid: process.pid, host: os.hostname(), startedAt: new Date(now()).toISOString(), stateDir: cfg.stateDir });
+      let expMs = 0;
+      const stampActive = () => {
+        const expiresAt = new Date((expMs = Math.max(expMs, now() + lockLimitMs(r)))).toISOString();
+        detachHolder(cfg.stateDir, lockName, lock!.id, expiresAt);
+        writeAtomic(af, { tag: r.tag, box: boxName, cmd: r.cmd, lockName, lockId: lock!.id, pid: process.pid, host: os.hostname(), startedAt: new Date(now()).toISOString(), expiresAt, stateDir: cfg.stateDir });
+      };
+      stampActive();
       const start = await ssh(br.startScript(sr, r), { tries: 5 });
       if (start.code !== 0) { fs.rmSync(af, { force: true }); return { rc: start.code, out: "", started: false }; }
+      stampActive();
       say(`started ${r.tag} on ${boxName}`);
     }
     const maxS = test ? 2 : 90;

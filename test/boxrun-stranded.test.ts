@@ -11,10 +11,12 @@
 import assert from "node:assert/strict";
 import { spawn as spawnChild, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { readBoxRuns } from "../lib/boxruns.ts";
 import { loadConfig } from "../lib/config.ts";
+import { readEvents } from "../lib/events.ts";
 import { detachHolder, gpuStatus, tryAcquire } from "../lib/gpulock.ts";
 import { runBoxStep } from "../lib/transport-saferun.ts";
 import type { SpawnFn } from "../lib/transport.ts";
@@ -76,7 +78,7 @@ type WaitHook = (ctx: {
   advanceS: (s: number) => void;
 }) => Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean } | undefined> | { code: number; stdout: string; stderr: string; timedOut?: boolean } | undefined;
 
-function fakeBoxEnv(t: test.TestContext, opts: { jobS: number; jobRc?: number; jobOut?: string | ((tag: string, jobS: number) => string); onWait?: WaitHook }) {
+function fakeBoxEnv(t: test.TestContext, opts: { jobS: number; jobRc?: number; jobOut?: string | ((tag: string, jobS: number) => string); onBg?: (ctx: { tag: string; attempt: number; nowS: () => number; advanceS: (s: number) => void }) => { code: number; stdout: string; stderr: string; timedOut?: boolean } | undefined; onWait?: WaitHook }) {
   const t0 = Date.now();
   t.mock.timers.enable({ apis: ["Date"], now: t0 });
   t.after(() => t.mock.timers.reset());
@@ -86,6 +88,7 @@ function fakeBoxEnv(t: test.TestContext, opts: { jobS: number; jobRc?: number; j
   };
   const { ws, cfg } = fakeWorkspace();
   const jobs = new Map<string, FakeJob>();
+  const bgCounts = new Map<string, number>();
   const waitCounts = new Map<string, number>();
   let activeOnBox = 0;
   let maxConcurrentOnBox = 0;
@@ -100,6 +103,10 @@ function fakeBoxEnv(t: test.TestContext, opts: { jobS: number; jobRc?: number; j
     const bgMatch = remote.match(/^fake-bg '([^']+)'/);
     if (bgMatch) {
       const tag = bgMatch[1];
+      const bgTry = (bgCounts.get(tag) ?? 0) + 1;
+      bgCounts.set(tag, bgTry);
+      const bgHook = opts.onBg?.({ tag, attempt: bgTry, nowS, advanceS });
+      if (bgHook) return bgHook;
       const cmdMatch = remote.match(/-- bash -c '(.+)'$/);
       const startedAt = nowS();
       // Check overlap with any previously started job still running on the box.
@@ -149,17 +156,18 @@ function fakeBoxEnv(t: test.TestContext, opts: { jobS: number; jobRc?: number; j
     ...extra,
   });
 
-  const seedStranded = (tag: string, cmd: string, jobEndsAtS: number, timeoutS: number, output = `RESULT=${tag}\nEND rc=0 elapsed=${opts.jobS}s\n`) => {
+  const seedStranded = (tag: string, cmd: string, jobEndsAtS: number, timeoutS: number | undefined, output = `RESULT=${tag}\nEND rc=0 elapsed=${opts.jobS}s\n`, extra: { stateDir?: string; pid?: number; host?: string; jobRc?: number } = {}) => {
     const startedAt = nowS();
-    jobs.set(tag, { tag, cmd, startedAt, endsAt: jobEndsAtS, rc: 0, output, starts: 1 });
-    const acq = tryAcquire(cfg.stateDir, "worker1", { who: "dead-lane", purpose: cmd, priority: "quality", timing: true, pid: 99999999 });
+    jobs.set(tag, { tag, cmd, startedAt, endsAt: jobEndsAtS, rc: extra.jobRc ?? 0, output, starts: 1 });
+    const ownerSd = extra.stateDir ?? cfg.stateDir;
+    const acq = tryAcquire(cfg.stateDir, "worker1", { who: "dead-lane", purpose: cmd, priority: "quality", timing: true, pid: extra.pid ?? 99999999 });
     assert.ok(acq.ok);
-    const exp = new Date(Date.now() + (timeoutS + MARGIN_S) * 1000).toISOString();
+    const exp = new Date(Date.now() + (timeoutS !== undefined ? timeoutS + MARGIN_S : 86_400) * 1000).toISOString();
     detachHolder(cfg.stateDir, "worker1", acq.id, exp);
     const dir = path.join(cfg.stateDir, "gpu", "worker1", "active");
     fs.mkdirSync(dir, { recursive: true });
     const af = path.join(dir, `${tag}.json`);
-    fs.writeFileSync(af, JSON.stringify({ tag, box: "worker1", cmd, lockName: "worker1", lockId: acq.id, pid: 99999999, host: "other-or-dead", startedAt: new Date(Date.now()).toISOString(), stateDir: cfg.stateDir }));
+    fs.writeFileSync(af, JSON.stringify({ tag, box: "worker1", cmd, lockName: "worker1", lockId: acq.id, pid: extra.pid ?? 99999999, host: extra.host ?? "other-or-dead", startedAt: new Date(Date.now()).toISOString(), expiresAt: exp, stateDir: ownerSd }));
     return { lockId: acq.id, activeFile: af };
   };
 
@@ -369,13 +377,14 @@ test("box unreachable during recovery: leaves active entry and detached lock int
     return origSpawn(bin, args, sopts);
   };
   // Run job B with a short check: while box cannot be asked (t < 300s), t-unreach stays active & locked.
-  // Once t passes expiresAt (300s), the detached lock expires naturally (hard time limit + margin).
+  // Once t passes expiresAt (300s), it gets one last question and then is cleaned up as "unknown" (does not stay forever).
   const rB = await runBoxStep(env.cfg, "worker1", env.req("t-after-unreach", { who: "lane-b", cmd: "bash second.sh" }), { spawn, sleep: env.sleep, test: false });
   assert.equal(rB.rc, 0, rB.log);
-  assert.ok(probes >= 1, "probed box for t-unreach");
+  assert.ok(probes >= 1 && probes <= 3, `expected throttled probes + 1 last question, got ${probes}`);
   assert.ok(env.jobs.get("t-after-unreach")!.startedAt >= 180 + MARGIN_S, `started at ${env.jobs.get("t-after-unreach")!.startedAt}s before timeoutS+margin (${180 + MARGIN_S}s) despite unreachable box`);
-  assert.ok(fs.existsSync(activeFile), "active entry left untouched when box did not answer");
-  assert.equal(fs.existsSync(path.join(env.cfg.stateDir, "box-run", "t-unreach.result.json")), false);
+  assert.equal(fs.existsSync(activeFile), false, "expired entry cleaned up after one last question");
+  const saved = JSON.parse(fs.readFileSync(path.join(env.cfg.stateDir, "box-run", "t-unreach.result.json"), "utf-8"));
+  assert.equal(saved.verdict, "unknown");
 });
 
 test("two waiting jobs recover the same stranded entry at the exact same moment: single probe, saved result, serialized runs", async (t) => {
@@ -514,4 +523,115 @@ test("(d2) runner killed mid-job: same tag reattaches directly without duplicate
   assert.match(r1.stdout, /RESULT=direct-reattach/);
   assert.equal(fs.readFileSync(path.join(jobsDir, "t-kill.starts"), "utf-8").trim().split("\n").length, 1);
   assert.equal(gpuStatus(sd, "worker1").holders.length, 0);
+});
+
+test("no timeoutS: 2 h job, runner drops at 10 min, second job at 90 min does not start early (lock lasts 24 h)", async (t) => {
+  let dropFirst = false;
+  const env = fakeBoxEnv(t, {
+    jobS: 7200,
+    onWait: ({ tag, nowS, advanceS }) => {
+      if (tag === "t-nolim" && nowS() < 600) { advanceS(600 - nowS()); dropFirst = true; return { code: 255, stdout: "", stderr: "killed\n" }; }
+      if (tag === "t-nolim" && dropFirst) return { code: 255, stdout: "", stderr: "killed\n" };
+      return undefined;
+    },
+  });
+  // Runner 1 starts without timeoutS, drops at 10 min (keepActive leaves detached lock & active entry).
+  const r1 = await runBoxStep(env.cfg, "worker1", env.req("t-nolim", { timeoutS: undefined }), { spawn: env.spawn, sleep: async () => {}, test: false });
+  assert.equal(r1.rc, 255);
+  const holder = gpuStatus(env.cfg.stateDir, "worker1", undefined, Date.now()).holders[0];
+  assert.ok(holder?.detached && holder.expiresAt, "detached lock held");
+  assert.ok(Date.parse(holder.expiresAt) >= env.t0 + 24 * 3600_000, `expiresAt ${holder.expiresAt} < 24 h`);
+  // At 90 min (5400 s), job 1 is STILL running until 120 min (7200 s). Box is reachable again; job 2 must NOT start at 90 min!
+  dropFirst = false;
+  env.advanceS(5400 - env.nowS());
+  const r2 = await runBoxStep(env.cfg, "worker1", env.req("t-after-nolim", { who: "lane-b", cmd: "bash other.sh", timeoutS: 60 }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r2.rc, 0, r2.log);
+  assert.equal(env.getMaxConcurrent(), 1, "second job overlapped 2 h job without timeoutS");
+  assert.ok(env.jobs.get("t-after-nolim")!.startedAt >= 7200, `started at ${env.jobs.get("t-after-nolim")!.startedAt}s < 7200s`);
+});
+
+test("slow start (2 hung tries = 30 min): expiresAt refreshed after start succeeds so job gets its whole limit", async (t) => {
+  let dropFirst = false;
+  const env = fakeBoxEnv(t, {
+    jobS: 1800,
+    onBg: ({ tag, attempt, advanceS }) => {
+      if (tag === "t-slowbg" && attempt <= 2) { advanceS(900); return { code: 124, stdout: "", stderr: "", timedOut: true }; }
+      return undefined;
+    },
+    onWait: ({ tag }) => (tag === "t-slowbg" && dropFirst ? { code: 255, stdout: "", stderr: "lost\n" } : undefined),
+  });
+  // First 2 start tries hang 15 min each (30 min); job starts at t=30 min (ends at t=60 min, timeoutS=30 min).
+  dropFirst = true;
+  const r1 = await runBoxStep(env.cfg, "worker1", env.req("t-slowbg", { timeoutS: 1800 }), { spawn: env.spawn, sleep: async () => {}, test: false });
+  assert.equal(r1.rc, 255);
+  assert.equal(env.jobs.get("t-slowbg")!.startedAt, 1800);
+  // At t=50 min (3000 s > old pre-start expiresAt 1920 s, < real end 3600 s), job 2 arrives while job 1 still runs.
+  dropFirst = false;
+  env.advanceS(3000 - env.nowS());
+  const r2 = await runBoxStep(env.cfg, "worker1", env.req("t-after-slowbg", { who: "lane-b", cmd: "bash other.sh", timeoutS: 60 }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r2.rc, 0, r2.log);
+  assert.equal(env.getMaxConcurrent(), 1, "second job overlapped slow-started job before its limit");
+  assert.ok(env.jobs.get("t-after-slowbg")!.startedAt >= 3600, `started at ${env.jobs.get("t-after-slowbg")!.startedAt}s < 3600s`);
+});
+
+test("recovery probe throttled to at most once per minute per entry while waiting", async (t) => {
+  const probeTimes: number[] = [];
+  const env = fakeBoxEnv(t, {
+    jobS: 150,
+    onWait: ({ tag, nowS }) => {
+      if (tag === "t-throt") probeTimes.push(nowS());
+      return undefined;
+    },
+  });
+  env.seedStranded("t-throt", "bash slow.sh", 150, 300);
+  const r = await runBoxStep(env.cfg, "worker1", env.req("t-wait-throt", { who: "lane-b", cmd: "bash b.sh" }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r.rc, 0, r.log);
+  assert.ok(probeTimes.length <= 4, `probed ${probeTimes.length} times in 150 s (expected <= 4 at >=60 s spacing): ${probeTimes.join(",")}`);
+  for (let i = 1; i < probeTimes.length; i++) assert.ok(probeTimes[i] - probeTimes[i - 1] >= 60, `probes too close: ${probeTimes[i - 1]} -> ${probeTimes[i]}`);
+});
+
+test("expired entry whose job ends with 124 gets one last question then is cleaned up as unknown", async (t) => {
+  let probes = 0;
+  const env = fakeBoxEnv(t, {
+    jobS: 180,
+    onWait: ({ tag }) => {
+      if (tag === "t-124") { probes++; return { code: 124, stdout: "", stderr: "" }; }
+      return undefined;
+    },
+  });
+  const { activeFile } = env.seedStranded("t-124", "bash timed.sh", 180, 180, "", { jobRc: 124 });
+  env.advanceS(180 + MARGIN_S + 10); // past expiresAt
+  const r1 = await runBoxStep(env.cfg, "worker1", env.req("t-after-124", { who: "lane-b", cmd: "bash b.sh" }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r1.rc, 0, r1.log);
+  assert.equal(probes, 1, "exactly one last question after expiry");
+  assert.equal(fs.existsSync(activeFile), false, "expired 124 entry removed");
+  assert.match(r1.log, /recovered stranded t-124.*unknown/i);
+  const saved = JSON.parse(fs.readFileSync(path.join(env.cfg.stateDir, "box-run", "t-124.result.json"), "utf-8"));
+  assert.equal(saved.verdict, "unknown");
+  const r2 = await runBoxStep(env.cfg, "worker1", env.req("t-after-124-2", { who: "lane-b", cmd: "bash c.sh" }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r2.rc, 0);
+  assert.equal(probes, 1, "never probed again once cleaned up");
+});
+
+test("recovery announces in recovering run output and writes a result event in the owner state folder", async (t) => {
+  const ownerSd = tmp("stranded-owner-sd-");
+  const env = fakeBoxEnv(t, { jobS: 60 });
+  env.seedStranded("t-notify", "bash owner.sh", 60, 180, "RESULT=owner-ok\nEND rc=0 elapsed=60s\n", { stateDir: ownerSd });
+  env.advanceS(70);
+  const r = await runBoxStep(env.cfg, "worker1", env.req("t-recoverer", { who: "lane-b", cmd: "bash b.sh" }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r.rc, 0, r.log);
+  assert.match(r.log, /recovered stranded t-notify on worker1/i);
+  const evs = readEvents(ownerSd);
+  assert.ok(evs.some((e) => e.type === "result" && e.text.includes("t-notify") && e.data?.tag === "t-notify"), `expected result event in owner events.jsonl, got ${JSON.stringify(evs)}`);
+});
+
+test("same tag while first runner is still alive is refused", async (t) => {
+  const env = fakeBoxEnv(t, { jobS: 180 });
+  const { activeFile } = env.seedStranded("t-alive", "bash same.sh", 180, 180, undefined, { pid: process.pid, host: os.hostname() });
+  const errs: string[] = [];
+  const r = await runBoxStep(env.cfg, "worker1", env.req("t-alive", { cmd: "bash same.sh" }), { spawn: env.spawn, sleep: env.sleep, err: (s) => errs.push(s), test: false });
+  assert.equal(r.rc, 2);
+  assert.match(errs.join("") + r.log, /still running/i);
+  assert.equal(env.jobs.get("t-alive")!.starts, 1, "did not start a duplicate job");
+  assert.ok(fs.existsSync(activeFile), "alive runner's active entry untouched");
 });

@@ -19,7 +19,10 @@ import { STAGES, type Stage, appendBoxRun, boxDurationS, phaseMarkers } from "./
 import { type SpawnFn, type StepRequest, type StepResult, type Transport, registerTransport, spawnCollect, tailOf } from "./transport.ts";
 
 interface ActiveRun { tag: string; box: string; cmd: string; lockName: string; lockId: string; pid: number; host: string; startedAt: string; expiresAt?: string; lastProbeAt?: number; stateDir: string; }
-const lockLimitMs = (r: br.BoxRunRequest) => (r.timeoutS !== undefined ? r.timeoutS + 120 : 86_400) * 1000;
+/** How long the lock outlives a silent runner: the job's own limit on the box plus a margin; a day without one. */
+const lockLimitMs = (r: br.BoxRunRequest) => (r.timeoutS ? r.timeoutS + 120 : 86_400) * 1000;
+/** What the five tries of a start can take (15 min each, and the pauses). */
+const START_MS = 80 * 60_000;
 const pidAlive = (pid: number) => { if (!(pid > 0)) return false; try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } };
 const readJson = <T>(p: string): T | undefined => { try { return JSON.parse(fs.readFileSync(p, "utf-8")) as T; } catch { return undefined; } };
 const writeAtomic = (p: string, v: unknown) => { fs.mkdirSync(path.dirname(p), { recursive: true }); const t = `${p}.${process.pid}.${Math.random().toString(36).slice(2, 6)}.tmp`; fs.writeFileSync(t, JSON.stringify(v)); fs.renameSync(t, p); };
@@ -261,13 +264,12 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   const runOnBox = async (r: br.BoxRunRequest, attach = false): Promise<{ rc: number; out: string; started: boolean }> => {
     const af = activeFile(r.tag);
     if (!attach) {
-      let expMs = 0;
-      const stampActive = () => {
-        const expiresAt = new Date((expMs = Math.max(expMs, now() + lockLimitMs(r)))).toISOString();
+      const stampActive = (extraMs = 0) => {
+        const expiresAt = new Date(now() + lockLimitMs(r) + extraMs).toISOString();
         detachHolder(cfg.stateDir, lockName, lock!.id, expiresAt);
         writeAtomic(af, { tag: r.tag, box: boxName, cmd: r.cmd, lockName, lockId: lock!.id, pid: process.pid, host: os.hostname(), startedAt: new Date(now()).toISOString(), expiresAt, stateDir: cfg.stateDir });
       };
-      stampActive();
+      stampActive(START_MS);
       const start = await ssh(br.startScript(sr, r), { tries: 5 });
       if (start.code !== 0) { fs.rmSync(af, { force: true }); return { rc: start.code, out: "", started: false }; }
       stampActive();

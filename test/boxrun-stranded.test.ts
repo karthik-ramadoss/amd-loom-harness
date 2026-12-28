@@ -574,6 +574,22 @@ test("slow start (2 hung tries = 30 min): expiresAt refreshed after start succee
   assert.ok(env.jobs.get("t-after-slowbg")!.startedAt >= 3600, `started at ${env.jobs.get("t-after-slowbg")!.startedAt}s < 3600s`);
 });
 
+test("slow start of a short job (15 min hung, limit 90 s): nobody else gets the lock while the start is still being tried", async (t) => {
+  let other: { ok: boolean } | undefined;
+  const env = fakeBoxEnv(t, {
+    jobS: 90,
+    onBg: ({ attempt, advanceS }) => {
+      if (attempt > 1) return undefined;
+      advanceS(900);
+      other = tryAcquire(env.cfg.stateDir, "worker1", { who: "lane-b", purpose: "next", priority: "quality", timing: true, pid: process.pid });
+      return { code: 0, stdout: "", stderr: "", timedOut: true };
+    },
+  });
+  const r = await runBoxStep(env.cfg, "worker1", env.req("short-slow-start"), { spawn: env.spawn, sleep: env.sleep, now: () => Date.now(), test: true });
+  assert.equal(other?.ok, false, "the lock is still ours while the start is being retried");
+  assert.equal(r.rc, 0);
+});
+
 test("recovery probe throttled to at most once per minute per entry while waiting", async (t) => {
   const probeTimes: number[] = [];
   const env = fakeBoxEnv(t, {

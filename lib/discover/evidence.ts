@@ -96,6 +96,7 @@ export function workloadDiffs(a: Workload, b: Workload): string[] {
   const diffs: string[] = [];
   for (const k of WK_KEYS) {
     const va = a[k], vb = b[k];
+    if (k === "package" && (typeof va !== "string" || !va.replace(/@/g, "").trim() || typeof vb !== "string" || !vb.replace(/@/g, "").trim())) { diffs.push(`package: unknown (${fmtVal(va)} vs ${fmtVal(vb)})`); continue; }
     if (va === undefined && vb === undefined) continue;
     if (va === null || vb === null) diffs.push(`${k}: unknown (${fmtVal(va)} vs ${fmtVal(vb)})`);
     else if (fmtVal(va) !== fmtVal(vb)) diffs.push(`${k}: ${fmtVal(va)} vs ${fmtVal(vb)}`);

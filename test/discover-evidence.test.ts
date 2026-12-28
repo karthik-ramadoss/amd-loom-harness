@@ -188,6 +188,30 @@ test("2. regression #2 (answer length): workload mismatch gives unknown, both le
   assert.ok(Math.abs((paired[1].result.value ?? 0) - (1.6 - 1.82)) < 1e-9);
 });
 
+test("2b. regression (package): mismatched, missing, or blank package gives unknown", () => {
+  const baseW = { answerSteps: 40, rowsPerStep: 2.5, contextLength: 2048, sampling: "greedy", texts: "suite-x" };
+  const gainA: NumberWithWorkload = { value: 1.2, unit: "ms", class: "predicted", reason: "est-on-alpha", workload: { ...baseW, package: "pkg-alpha@1111aaaa" } };
+  const targetB: NumberWithWorkload = { value: 2.5, unit: "ms", class: "conditional", reason: "goal-on-beta", workload: { ...baseW, package: "pkg-beta@2222bbbb" } };
+
+  const cmpDiff = compareNumbers(gainA, targetB);
+  assert.equal(cmpDiff.ok, false);
+  assert.equal(cmpDiff.class, "unknown");
+  assert.equal(cmpDiff.value, null);
+  assert.match(cmpDiff.reason, /package: pkg-alpha@1111aaaa vs pkg-beta@2222bbbb/);
+
+  const noPkgA: NumberWithWorkload = { ...gainA, workload: { ...baseW } };
+  const noPkgB: NumberWithWorkload = { ...targetB, workload: { ...baseW } };
+  const cmpMissing = subtractNumbers(noPkgA, noPkgB);
+  assert.equal(cmpMissing.ok, false);
+  assert.equal(cmpMissing.class, "unknown");
+  assert.match(cmpMissing.reason, /package: unknown/);
+
+  const blankPkg = compareNumbers({ ...gainA, workload: { ...baseW, package: "" } }, { ...targetB, workload: { ...baseW, package: "" } });
+  assert.equal(blankPkg.ok, false);
+  assert.equal(blankPkg.class, "unknown");
+  assert.match(blankPkg.reason, /package: unknown/);
+});
+
 test("3. regression #3 (fixed text): invented passage example yields +0.9%, not +3.3%", () => {
   // CERTIFICATE_FORMAT.md §6: 100 slow tokens in 50 steps of 40 ms, 60 fast ones in 10 steps of 52.6 ms,
   // one more draft with +0.86 tokens/step and +5 ms/step on the fast passage -> +0.9%, not +3.3%.

@@ -216,8 +216,17 @@ theorem rule2_rate {W actual R unitNs timeNs : Nat}
     W * unitNs ≤ R * timeNs :=
   Nat.le_trans (Nat.mul_le_mul_right unitNs hWork) hCap
 
-/-- Rule 2 (Rate limit, whole-nanosecond ceiling): when `R > 0`, `W * unitNs ≤ R * timeNs`
-    gives the whole-nanosecond lower bound `(W * unitNs + R - 1) / R ≤ timeNs`. -/
+/-- Rule 2 (Rate limit, rounded-down whole-ns bound): safe for a single node even when
+    consistently rounded start/end timestamps leave `timeNs` up to `< 1` ns short of the
+    real duration (`W * unitNs < R * (timeNs + 1)`). -/
+theorem rule2_rate_floor {W R unitNs timeNs : Nat}
+    (hBound : W * unitNs < R * (timeNs + 1)) :
+    (W * unitNs) / R ≤ timeNs :=
+  Nat.le_of_lt_succ (Nat.div_lt_of_lt_mul hBound)
+
+/-- Rule 2 (Rate limit, rounded-up whole-ns ceiling): exact for whole-nanosecond times.
+    Use `rule2_rate_floor` for a single node whose endpoints may round by 1 ns; reserve
+    this ceiling bound for whole-step totals. -/
 theorem rule2_rate_ceil {W R unitNs timeNs : Nat}
     (hR : 0 < R) (hBound : W * unitNs ≤ R * timeNs) :
     (W * unitNs + R - 1) / R ≤ timeNs := by
@@ -281,74 +290,59 @@ structure GraphVersion (n : Nat) (Change : Type) where
   makespanPos : 0 < makespan
   tokens : Nat
 
-/-- A graph optimization problem from a fixed baseline: optional changes may drop
-    selected `dep` edges or `serial` pairs, lower selected node durations down to `floor`,
-    or change accepted tokens. Unused changes leave the baseline graph and times unchanged. -/
+/-- A graph optimization problem whose execution graph, per-node duration floors, and
+    accepted-token cap all depend on the active change set `A = S ∩ x.used`.
+    Changes may drop or add edges/serial pairs, lower floors per set, or raise `tokenCap`. -/
 structure GraphProblem (n : Nat) (Change : Type) where
-  baseGraph : ExecGraph n
-  baseDur : Fin n → Nat
-  floor : Fin n → Nat
-  baseTokens : Nat
-  allowsDropDep : Change → Fin n → Fin n → Prop
-  allowsDropSerial : Change → Fin n → Fin n → Prop
-  changesNode : Change → Fin n → Prop
-  changesTokens : Change → Prop
+  graph : ChangeSet Change → ExecGraph n
+  floor : ChangeSet Change → Fin n → Nat
+  tokenCap : ChangeSet Change → Nat
 
-/-- A change is active for `(S, x)` when it is both available in `S` and used by `x`. -/
-def activeChange (S : ChangeSet Change) (x : GraphVersion n Change) (c : Change) : Prop :=
-  S c ∧ x.used c
-
-/-- Effective execution graph under available set `S` and version `x`: baseline edges and
-    serial pairs remain in force unless dropped by an active change in `S ∩ x.used`. -/
-def GraphProblem.effectiveGraph (P : GraphProblem n Change)
-    (S : ChangeSet Change) (x : GraphVersion n Change) : ExecGraph n where
-  dep u v := P.baseGraph.dep u v ∧ ∀ c, activeChange S x c → ¬ P.allowsDropDep c u v
-  serial u v := P.baseGraph.serial u v ∧ ∀ c, activeChange S x c → ¬ P.allowsDropSerial c u v
-
-/-- Turn a `GraphProblem` into a Stage 1 `Problem`: constraints check the effective graph's
-    schedule, floors, and that nodes/tokens untouched by active changes keep baseline values. -/
+/-- Turn a `GraphProblem` into a Stage 1 `Problem`: constraints depend on `S` strictly
+    through `A = Inter S x.used`. -/
 def GraphProblem.toProblem (P : GraphProblem n Change) :
     Problem Change (GraphVersion n Change) where
   uses x := x.used
   constraints S x :=
-    ValidSchedule (P.effectiveGraph S x) x.dur x.start x.makespan ∧
-    (∀ u, P.floor u ≤ x.dur u) ∧
-    (∀ u, (∀ c, activeChange S x c → ¬ P.changesNode c u) → x.dur u = P.baseDur u) ∧
-    ((∀ c, activeChange S x c → ¬ P.changesTokens c) → x.tokens = P.baseTokens)
+    ValidSchedule (P.graph (Inter S x.used)) x.dur x.start x.makespan ∧
+    (∀ u, P.floor (Inter S x.used) u ≤ x.dur u) ∧
+    x.tokens ≤ P.tokenCap (Inter S x.used)
   speed _ x := { tokens := x.tokens, timeNs := x.makespan, timePos := x.makespanPos }
 
-/-- Connection to Stage 1: every `GraphProblem` has the `AllOptional` property because
-    adding available changes that `x` leaves out leaves `activeChange`, the effective graph
-    (edges and serial pairs), the allowed durations, tokens, and speed identical. -/
+/-- Connection to Stage 1: every `GraphProblem` satisfies `AllOptional` directly via
+    `allOptional_of_active`, since its constraints and speed depend on `S` only through `S ∩ x.used`. -/
 theorem graphProblem_allOptional (P : GraphProblem n Change) :
-    AllOptional P.toProblem := by
-  have hAct : ∀ {S T : ChangeSet Change} {x : GraphVersion n Change},
-      Subset S T → Subset x.used S → ∀ c, activeChange S x c ↔ activeChange T x c := by
-    intro S T x hST hUses c
-    exact ⟨fun ⟨hS, hU⟩ => ⟨hST c hS, hU⟩, fun ⟨_, hU⟩ => ⟨hUses c hU, hU⟩⟩
-  refine ⟨?_, fun _ _ => rfl⟩
-  intro S T x hST hUses
-  have hEq := hAct hST hUses
-  have hSchedIff :
-      ValidSchedule (P.effectiveGraph S x) x.dur x.start x.makespan ↔
-      ValidSchedule (P.effectiveGraph T x) x.dur x.start x.makespan := by
-    constructor <;> intro hs
-    · exact rule5c_schedule_relax (G := P.effectiveGraph S x) (G' := P.effectiveGraph T x)
-        (fun _ _ ⟨h, hNo⟩ => ⟨h, fun c hc => hNo c ((hEq c).mp hc)⟩)
-        (fun _ _ ⟨h, hNo⟩ => ⟨h, fun c hc => hNo c ((hEq c).mp hc)⟩)
-        (fun _ => Nat.le_refl _) hs
-    · exact rule5c_schedule_relax (G := P.effectiveGraph T x) (G' := P.effectiveGraph S x)
-        (fun _ _ ⟨h, hNo⟩ => ⟨h, fun c hc => hNo c ((hEq c).mpr hc)⟩)
-        (fun _ _ ⟨h, hNo⟩ => ⟨h, fun c hc => hNo c ((hEq c).mpr hc)⟩)
-        (fun _ => Nat.le_refl _) hs
-  constructor
-  · rintro ⟨hs, hFl, hDur, hTok⟩
-    exact ⟨hSchedIff.mp hs, hFl,
-      fun u hNo => hDur u (fun c hc => hNo c ((hEq c).mp hc)),
-      fun hNo => hTok (fun c hc => hNo c ((hEq c).mp hc))⟩
-  · rintro ⟨hs, hFl, hDur, hTok⟩
-    exact ⟨hSchedIff.mpr hs, hFl,
-      fun u hNo => hDur u (fun c hc => hNo c ((hEq c).mpr hc)),
-      fun hNo => hTok (fun c hc => hNo c ((hEq c).mpr hc))⟩
+    AllOptional P.toProblem :=
+  allOptional_of_active (fun (x : GraphVersion n Change) => x.used)
+    (fun A x => ValidSchedule (P.graph A) x.dur x.start x.makespan ∧
+      (∀ u, P.floor A u ≤ x.dur u) ∧ x.tokens ≤ P.tokenCap A)
+    (fun _ x => { tokens := x.tokens, timeNs := x.makespan, timePos := x.makespanPos })
+
+/-- The starting-point version: leaves every change out (`EmptySet`), runs each node
+    at its baseline floor `P.floor EmptySet`, and achieves `P.tokenCap EmptySet` tokens. -/
+def GraphProblem.baseline (P : GraphProblem n Change)
+    (start : Fin n → Nat) (T : Nat) (hPos : 0 < T) : GraphVersion n Change where
+  used := EmptySet
+  dur := P.floor EmptySet
+  start := start
+  makespan := T
+  makespanPos := hPos
+  tokens := P.tokenCap EmptySet
+
+/-- Non-emptiness: if the starting point `P.graph ∅` has a valid schedule for durations
+    `P.floor ∅` with positive makespan `T`, then `P.baseline` is in `F(S)` for every `S`. -/
+theorem graphProblem_baseline_feasible (P : GraphProblem n Change)
+    {start : Fin n → Nat} {T : Nat} (hPos : 0 < T)
+    (hBase : ValidSchedule (P.graph EmptySet) (P.floor EmptySet) start T)
+    (S : ChangeSet Change) :
+    Feasible P.toProblem S (P.baseline start T hPos) := by
+  have hEmpty : Inter S EmptySet = EmptySet := by
+    funext c; exact propext ⟨fun ⟨_, h⟩ => h, fun h => False.elim h⟩
+  refine ⟨?_, fun _ h => False.elim h⟩
+  change ValidSchedule (P.graph (Inter S EmptySet)) (P.floor EmptySet) start T ∧
+    (∀ u, P.floor (Inter S EmptySet) u ≤ P.floor EmptySet u) ∧
+    P.tokenCap EmptySet ≤ P.tokenCap (Inter S EmptySet)
+  rw [hEmpty]
+  exact ⟨hBase, fun _ => Nat.le_refl _, Nat.le_refl _⟩
 
 end Discover

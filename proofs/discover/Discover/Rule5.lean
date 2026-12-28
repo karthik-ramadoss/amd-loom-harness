@@ -60,6 +60,12 @@ abbrev ChangeSet (Change : Type) := Change → Prop
 /-- `S` is a subset of `T` when every element of `S` belongs to `T`. -/
 def Subset {α : Type} (S T : α → Prop) : Prop := ∀ x, S x → T x
 
+/-- Intersection of two sets (`S ∩ T`). -/
+def Inter {α : Type} (S T : α → Prop) : α → Prop := fun x => S x ∧ T x
+
+/-- The empty set (`∅`). -/
+def EmptySet {α : Type} : α → Prop := fun _ => False
+
 /-- A search problem from a fixed starting point.
     The constraints and speed of a version may depend on the set `S` of available changes;
     making that dependence explicit is what distinguishes optional changes from mandatory ones. -/
@@ -81,6 +87,22 @@ structure AllOptional (P : Problem Change Version) : Prop where
     Subset S T → Subset (P.uses x) S → (P.constraints S x ↔ P.constraints T x)
   speed_eq : ∀ {S T : ChangeSet Change} {x : Version},
     Subset S T → Subset (P.uses x) S → P.speed S x = P.speed T x
+
+/-- General optionality criterion: if a problem's constraints and speed depend on the
+    available set `S` only through the active set `S ∩ uses x`, then all changes are optional. -/
+theorem allOptional_of_active {Change Version : Type}
+    (uses : Version → Change → Prop)
+    (con : ChangeSet Change → Version → Prop)
+    (spd : ChangeSet Change → Version → Rate) :
+    AllOptional ⟨uses, fun S x => con (Inter S (uses x)) x, fun S x => spd (Inter S (uses x)) x⟩ := by
+  have hAct : ∀ {S T : ChangeSet Change} {x : Version},
+      Subset S T → Subset (uses x) S → Inter S (uses x) = Inter T (uses x) := by
+    intro S T x hST hUses
+    funext c
+    exact propext ⟨fun ⟨hS, hU⟩ => ⟨hST c hS, hU⟩, fun ⟨_, hU⟩ => ⟨hUses c hU, hU⟩⟩
+  refine ⟨fun hST hUses => ?_, fun hST hUses => ?_⟩
+  · dsimp only; rw [hAct hST hUses]
+  · dsimp only; rw [hAct hST hUses]
 
 /-- Rule 5a (Inclusion): when all changes are optional and `S` is a subset of `T`,
     every feasible version in `F(S)` is also feasible in `F(T)`. -/

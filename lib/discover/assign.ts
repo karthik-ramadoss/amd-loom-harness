@@ -20,13 +20,14 @@ export interface AssignmentSheet {
   graphPart: { nodes: string[]; launches: string[] | "unknown"; todayMs: number; floorMs: number | null; roomMs: number; counts: number; goneMs: number; busyByPart: Array<{ part: string; ms: number }> };
   required: { missingMs: number; needCut: number; targetPartMs: number }; assumptionsToChallenge: string[] | "unknown"; assumptionsSource: "certificate" | "graph" | "none";
   mustStaySame: { freeMemoryBytes: Record<string, number>; protectedResidents: string[]; guardrails: Array<{ part: string; slackP50Us: number }>; zeroSlackParts: number; note: string };
-  alreadyTried: { changes: Array<{ id: string; inBestSet: boolean; alone: string }>; closedDoors: CitedDoor[]; duplicates: DuplicateMatch[] };
+  alreadyTried: { changes: Array<{ id: string; text: string; inBestSet: boolean; alone: string; ms: number | null; marginMs: number | null; rangeMs?: { lo: number; hi: number } }>; closedDoors: CitedDoor[]; duplicates: DuplicateMatch[] };
   lessons: CitedLesson[]; moreLessons: { count: number; ref: string } | null;
   evidence: { class: EvidenceClass; scope: EvidenceScope; conditions: ActiveCond[]; warnings: string[] };
 }
 export interface AssignmentsReport { format: typeof ASSIGN_FORMAT_VERSION; project: string; targetPct: number; workload: Workload; workloadMismatch: string[]; skipped: SkippedPart[]; sheets: AssignmentSheet[]; proposals?: Array<{ proposal: ProposalInput; matches: DuplicateMatch[] }>; }
 
 const firstSentence = (s: string, max = 110) => { const m = s.match(/^(.+?[.!?])(\s|$)/), t = m ? m[1] : s; return t.length > max ? `${t.slice(0, max - 3)}...` : t; };
+const fmtSigned = (x: number, d = 2) => `${x >= 0 ? "+" : ""}${x.toFixed(d)}`;
 const nm = (a: string, b: string) => a === "*" || b === "*" || a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
 
 function buildPrunableFloors(ctx: ModelCtx, lim: LimitsReport, contra: Set<string>): Map<string, Float64Array> {
@@ -154,13 +155,16 @@ export function buildAssignments(model: ExecutionModel, table: StepTable, file: 
     const assumptionsToChallenge: AssignmentSheet["assumptionsToChallenge"] = uniqCert.length ? uniqCert : gOpen.length ? gOpen : "unknown";
     const launches = [...new Set(nodes.flatMap((n) => n.launches ?? []))], fam = lim.families.find((f) => f.device === dev && f.group === grp), flReasons = [...new Set(nodes.map((n) => n.floor.reason).filter((r) => r && r !== "none"))];
     const limTxt = fam?.limitMeanUs != null ? `floor ${(fam.limitMeanUs / 1e3).toFixed(3)} ms/step (${fam.class}; ${flReasons.join("; ") || "group limit"})` : pm.floorMs != null ? `${flReasons.join("; ") || "node floor"}` : "unknown";
-    const rawDoors = matchClosedDoors(store, tags), doors: CitedDoor[] = rawDoors.map((d) => { const o = closedDoorOrigin(d, model.project, dev, store); return { ...d, local: o.local, origin: o.text }; });
-    const matched = matchLessons(store, tags, openKinds, rawDoors), fullL = matched.filter((x) => x.full), briefL = matched.filter((x) => !x.full), keptBrief = briefL.slice(0, MAX_BRIEF_LESSONS), omitted = briefL.length - keptBrief.length;
+    const exactParts = new Set([p.part, grp, dev && grp ? `${dev}:${grp}` : "", ...nids].map((s) => s.toLowerCase()).filter(Boolean));
+    const doorNames = new Set([...exactParts, dev.toLowerCase()].filter(Boolean));
+    const rawDoors = matchClosedDoors(store, doorNames), doors: CitedDoor[] = rawDoors.map((d) => { const o = closedDoorOrigin(d, model.project, dev); return { ...d, local: o.local, origin: o.text }; });
+    const matched = matchLessons(store, tags, openKinds, rawDoors, { project: model.project, exactParts }), fullL = matched.filter((x) => x.full), briefL = matched.filter((x) => !x.full), keptBrief = briefL.slice(0, MAX_BRIEF_LESSONS), omitted = briefL.length - keptBrief.length;
     const lessons: CitedLesson[] = [...fullL, ...keptBrief].map(({ lesson: l, full }) => { const o = lessonOrigin(l, model.project, dev); return { id: l.id, class: l.class, full, local: o.local, origin: o.text, was: l.was, now: l.now, holdsIf: l.holds_if, source: l.source }; });
     const moreLessons = omitted > 0 ? { count: omitted, ref: opts.lessonsRef || "`loom-pi discover lessons`" } : null;
     const touchChanges = rep.changes.filter((cs) => { const c = file.changes.find((x) => x.id === cs.id)!; return c.touches.some((t) => nids.includes(t) || t === grp || t === dev) || c.effects.some((e) => nids.includes(e.target) || e.target === grp || e.target === dev); });
     const chIds = new Set(touchChanges.map((c) => c.id)), doorIds = new Set(rawDoors.map((d) => d.id ?? d.what));
     const dupes: DuplicateMatch[] = [...propDups.flatMap((x) => x.matches.filter((m) => (x.proposal.part ? tags.has(x.proposal.part.toLowerCase()) : (x.proposal.touches ?? []).some((t) => nids.includes(t) || tags.has(t.toLowerCase()))) || (m.kind === "change" ? chIds.has(m.matchId) : doorIds.has(m.matchId)))), ...chDoorDups.filter((x) => chIds.has(x.proposal.id ?? "")).flatMap((x) => x.matches)];
+    const baseMs = anchorStepMs ?? refStepMs, pctToMs = (pct: number) => baseMs * (1 - 1 / (1 + pct / 100));
     sheets.push({
       part: p.part, device: dev, group: grp, limitingConstraint: limTxt, cheapOfflineTest: opts.cheapOfflineTest ?? "unknown", gpuBudget: opts.gpuBudget ?? "unknown",
       refutedIf: `replay on recorded steps with measured times saves under ${ms.missingMs.toFixed(3)} ms/step (or exceeds free memory / regresses a guardrail)`,
@@ -169,7 +173,7 @@ export function buildAssignments(model: ExecutionModel, table: StepTable, file: 
       graphPart: { nodes: nids, launches: launches.length ? launches : "unknown", todayMs: p.todayMs, floorMs: pm.floorMs != null ? r4(pm.floorMs) : null, roomMs: r4(pm.roomMs), counts: p.counts, goneMs: p.goneMs, busyByPart },
       required: { missingMs: r4(ms.missingMs), needCut: p.needCut, targetPartMs: r4(p.todayMs * (1 - p.needCut)) }, assumptionsToChallenge, assumptionsSource,
       mustStaySame: { freeMemoryBytes: ms.freeMemoryBytes, protectedResidents: model.residents.filter((r) => r.protected).map((r) => `${r.id} (${r.device})`), guardrails: ms.guardrails, zeroSlackParts: ms.zeroSlackCount, note: "same workload and outputs; protected residents and low-slack parts must not regress" },
-      alreadyTried: { changes: touchChanges.map((c) => ({ id: c.id, inBestSet: ms.set.includes(c.id), alone: c.worth.aloneGainPct ? `+${c.worth.aloneGainPct.mid.toFixed(2)}%` : "infeasible" })), closedDoors: doors, duplicates: dupes },
+      alreadyTried: { changes: touchChanges.map((c) => { const ag = c.worth.aloneGainPct; if (!ag) return { id: c.id, text: c.text, inBestSet: ms.set.includes(c.id), alone: "infeasible", ms: null, marginMs: null }; const lo = r4(pctToMs(ag.lo)), mid = r4(pctToMs(ag.mid)), hi = r4(pctToMs(ag.hi)); return { id: c.id, text: c.text, inBestSet: ms.set.includes(c.id), alone: `${fmtSigned(ag.mid)}%`, ms: mid, marginMs: r4((hi - lo) / 2), rangeMs: { lo, hi } }; }), closedDoors: doors, duplicates: dupes },
       lessons, moreLessons, evidence: { class: tRes.class, scope: tRes.scope, conditions: ms.conditionsLearned, warnings: mChk.warnings.map((w) => w.message) },
     });
   }
@@ -186,6 +190,11 @@ export function formatAssignmentSheet(s: AssignmentSheet): string {
   const rmTxt = s.graphPart.floorMs != null ? `room ${s.graphPart.roomMs.toFixed(3)} ms above ${s.graphPart.floorMs.toFixed(3)} ms floor` : `room ${s.graphPart.roomMs.toFixed(3)} ms (limit unknown)`;
   const lLines = s.lessons.length ? s.lessons.map((l) => l.full ? `- **${l.id}** (${l.class}): assumed *${l.was.text}* (\`${l.was.kind}\`). ${l.now} *${l.origin}.*` : `- **${l.id}** (${l.class}): ${firstSentence(l.now)} *${l.local ? l.origin.split("; holds if:")[0] : l.origin}.*`) : ["- none"];
   if (s.moreLessons && s.moreLessons.count > 0) lLines.push(`- ${s.moreLessons.count} more: ${s.moreLessons.ref}`);
+  const fmtChMs = (c: AssignmentSheet["alreadyTried"]["changes"][number]) => {
+    if (c.ms == null) return "";
+    const rg = c.rangeMs, sym = !rg || Math.abs((rg.hi - c.ms) - (c.ms - rg.lo)) <= 0.0015;
+    return `, ${fmtSigned(c.ms, 3)}${sym ? ((c.marginMs ?? 0) >= 0.0005 ? ` ± ${c.marginMs!.toFixed(3)}` : "") : ` (${fmtSigned(rg!.lo, 3)}..${fmtSigned(rg!.hi, 3)})`} ms`;
+  };
   return [
     `# Assignment: ${s.part} (+${s.target.pct}%)${s.graphPart.floorMs == null ? " — limit unknown" : ""}`, `| Field | Value |`, `|---|---|`,
     `| Baseline & workload | ${s.baseline.project} (${s.baseline.package}), ${wk}; ref ${s.baseline.refStepMs.toFixed(3)} ms${s.baseline.anchorStepMs != null ? `, anchor ${s.baseline.anchorStepMs.toFixed(3)} ms` : ""} |`,
@@ -199,7 +208,7 @@ export function formatAssignmentSheet(s: AssignmentSheet): string {
     `\n## Assumptions to Challenge`, ...(s.assumptionsSource === "graph" ? ["*(from the graph, not from a certificate)*"] : []),
     ...(s.assumptionsToChallenge === "unknown" ? ["- unknown"] : s.assumptionsToChallenge.map((a, i) => `${i + 1}. ${a}`)),
     `\n## Lessons`, ...lLines, `\n## Already Tried & Duplicates`,
-    `- Changes: ${s.alreadyTried.changes.map((c) => `${c.id} (${c.inBestSet ? "in set" : "out"}, alone ${c.alone})`).join("; ") || "none"}`,
+    `- Changes: ${s.alreadyTried.changes.map((c) => `${c.id}: ${c.text} (${c.inBestSet ? "in set" : "out"}, alone ${c.alone}${fmtChMs(c)})`).join("; ") || "none"}`,
     ...(s.alreadyTried.closedDoors.length ? s.alreadyTried.closedDoors.map((d) => `- Closed (${d.when}): ${d.what} — ${d.because}; rests on: ${d.rests_on.join("; ")}; ${firstSentence(d.state)}${d.reopened_by.length ? ` [reopened by: ${d.reopened_by.join(", ")}]` : ""}${d.local ? "" : ` *${d.origin}.*`}`) : ["- Closed doors: none"]),
     ...(s.alreadyTried.duplicates.length ? s.alreadyTried.duplicates.map((m) => `- Duplicate check (${m.proposal}): ${m.text}${m.reopenedBy.length ? ` [reopened by: ${m.reopenedBy.join(", ")}]` : ""}`) : []),
   ].join("\n") + "\n";

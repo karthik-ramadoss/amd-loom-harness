@@ -158,7 +158,8 @@ test("cross-project citation & origin labeling: proj-beta cites proj-alpha lesso
     ],
     closed: [{
       what: "preload second matrix concurrently", when: "2026-12-21", because: "fills shared cache",
-      rests_on: ["loader keeps 4 MiB in flight"], part: "memory", reopened_by: ["bus-queue"], state: "reopened by bus-queue",
+      rests_on: ["loader keeps 4 MiB in flight"], part: "all", project: "proj-alpha", measured_on: "dev0",
+      reopened_by: ["bus-queue"], state: "reopened by bus-queue",
     }],
   };
 
@@ -222,7 +223,7 @@ test("short sheets: full text only for challengeable assumptions or closed-door 
     ],
     closed: [{
       what: "old memory trick", when: "2026-12-20", because: "too slow",
-      rests_on: ["fixed waves"], part: "memory", reopened_by: ["l-reopener"], state: "reopened",
+      rests_on: ["fixed waves"], part: "core", reopened_by: ["l-reopener"], state: "reopened",
     }],
   };
   const m = mkModel("proj-short", ["chipA"], [
@@ -627,4 +628,139 @@ test("review fixes: sheet and skipped-pair order by (time - floor) * counts, lim
   assert.ok(Math.abs(skP.pairWith!.pairGoneMs - 0.95) < 0.002);
   const skSat = rP.skipped.find((s) => s.part === "q_sat")!;
   assert.equal(skSat.pairWith, null);
+});
+
+test("assign local-lessons fixes (gaps 1-4 & 6a): local-first full lessons, per-item origin, exact doors, change text/ms/margin", () => {
+  const longLocal = "Tried 4 edits on alpha_down_q6: split-K won +0.110 ms, unroll lost -0.025 ms. Second sentence with full server arrives (24/24 serial) and fixed cost (12.8 us/launch) that must never be cut off.";
+  const longForeign = "Foreign first sentence that is short enough. Second foreign sentence with extra background that must stay hidden on brief foreign lines.";
+  const store: LessonsStore = {
+    format: LESSONS_FORMAT_VERSION,
+    lessons: [
+      // 11 high-overlap foreign lessons (overlap=4) including one reopening a part:"all" door
+      {
+        id: "a-f-reopener", project: "proj-foreign", source: "f0", class: "conditional", measured_on: "chip_igpu",
+        was: { kind: "reads", text: "foreign assumption" }, now: longForeign,
+        holds_if: ["foreign cond"], concerns: ["memory", "reads", "overlap", "compute"],
+      },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `f-hi-${String(i).padStart(2, "0")}`, project: "proj-foreign", source: `f-${i}`, class: "predicted" as const,
+        measured_on: "chip_igpu", was: { kind: "rate" as const, text: `foreign rate ${i}` }, now: longForeign,
+        holds_if: ["foreign bus"], concerns: ["memory", "reads", "overlap", "compute"],
+      })),
+      // Project-less lesson whose measured_on matches device name alone (must stay not checked here)
+      {
+        id: "u-dev-only", source: "u0", class: "proven", measured_on: "chip_igpu",
+        was: { kind: "recording", text: "device match without project" }, now: longForeign,
+        holds_if: ["always"], concerns: ["memory", "reads", "overlap", "compute"],
+      },
+      // Same-project general lesson (overlap=1) and same-project + same-part lesson (overlap=1)
+      {
+        id: "omega-general", project: "proj-omega", source: "om-g", class: "proven", measured_on: "chip_igpu",
+        was: { kind: "overlap-free", text: "general omega assumption" }, now: longLocal,
+        holds_if: ["proj-omega decode"], concerns: ["chip_igpu"],
+      },
+      {
+        id: "omega-part-z", project: "proj-omega", source: "om-p", class: "proven", measured_on: "chip_igpu",
+        was: { kind: "rate", text: "alpha_down_q6 had no fixed-cost gap" }, now: longLocal,
+        holds_if: ["proj-omega decode"], concerns: ["alpha_down_q6"],
+      },
+    ],
+    closed: [
+      // Gap 4 non-matches: shared word "alpha", shared word "igpu", category "memory"
+      { id: "d-sibling", project: "proj-omega", measured_on: "chip_igpu", part: "alpha_gate_q4", what: "sibling alpha trick", when: "2026-12-28", because: "wrong kernel", rests_on: ["r"], reopened_by: [], state: "closed" },
+      { id: "d-subdev", project: "proj-foreign", measured_on: "igpu", part: "igpu", what: "other igpu trick", when: "2026-12-28", because: "other chip", rests_on: ["r"], reopened_by: [], state: "closed" },
+      { id: "d-cat", project: "proj-omega", measured_on: "chip_igpu", part: "memory", what: "category memory trick", when: "2026-12-28", because: "category only", rests_on: ["r"], reopened_by: [], state: "closed" },
+      // Gap 4 exact matches + Gap 3 origin cases:
+      { id: "d-local-exact", project: "proj-omega", measured_on: "chip_igpu", part: "alpha_down_q6", what: "local exact part door", when: "2026-12-29", because: "tried here", rests_on: ["r"], reopened_by: [], state: "closed" },
+      { id: "d-local-devgrp", project: "proj-omega", measured_on: "chip_igpu", part: "chip_igpu:alpha_down_q6", what: "local dev:group door", when: "2026-12-29", because: "dev:group exact", rests_on: ["r"], reopened_by: [], state: "closed" },
+      { id: "d-local-dev", project: "proj-omega", measured_on: "chip_igpu", part: "chip_igpu", what: "local device door", when: "2026-12-29", because: "exact device", rests_on: ["r"], reopened_by: [], state: "closed" },
+      { id: "d-foreign-samedev", project: "proj-foreign", measured_on: "chip_igpu", part: "all", what: "foreign door with same device name", when: "2026-12-28", because: "other proj", rests_on: ["r"], reopened_by: ["a-f-reopener"], state: "reopened" },
+      { id: "d-noproj-samedev", measured_on: "chip_igpu", part: "all", what: "unattributed door with same device name", when: "2026-12-28", because: "no project field", rests_on: ["r"], reopened_by: [], state: "closed" },
+      { id: "d-noproj-blank", part: "all", what: "unattributed door without device", when: "2026-12-28", because: "legacy store", rests_on: ["r"], reopened_by: [], state: "closed" },
+    ],
+  };
+
+  const m = mkModel("proj-omega", ["chip_igpu"], [
+    mkNode("alpha_down_q6", "chip_igpu", "alpha_down_q6", { floorUs: 500, bytes: 20e6, ops: 1e9 }),
+    mkNode("tail_node", "chip_igpu", "tail_node", { floorUs: 400 }),
+  ], [{ from: "alpha_down_q6", to: "tail_node", kind: "order", source: "prog" }], 2000);
+  const t = mkTable({ alpha_down_q6: [1500, 1500], tail_node: [500, 500] });
+  const changes: Change[] = [
+    {
+      id: "c_sym", text: "symmetric split-K pass", optional: true, needs: [], excludes: [],
+      touches: ["alpha_down_q6"],
+      effects: [{ kind: "time", target: "alpha_down_q6", forecast: { lo: 0.08, mid: 0.10, hi: 0.12, unit: "ms", source: "s" } }],
+      source: "s",
+    },
+    {
+      id: "c_asym", text: "asymmetric speculative preload", optional: true, needs: [], excludes: ["c_neg", "c_exact"],
+      touches: ["alpha_down_q6"],
+      effects: [{ kind: "time", target: "alpha_down_q6", forecast: { lo: 0.04, mid: 0.12, hi: 0.15, unit: "ms", source: "s" } }],
+      source: "s",
+    },
+    {
+      id: "c_neg", text: "slower unrolled loop", optional: true, needs: [], excludes: ["c_asym"],
+      touches: ["alpha_down_q6"],
+      effects: [{ kind: "time", target: "alpha_down_q6", forecast: { lo: -0.07, mid: -0.05, hi: -0.03, unit: "ms", source: "s" } }],
+      source: "s",
+    },
+    {
+      id: "c_exact", text: "zero-margin exact trim", optional: true, needs: [], excludes: ["c_asym"],
+      touches: ["alpha_down_q6"],
+      effects: [{ kind: "time", target: "alpha_down_q6", forecast: { lo: 0.03, mid: 0.03, hi: 0.03, unit: "ms", source: "s" } }],
+      source: "s",
+    },
+  ];
+  const rep = buildAssignments(m, t, mkChanges(m, t, changes), store, { target: 25 });
+  assert.deepEqual(rep.sheets.map((s) => s.part), ["alpha_down_q6"]);
+  const sh = rep.sheets[0], md = formatAssignmentSheet(sh);
+
+  // Gap 1: same-project + same-part comes FIRST, then same-project general; never pushed into "more"
+  assert.equal(sh.lessons[0].id, "omega-part-z");
+  assert.equal(sh.lessons[1].id, "omega-general");
+  assert.equal(sh.moreLessons?.count, 4); // 12 foreign/unattributed brief lessons -> 8 kept, 4 in "more"
+
+  // Gap 2: same-project lessons printed in full; foreign project stays short even when reopening a door
+  assert.equal(sh.lessons[0].full, true);
+  assert.equal(sh.lessons[1].full, true);
+  assert.equal(md.split("Second sentence with full server arrives").length - 1, 2);
+  const fReop = sh.lessons.find((l) => l.id === "a-f-reopener")!;
+  assert.equal(fReop.full, false);
+  for (const l of sh.lessons.slice(2)) assert.equal(l.full, false);
+  assert.ok(!md.includes("Second foreign sentence"), "foreign lessons must stay short");
+
+  // Gap 3: origin per lesson & per door only; missing project or matching device name alone -> not checked here
+  assert.equal(sh.lessons[0].local, true);
+  assert.doesNotMatch(sh.lessons[0].origin, /not checked here/);
+  for (const l of sh.lessons.slice(2)) {
+    assert.equal(l.local, false, `${l.id} must not be local`);
+    assert.match(l.origin, /not checked here/);
+  }
+  const doorById = new Map(sh.alreadyTried.closedDoors.map((d) => [d.id, d]));
+  assert.equal(doorById.get("d-local-exact")?.local, true);
+  assert.equal(doorById.get("d-local-devgrp")?.local, true);
+  assert.equal(doorById.get("d-local-dev")?.local, true);
+  assert.equal(doorById.get("d-foreign-samedev")?.local, false);
+  assert.match(doorById.get("d-foreign-samedev")!.origin, /seen on proj-foreign, not checked here/);
+  assert.equal(doorById.get("d-noproj-samedev")?.local, false);
+  assert.match(doorById.get("d-noproj-samedev")!.origin, /seen on chip_igpu, not checked here/);
+  assert.equal(doorById.get("d-noproj-blank")?.local, false);
+  assert.match(doorById.get("d-noproj-blank")!.origin, /seen on another project, not checked here/);
+
+  // Gap 4: exact part/device/all match only (no shared word "alpha" or "igpu", no category "memory")
+  assert.equal(doorById.has("d-sibling"), false);
+  assert.equal(doorById.has("d-subdev"), false);
+  assert.equal(doorById.has("d-cat"), false);
+  assert.equal(sh.alreadyTried.closedDoors.length, 6);
+
+  // Gap 6a: alreadyTried.changes carries text, ms, margin (symmetric, asymmetric, negative without "+-", zero-margin)
+  const chById = new Map(sh.alreadyTried.changes.map((c) => [c.id, c]));
+  assert.equal(chById.get("c_sym")?.text, "symmetric split-K pass");
+  assert.ok(Math.abs(chById.get("c_sym")!.ms! - 0.1) < 1e-3);
+  assert.ok(Math.abs(chById.get("c_sym")!.marginMs! - 0.02) < 1e-3);
+  assert.match(md, /c_sym: symmetric split-K pass \(in set, alone \+5\.26%, \+0\.100 ± 0\.020 ms\)/);
+  assert.match(md, /c_asym: asymmetric speculative preload \(in set, alone \+6\.38%, \+0\.120 \(\+0\.040\.\.\+0\.150\) ms\)/);
+  assert.match(md, /c_neg: slower unrolled loop \(out, alone -2\.44%, -0\.050 ± 0\.020 ms\)/);
+  assert.doesNotMatch(md, /\+-/);
+  assert.match(md, /c_exact: zero-margin exact trim \(out, alone \+1\.52%, \+0\.030 ms\)/);
 });

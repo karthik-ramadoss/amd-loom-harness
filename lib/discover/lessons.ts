@@ -67,28 +67,36 @@ export function checkLessons(store: LessonsStore): { ok: boolean; errors: string
 }
 
 export function lessonOrigin(lesson: Lesson, project: string, deviceId: string): { local: boolean; text: string } {
-  const local = (!lesson.project || lesson.project.toLowerCase() === project.toLowerCase()) && splitToks(lesson.measured_on).has(deviceId.toLowerCase());
+  const local = !!lesson.project && lesson.project.toLowerCase() === project.toLowerCase() && splitToks(lesson.measured_on).has(deviceId.toLowerCase());
   const holds = lesson.holds_if.join("; ");
   return { local, text: local ? `seen on ${lesson.measured_on}; holds if: ${holds}` : `seen on ${lesson.measured_on}, not checked here; holds if: ${holds}` };
 }
-export function closedDoorOrigin(door: ClosedDoor, project: string, deviceId: string, store?: LessonsStore): { local: boolean; text: string } {
-  const pLow = project.toLowerCase(), dLow = deviceId.toLowerCase(), reopeners = door.reopened_by.map((id) => store?.lessons.find((l) => l.id === id)).filter((l): l is Lesson => !!l);
-  const dProj = door.project ?? store?.project ?? (reopeners.length && reopeners.every((l) => l.project) ? reopeners[0].project : undefined);
-  const projOk = !dProj || dProj.toLowerCase() === pLow, dt = splitToks(`${door.what} ${door.part} ${door.state}`);
-  const local = door.measured_on ? (projOk && splitToks(door.measured_on).has(dLow)) : dProj ? (projOk && (!reopeners.length || reopeners.some((l) => lessonOrigin(l, project, deviceId).local))) : (!!store?.lessons.some((l) => lessonOrigin(l, project, deviceId).local) || dt.has(dLow) || dt.has(pLow));
-  const place = door.measured_on ?? (projOk ? reopeners[0]?.measured_on : dProj) ?? dProj ?? "another project";
+export function closedDoorOrigin(door: ClosedDoor, project: string, deviceId: string, _store?: LessonsStore): { local: boolean; text: string } {
+  const projOk = !!door.project && door.project.toLowerCase() === project.toLowerCase();
+  const local = projOk && (!door.measured_on || splitToks(door.measured_on).has(deviceId.toLowerCase()));
+  const place = projOk ? (door.measured_on ?? door.project ?? "another project") : (door.project ?? door.measured_on ?? "another project");
   return { local, text: local ? "seen here" : `seen on ${place}, not checked here` };
 }
-export const matchClosedDoors = (store: LessonsStore, tags: Set<string>): ClosedDoor[] =>
-  store.closed.filter((d) => { const p = d.part.toLowerCase(); return p === "all" || tags.has(p) || p.split(/[:._\-\s]+/).some((t) => t && tags.has(t)); });
-export function matchLessons(store: LessonsStore, tags: Set<string>, openKinds: Set<AssumptionKind>, doors: ClosedDoor[]): Array<{ lesson: Lesson; full: boolean; overlap: number }> {
-  const reopeners = new Set(doors.flatMap((d) => d.reopened_by)), doorKeys = new Set(doors.flatMap((d) => [d.id, d.what].filter(nonEmpty))), out: Array<{ lesson: Lesson; full: boolean; overlap: number }> = [];
+export const matchClosedDoors = (store: LessonsStore, names: Set<string>): ClosedDoor[] =>
+  store.closed.filter((d) => { const p = d.part.toLowerCase(); return p === "all" || names.has(p); });
+export function matchLessons(
+  store: LessonsStore, tags: Set<string>, openKinds: Set<AssumptionKind>, doors: ClosedDoor[],
+  opts?: { project?: string; exactParts?: Set<string> },
+): Array<{ lesson: Lesson; full: boolean; localPart: boolean; sameProject: boolean; overlap: number }> {
+  const reopeners = new Set(doors.flatMap((d) => d.reopened_by)), doorKeys = new Set(doors.flatMap((d) => [d.id, d.what].filter(nonEmpty)));
+  const projLow = opts?.project?.toLowerCase(), exact = opts?.exactParts;
+  const out: Array<{ lesson: Lesson; full: boolean; localPart: boolean; sameProject: boolean; overlap: number }> = [];
   for (const l of store.lessons) {
+    const concerns = [...new Set(l.concerns.map((x) => x.toLowerCase()))];
+    const sameProject = !!projLow && !!l.project && l.project.toLowerCase() === projLow;
+    const localPart = sameProject && !!exact && concerns.some((c) => exact.has(c));
+    const foreignProj = !!projLow && !!l.project && !sameProject;
     const reopens = reopeners.has(l.id) || (l.reopens ?? []).some((r) => doorKeys.has(r)), hitsOpen = openKinds.has(l.was.kind);
-    let overlap = 0; for (const c of new Set(l.concerns.map((x) => x.toLowerCase()))) if (tags.has(c)) overlap++;
-    if (reopens || hitsOpen || overlap > 0) out.push({ lesson: l, full: reopens || hitsOpen, overlap });
+    let overlap = 0; for (const c of concerns) if (tags.has(c)) overlap++;
+    if (localPart || reopens || hitsOpen || overlap > 0)
+      out.push({ lesson: l, full: sameProject || (!foreignProj && (reopens || hitsOpen)), localPart, sameProject, overlap });
   }
-  return out.sort((a, b) => Number(b.full) - Number(a.full) || b.overlap - a.overlap || a.lesson.id.localeCompare(b.lesson.id));
+  return out.sort((a, b) => Number(b.localPart) - Number(a.localPart) || Number(b.sameProject) - Number(a.sameProject) || Number(b.full) - Number(a.full) || b.overlap - a.overlap || a.lesson.id.localeCompare(b.lesson.id));
 }
 const effSig = (x: { effects?: Change["effects"]; dropEdges?: Change["dropEdges"]; uses?: Change["uses"] }): string => JSON.stringify({
   e: (x.effects ?? []).map((e) => [e.kind, e.target, e.forecast.lo, e.forecast.mid, e.forecast.hi, e.forecast.unit, e.when ?? null, e.where ?? null]).sort(),

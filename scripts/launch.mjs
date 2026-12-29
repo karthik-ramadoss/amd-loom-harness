@@ -1412,7 +1412,7 @@ export async function main(argv) {
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
   }
   if (opts.cmd === "discover") {
-    const o = options(opts.rest, ["--target", "--limits", "--without", "--max-nodes", "--lessons", "--anchor-ms", "--proposals", "--gpu-budget", "--offline-test", "--out", "--unit", "--model", "--table", "--source", "--measured-on", "--effect"], ["--json", "--from-mandatory"]);
+    const o = options(opts.rest, ["--target", "--limits", "--without", "--max-nodes", "--lessons", "--anchor-ms", "--proposals", "--gpu-budget", "--offline-test", "--out", "--unit", "--model", "--table", "--source", "--measured-on", "--effect", "--budget", "--explore", "--seed", "--loss-rate", "--plan", "--actual-seconds"], ["--json", "--from-mandatory"]);
     const [sub, a1, a2, a3] = o._;
     const crypto = await import("node:crypto");
     const { loadModel, loadTable } = await import("../lib/discover/model.ts");
@@ -1455,11 +1455,27 @@ export async function main(argv) {
       }
       return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatAssignmentsReport(rep));
     }
+    if (sub === "plan" && a1) {
+      const num = (k) => (o[k]?.[0] !== undefined ? Number(o[k][0]) : undefined), budget = Number(o["--budget"]?.[0] ?? opts.budget);
+      if (!Number.isFinite(budget) || budget <= 0) throw new Error("discover plan requires --budget S (positive seconds)");
+      const { loadExperiments, planExperiments, formatPlanReport } = await import("../lib/discover/plan.ts");
+      const { loadLessons } = await import("../lib/discover/lessons.ts");
+      const ePath = path.resolve(cwd, a1), lessons = o["--lessons"]?.length ? loadLessons(o["--lessons"].map((f) => path.resolve(cwd, f))) : undefined;
+      const rep = planExperiments(loadExperiments(ePath), { budget, explore: num("--explore"), seed: num("--seed"), lossRate: num("--loss-rate"), lessons });
+      const p = path.parse(ePath), outPath = o["--out"]?.[0] ? path.resolve(cwd, o["--out"][0]) : path.join(p.dir, `${p.name}.plan.json`);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true }); fs.writeFileSync(outPath, `${JSON.stringify(rep, null, 2)}\n`);
+      return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : `${formatPlanReport(rep)}\nsaved: ${outPath}`);
+    }
     if (sub === "lessons-check" && o._.length >= 2) {
       const { loadLessons, checkLessons } = await import("../lib/discover/lessons.ts");
       const r = checkLessons(loadLessons(o._.slice(1).map((f) => path.resolve(cwd, f))));
       console.log(o["--json"] ? JSON.stringify(r, null, 2) : r.ok ? "ok: lessons store valid" : `invalid:\n  ${r.errors.join("\n  ")}`);
       return void (process.exitCode = r.ok ? 0 : 1);
+    }
+    if (sub === "draft-lesson" && o["--plan"]?.[0] && a1 && a2 !== undefined) {
+      const { loadPlan, draftLessonFromPlan } = await import("../lib/discover/plan.ts");
+      const actualSeconds = o["--actual-seconds"]?.[0] !== undefined ? Number(o["--actual-seconds"][0]) : undefined;
+      return void console.log(JSON.stringify(draftLessonFromPlan(loadPlan(path.resolve(cwd, o["--plan"][0])), a1, Number(a2), { actualSeconds, source: o["--source"]?.[0], measuredOn: o["--measured-on"]?.[0] }), null, 2));
     }
     if (sub === "draft-lesson" && a1 && a2 && a3 !== undefined) {
       const { loadChanges } = await import("../lib/discover/changes.ts");
@@ -1469,7 +1485,7 @@ export async function main(argv) {
       const d = draftLesson(loadChanges(path.resolve(cwd, a1)), a2, Number(a3), { unit: o["--unit"]?.[0], target: o["--effect"]?.[0], model, table, source: o["--source"]?.[0], measuredOn: o["--measured-on"]?.[0] });
       return void console.log(JSON.stringify(d, null, 2));
     }
-    throw new Error("usage: loom-pi discover limits|search|assign|lessons-check|draft-lesson ...");
+    throw new Error("usage: loom-pi discover limits|search|assign|plan|lessons-check|draft-lesson ...");
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

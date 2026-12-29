@@ -16,8 +16,10 @@ export interface MissingReport { format: typeof MISSING_FORMAT_VERSION; targetPc
 export function computeMissing(
   ctx: ModelCtx, file: ChangesFile, topSets: string[][], targetPct: number,
   certs: Array<{ class: EvidenceClass; assumptions: CertAssumption[] }>, without: Set<string>,
+  opts?: { targetMs?: number; refGainPct?: (totalUs: number) => number },
 ): MissingReport {
-  const S = ctx.table.steps, targetMs = (ctx.baseTotalUs / (1 + targetPct / 100)) / S / 1e3;
+  const S = ctx.table.steps, targetMs = opts?.targetMs ?? (ctx.baseTotalUs / (1 + targetPct / 100)) / S / 1e3;
+  const gp = (ev: SetEvalResult) => opts?.refGainPct ? opts.refGainPct(ev.totalUs) : ev.gainPct;
   const byNode = ctx.model.nodes.length <= 40, partMap = new Map<string, string[]>();
   for (const n of ctx.model.nodes) if (!n.hidden) {
     const k = byNode ? n.id : `${n.device}:${n.group}`;
@@ -64,18 +66,30 @@ export function computeMissing(
       + (partial.length ? ` In part on ${partial.join(", ")}.` : "")
       + (opTxt ? ` Assumptions to break: ${opTxt}.` : "")
       + (memTxt ? ` Free memory: ${memTxt}.` : "");
-    sets.push({ set: ids, stepMs: t0, targetMs, missingMs, gainPct: { lo: lo.gainPct, mid: ev.gainPct, hi: hi.gainPct }, parts, assumptionsToBreak, freeMemoryBytes: ev.freeBytes, guardrails, conditionsLearned: ev.activeConditions, summary });
+    sets.push({ set: ids, stepMs: t0, targetMs, missingMs, gainPct: { lo: gp(lo), mid: gp(ev), hi: gp(hi) }, parts, assumptionsToBreak, freeMemoryBytes: ev.freeBytes, guardrails, conditionsLearned: ev.activeConditions, summary });
   }
   return { format: MISSING_FORMAT_VERSION, targetPct, workload: ctx.workload, sets };
 }
 
 export function formatSearchReport(rep: SearchReport): string {
-  const lines = [`discover search (${rep.project}, ${rep.steps} steps): base ${rep.baseStepMs.toFixed(3)} ms (${rep.baseTokensPerSec.toFixed(2)} tok/s)`];
+  const refTxt = rep.referenceStepMs != null || rep.anchorStepMs != null ? ` [ref ${(rep.referenceStepMs ?? rep.baseStepMs).toFixed(3)} ms${rep.anchorStepMs != null ? `, anchor ${rep.anchorStepMs.toFixed(3)} ms` : ""}]` : "";
+  const lines = [`discover search (${rep.project}, ${rep.steps} steps): base ${rep.baseStepMs.toFixed(3)} ms (${rep.baseTokensPerSec.toFixed(2)} tok/s)${refTxt}`];
   if (rep.workloadMismatch.length) return [...lines, `unknown: workload mismatch (${rep.workloadMismatch.join("; ")})`].join("\n");
   for (const [tp, t] of Object.entries(rep.targets)) {
     lines.push(`\nTarget +${tp}%: ${t.verdict} (${t.class}, ${t.scope}) — ${t.reason} [visited ${t.nodesVisited}, pruned ${t.nodesPruned}, coverage ${(t.coverage * 100).toFixed(1)}%]`);
     for (const s of t.minimalSets) lines.push(`  set [${s.ids.join(" + ")}]: +${s.gainPct.lo.toFixed(2)} / +${s.gainPct.mid.toFixed(2)} / +${s.gainPct.hi.toFixed(2)}% (top sensitivity: ${s.sensitivity[0]?.id ?? "-"})`);
-    if (t.missing) for (const ms of t.missing.sets) lines.push(`  still missing: ${ms.summary}`);
+    if (t.missing) for (const ms of t.missing.sets) {
+      lines.push(`  still missing: ${ms.summary}`);
+      const shown = ms.parts.filter((p) => p.counts >= 0.01 || p.goneMs > 1e-3 || p.needCut !== null);
+      if (shown.length) {
+        lines.push("    part | today ms | counts | at zero ms | need cut");
+        for (const p of shown) lines.push(`    ${p.part} | ${p.todayMs.toFixed(3)} | ${(p.counts * 100).toFixed(0)}% | ${p.goneMs.toFixed(3)} | ${p.needCut === null ? "n/a" : `${(p.needCut * 100).toFixed(1)}%`}`);
+      }
+    }
+  }
+  if (rep.withoutDiff) {
+    lines.push(`\nWithout [${rep.withoutDiff.dropped.join(", ")}]:`);
+    for (const [tp, d] of Object.entries(rep.withoutDiff.byTarget)) lines.push(`  +${tp}%: ${d.beforeVerdict} -> ${d.afterVerdict}${d.reopened ? " (reopened)" : ""} (+${d.addedSets.length}/-${d.removedSets.length} sets)`);
   }
   lines.push("\nChanges (result vs worth):");
   const tps = Object.keys(rep.targets).map(Number);

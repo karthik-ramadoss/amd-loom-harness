@@ -17,8 +17,11 @@ export interface ChangeSummary {
 }
 export interface TargetSearchResult { targetPct: number; verdict: TargetVerdict; class: EvidenceClass; scope: EvidenceScope; reason: string; minimalSets: MinimalSetEntry[]; bestSet: MinimalSetEntry | null; coverage: number; maxOpenBoundPct: number | null; nodesVisited: number; nodesPruned: number; certificates: PruneCertificate[]; missing: MissingReport | null; }
 export interface WithoutDiff { dropped: string[]; byTarget: Record<number, { reopened: boolean; beforeVerdict: TargetVerdict; afterVerdict: TargetVerdict; addedSets: string[][]; removedSets: string[][] }>; }
-export interface SearchOptions { targets?: number[]; without?: string[]; maxNodes?: number; groupLimits?: GroupLimitSpec[]; recordingPath?: string; recordingSha256?: string; }
-export interface SearchReport { project: string; steps: number; workload: Workload; workloadMismatch: string[]; baseStepMs: number; baseTokensPerSec: number; targets: Record<number, TargetSearchResult>; changes: ChangeSummary[]; withoutDiff?: WithoutDiff; }
+export interface SearchOptions { targets?: number[]; without?: string[]; maxNodes?: number; groupLimits?: GroupLimitSpec[]; recordingPath?: string; recordingSha256?: string; fromMandatory?: boolean; anchorMs?: number; }
+export interface SearchReport { project: string; steps: number; workload: Workload; workloadMismatch: string[]; baseStepMs: number; baseTokensPerSec: number; referenceStepMs?: number; anchorStepMs?: number; targets: Record<number, TargetSearchResult>; changes: ChangeSummary[]; withoutDiff?: WithoutDiff; }
+interface RefBase { refTotalUs: number; anchorTotalUs: number | null; mandUncertain: boolean; custom: boolean; }
+const targetUsFor = (tp: number, r: RefBase) => r.anchorTotalUs != null ? r.refTotalUs - (r.anchorTotalUs - r.anchorTotalUs / (1 + tp / 100)) : r.refTotalUs / (1 + tp / 100);
+const gainFor = (us: number, r: RefBase) => !Number.isFinite(us) ? -Infinity : r.anchorTotalUs != null ? (() => { const e = r.anchorTotalUs - (r.refTotalUs - us); return e > 0 ? (r.anchorTotalUs / e - 1) * 100 : Infinity; })() : us > 0 ? (r.refTotalUs / us - 1) * 100 : Infinity;
 const nameMatch = (a: string, b: string) => a === "*" || b === "*" || a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
 const breaksKind = (c: Change, kind: CertAssumption["kind"], on: string[]) => (c.breaks ?? []).some((b) => b.kind === kind && b.on.some((x) => on.some((y) => nameMatch(x, y))));
 function closeNode(U: Set<string>, X: Set<string>, O: Set<string>, byId: Map<string, Change>): boolean {
@@ -46,9 +49,9 @@ function boundUsable(b: BoundSpec | undefined, ownerId: string, uoList: Change[]
   return { ok: true, cls, assumps };
 }
 
-function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<string>, O0: Set<string>, targetPct: number, without: Set<string>, byId: Map<string, Change>, cands: Map<string, ReturnType<typeof toCandidate>>, allParts: string[], badFams: Set<string>, badBounds: Set<string>): { prune: boolean; boundGainPct: number; cls: EvidenceClass; cert?: PruneCertificate } {
+function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<string>, O0: Set<string>, targetPct: number, without: Set<string>, byId: Map<string, Change>, cands: Map<string, ReturnType<typeof toCandidate>>, allParts: string[], badFams: Set<string>, badBounds: Set<string>, ref: RefBase): { prune: boolean; boundGainPct: number; cls: EvidenceClass; cert?: PruneCertificate } {
   const U = new Set(U0), X = new Set(X0), O = new Set(O0), S = ctx.table.steps;
-  const todayNs = Math.round(ctx.baseTotalUs * 1000), targetNs = Math.floor((todayNs * 100) / (100 + targetPct));
+  const todayNs = Math.round(ref.refTotalUs * 1000), targetNs = ref.custom ? Math.floor(targetUsFor(targetPct, ref) * 1000) : Math.floor((todayNs * 100) / (100 + targetPct));
   const mkCert = (cls: EvidenceClass, boundNs: number, boundGainPct: number, reason: string, assumptions: CertAssumption[]): PruneCertificate => ({ node: { used: [...U].sort(), excluded: [...X].sort(), open: [...O].sort() }, class: cls, scope: "traces", boundGainPct, todayNs, boundNs, targetNs, reason, assumptions });
   if (!closeNode(U, X, O, byId)) return { prune: true, boundGainPct: -Infinity, cls: "proven", cert: mkCert("proven", Infinity, -Infinity, "needs/excludes conflict", []) };
   const uList = [...U].map((id) => byId.get(id)!), oList = [...O].map((id) => byId.get(id)!), uoList = [...uList, ...oList];
@@ -167,23 +170,25 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
   } else clsIn.push({ class: "conditional", reason: "tokens-kept" });
   const perStep = dropEdges.length ? replay(ctx.model, ctx.table, { nodeTimes, dropEdges, allowOverlap: true }).perStepUs : fastPerStepUs(ctx, durs);
   let lbTotalUs = 0; for (let s = 0; s < S; s++) lbTotalUs += minShare[s] * perStep[s];
-  const boundNs = Math.floor(lbTotalUs * 1000), boundGainPct = lbTotalUs > 0 ? (ctx.baseTotalUs / lbTotalUs - 1) * 100 : Infinity;
+  if (ref.mandUncertain) clsIn.push({ class: "predicted", reason: "uncertain mandatory baseline" });
+  if (ref.anchorTotalUs != null) clsIn.push({ class: "conditional", reason: "anchor shift" });
+  const boundNs = Math.floor(lbTotalUs * 1000), boundGainPct = gainFor(lbTotalUs, ref);
   const cl = classify(clsIn.length ? clsIn : [{ class: "conditional", reason: "recording" }]);
   return (cl.mayPrune && boundNs > targetNs) ? { prune: true, boundGainPct, cls: cl.class, cert: mkCert(cl.class, boundNs, boundGainPct, `certified bound +${boundGainPct.toFixed(2)}% < +${targetPct}%`, assumps) } : { prune: false, boundGainPct, cls: cl.class };
 }
-function evalEntry(ctx: ModelCtx, file: ChangesFile, ids: string[], without: Set<string>): MinimalSetEntry {
-  const sel = new Set(ids), lo = evalSet(ctx, file, sel, "lo", { without }), mid = evalSet(ctx, file, sel, "mid", { without }), hi = evalSet(ctx, file, sel, "hi", { without });
-  const sensitivity = ids.map((id) => { const eL = evalSet(ctx, file, sel, "mid", { without, overridesQ: { [id]: "lo" }, fast: true }), eH = evalSet(ctx, file, sel, "mid", { without, overridesQ: { [id]: "hi" }, fast: true }); return { id, loGainPct: eL.gainPct, hiGainPct: eH.gainPct, swingPct: Math.abs(eH.gainPct - eL.gainPct) }; }).sort((a, b) => b.swingPct - a.swingPct || a.id.localeCompare(b.id));
-  return { ids, gainPct: { lo: lo.gainPct, mid: mid.gainPct, hi: hi.gainPct }, stepMs: { lo: lo.stepMs, mid: mid.stepMs, hi: hi.stepMs }, tokensPerSec: { lo: lo.tokensPerSec, mid: mid.tokensPerSec, hi: hi.tokensPerSec }, conditions: mid.activeConditions, sensitivity };
+function evalEntry(ctx: ModelCtx, file: ChangesFile, ids: string[], without: Set<string>, ref: RefBase): MinimalSetEntry {
+  const sel = new Set(ids), lo = evalSet(ctx, file, sel, "lo", { without }), mid = evalSet(ctx, file, sel, "mid", { without }), hi = evalSet(ctx, file, sel, "hi", { without }), g = (ev: SetEvalResult) => gainFor(ev.totalUs, ref);
+  const sensitivity = ids.map((id) => { const eL = evalSet(ctx, file, sel, "mid", { without, overridesQ: { [id]: "lo" }, fast: true }), eH = evalSet(ctx, file, sel, "mid", { without, overridesQ: { [id]: "hi" }, fast: true }); return { id, loGainPct: g(eL), hiGainPct: g(eH), swingPct: Math.abs(g(eH) - g(eL)) }; }).sort((a, b) => b.swingPct - a.swingPct || a.id.localeCompare(b.id));
+  return { ids, gainPct: { lo: g(lo), mid: g(mid), hi: g(hi) }, stepMs: { lo: lo.stepMs, mid: mid.stepMs, hi: hi.stepMs }, tokensPerSec: { lo: lo.tokensPerSec, mid: mid.tokensPerSec, hi: hi.tokensPerSec }, conditions: mid.activeConditions, sensitivity };
 }
-function fallbackSets(ctx: ModelCtx, file: ChangesFile, mand: Set<string>, byId: Map<string, Change>, without: Set<string>): string[][] {
+function fallbackSets(ctx: ModelCtx, file: ChangesFile, mand: Set<string>, byId: Map<string, Change>, without: Set<string>, ref: RefBase): string[][] {
   const cands: Array<{ ids: string[]; gainPct: number }> = [], seen = new Set<string>();
-  const add = (base: Set<string>) => { const s = new Set(base); if (!closeNode(s, new Set(), new Set(), byId)) return; const ids = [...s].sort(), k = ids.join("\0"); if (seen.has(k)) return; seen.add(k); const ev = evalSet(ctx, file, s, "mid", { without, fast: true }); if (ev.feasible) cands.push({ ids, gainPct: ev.gainPct }); };
+  const add = (base: Set<string>) => { const s = new Set(base); if (!closeNode(s, new Set(), new Set(), byId)) return; const ids = [...s].sort(), k = ids.join("\0"); if (seen.has(k)) return; seen.add(k); const ev = evalSet(ctx, file, s, "mid", { without, fast: true }); if (ev.feasible) cands.push({ ids, gainPct: gainFor(ev.totalUs, ref) }); };
   add(mand); for (const c of file.changes) add(new Set([...mand, c.id]));
   return cands.sort((a, b) => b.gainPct - a.gainPct || a.ids.length - b.ids.length).slice(0, 3).map((x) => x.ids);
 }
-function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: Set<string>, maxNodes: number, badFams: Set<string>, badBounds: Set<string>, famCerts: Record<number, Array<{ class: EvidenceClass; assumptions: CertAssumption[] }>>) {
-  const byId = new Map(file.changes.map((c) => [c.id, c])), cands = new Map(file.changes.map((c) => [c.id, toCandidate(c)]));
+function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: Set<string>, maxNodes: number, badFams: Set<string>, badBounds: Set<string>, famCerts: Record<number, Array<{ class: EvidenceClass; assumptions: CertAssumption[] }>>, ref: RefBase) {
+  const byId = new Map(file.changes.map((c) => [c.id, c])), cands = new Map(file.changes.map((c) => [c.id, toCandidate(c)])), g = (ev: SetEvalResult) => gainFor(ev.totalUs, ref);
   const allParts = [...new Set([...ctx.model.nodes.flatMap((n) => [n.id, n.group, n.device]), ...ctx.model.devices.map((d) => d.id)])];
   const mand = new Set(file.changes.filter((c) => !c.optional).map((c) => c.id)), opt = file.changes.filter((c) => c.optional).map((c) => c.id);
   const hiScore = new Map(file.changes.map((c) => [c.id, c.effects.reduce((s, e) => s + (e.kind === "time" ? Math.max(0, forecastVal(e, "hi")) : e.kind === "steps" ? 50 : 0), 0)]));
@@ -197,12 +202,12 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
     while (queue.length && visited < maxNodes) {
       queue.sort((a, b) => b.prio - a.prio || a.U.size - b.U.size);
       const cur = queue.shift()!; visited++;
-      const nb = nodeBound(ctx, file, cur.U, cur.X, cur.O, targetPct, without, byId, cands, allParts, badFams, badBounds);
+      const nb = nodeBound(ctx, file, cur.U, cur.X, cur.O, targetPct, without, byId, cands, allParts, badFams, badBounds, ref);
       if (nb.prune) { pruned++; covered += Math.pow(2, cur.O.size); if (nb.cert) certs.push(nb.cert); continue; }
       if (cur.O.size === 0) {
         covered += 1; unprunedLeaves++;
         const ev = evalSet(ctx, file, cur.U, "mid", { without, fast: true });
-        if (ev.feasible) { const ids = [...cur.U].sort(); feas.push({ ids, gainPct: ev.gainPct }); allFeas.set(ids.join("\0"), { ids, gainPct: ev.gainPct }); if (ev.gainPct >= targetPct - 1e-9) hits.push(ids); }
+        if (ev.feasible) { const ids = [...cur.U].sort(), gp = g(ev); feas.push({ ids, gainPct: gp }); allFeas.set(ids.join("\0"), { ids, gainPct: gp }); if (gp >= targetPct - 1e-9) hits.push(ids); }
         continue;
       }
       const pick = [...cur.O].sort((a, b) => (hiScore.get(b) ?? 0) - (hiScore.get(a) ?? 0) || a.localeCompare(b))[0];
@@ -213,9 +218,9 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
     }
     const truncated = queue.length > 0, coverage = totalLeaves > 0 ? Math.min(1, covered / totalLeaves) : 1;
     const minIds = hits.filter((s) => !hits.some((t) => t.length < s.length && t.every((x) => s.includes(x)))).sort((a, b) => a.length - b.length || a.join(",").localeCompare(b.join(",")));
-    const minimalSets = minIds.map((ids) => evalEntry(ctx, file, ids, without));
+    const minimalSets = minIds.map((ids) => evalEntry(ctx, file, ids, without, ref));
     feas.sort((a, b) => b.gainPct - a.gainPct || a.ids.length - b.ids.length);
-    const bestSet = feas.length ? evalEntry(ctx, file, feas[0].ids, without) : null;
+    const bestSet = feas.length ? evalEntry(ctx, file, feas[0].ids, without, ref) : null;
     hitByTarget.set(targetPct, hits);
     let verdict: TargetVerdict, cls: EvidenceClass = "predicted", reason = "";
     if (minimalSets.length) { verdict = "possible in the model"; reason = `${minimalSets.length} minimal set(s) reach +${targetPct}%`; }
@@ -223,8 +228,8 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
     else if (unprunedLeaves === 0) { verdict = "excluded"; cls = classify(certs.map((c) => ({ class: c.class, reason: c.reason }))).class; reason = certs[0]?.reason ?? "certified below target"; }
     else { verdict = "unlikely"; reason = bestSet ? `best set reaches +${bestSet.gainPct.mid.toFixed(2)}% (range +${bestSet.gainPct.lo.toFixed(2)}..+${bestSet.gainPct.hi.toFixed(2)}%)` : "no feasible set"; }
     const weak = minimalSets.length > 0 && minimalSets.every((s) => s.gainPct.lo < targetPct);
-    const missSets = feas.length ? feas.slice(0, 3).map((x) => x.ids) : fallbackSets(ctx, file, mand, byId, without);
-    const missing = (verdict !== "possible in the model" || weak) ? computeMissing(ctx, file, missSets, targetPct, [...certs, ...(famCerts[targetPct] ?? [])], without) : null;
+    const missSets = feas.length ? feas.slice(0, 3).map((x) => x.ids) : fallbackSets(ctx, file, mand, byId, without, ref);
+    const missing = (verdict !== "possible in the model" || weak) ? computeMissing(ctx, file, missSets, targetPct, [...certs, ...(famCerts[targetPct] ?? [])], without, { targetMs: targetUsFor(targetPct, ref) / ctx.table.steps / 1e3, refGainPct: (u) => gainFor(u, ref) }) : null;
     const rawMaxOpen = truncated ? Math.max(...queue.map((q) => q.boundPct)) : null;
     targetRes[targetPct] = { targetPct, verdict, class: cls, scope: "traces", reason, minimalSets, bestSet, coverage, maxOpenBoundPct: rawMaxOpen !== null && Number.isFinite(rawMaxOpen) ? rawMaxOpen : null, nodesVisited: visited, nodesPruned: pruned, certificates: certs, missing };
   }
@@ -233,12 +238,12 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
   const aloneMap = new Map<string, { lo: number; mid: number; hi: number } | null>();
   for (const c of file.changes) {
     const sel = new Set([...mand, c.id]), ev = closeNode(sel, new Set(), new Set(), byId) ? evalSet(ctx, file, sel, "mid", { without, fast: true }) : null;
-    aloneMap.set(c.id, ev?.feasible ? { lo: evalSet(ctx, file, sel, "lo", { without, fast: true }).gainPct, mid: ev.gainPct, hi: evalSet(ctx, file, sel, "hi", { without, fast: true }).gainPct } : null);
+    aloneMap.set(c.id, ev?.feasible ? { lo: g(evalSet(ctx, file, sel, "lo", { without, fast: true })), mid: g(ev), hi: g(evalSet(ctx, file, sel, "hi", { without, fast: true })) } : null);
   }
   const changes: ChangeSummary[] = file.changes.map((c) => {
     const resMap: ChangeSummary["result"] = {}, inTgt: Record<number, string[][]> = {}, opens: Record<number, string[]> = {}, alone = aloneMap.get(c.id) ?? null;
     for (const tp of targets) {
-      const Ua = new Set([...mand, c.id]), nb = nodeBound(ctx, file, Ua, new Set(allIds.filter((x) => !Ua.has(x))), new Set(), tp, without, byId, cands, allParts, badFams, badBounds);
+      const Ua = new Set([...mand, c.id]), nb = nodeBound(ctx, file, Ua, new Set(allIds.filter((x) => !Ua.has(x))), new Set(), tp, without, byId, cands, allParts, badFams, badBounds, ref);
       if (alone && alone.mid >= tp - 1e-9) resMap[tp] = { status: "reaches", text: `reaches +${tp}% alone (+${alone.mid.toFixed(2)}%)`, maxGainPct: alone.hi, class: "predicted", scope: "traces" };
       else if (nb.prune) resMap[tp] = { status: "excluded", text: `excluded alone for +${tp}%, at most +${Number.isFinite(nb.boundGainPct) ? nb.boundGainPct.toFixed(2) : "0"}% (${nb.cls}, scope: traces)`, maxGainPct: Number.isFinite(nb.boundGainPct) ? nb.boundGainPct : null, class: nb.cls, scope: "traces" };
       else if (!alone) resMap[tp] = { status: "infeasible", text: `infeasible alone for +${tp}%`, maxGainPct: null, class: nb.cls, scope: "traces" };
@@ -251,7 +256,7 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
       const sO = new Set([...mand, o]), sOB = new Set([...mand, o, c.id]);
       const eO = closeNode(sO, new Set(), new Set(), byId) ? evalSet(ctx, file, sO, "mid", { without, fast: true }) : null;
       const eOB = closeNode(sOB, new Set(), new Set(), byId) ? evalSet(ctx, file, sOB, "mid", { without, fast: true }) : null;
-      onTopOf[o] = eO?.feasible && eOB?.feasible ? eOB.gainPct - eO.gainPct : null;
+      onTopOf[o] = eO?.feasible && eOB?.feasible ? g(eOB) - g(eO) : null;
     }
     for (const e of c.effects) if (e.kind === "memory" && forecastVal(e, "mid") > 0) memFrees[e.target] = (memFrees[e.target] ?? 0) + forecastVal(e, "mid");
     const condFrees = [...new Set([...(c.enablesConditions ?? []), ...file.changes.flatMap((x) => (x.conditions ?? []).filter((cd) => cd.satisfiedBy?.includes(c.id)).map((cd) => cd.id))])];
@@ -267,18 +272,30 @@ export function searchChanges(model: ExecutionModel, table: StepTable, file: Cha
     for (const tp of targets) tOut[tp] = { targetPct: tp, verdict: "unknown", class: "unknown", scope: "traces", reason: `workload mismatch: ${chk.workloadMismatch.join("; ")}`, minimalSets: [], bestSet: null, coverage: 0, maxOpenBoundPct: null, nodesVisited: 0, nodesPruned: 0, certificates: [], missing: null };
     return { project: model.project, steps: table.steps, workload: ctx.workload, workloadMismatch: chk.workloadMismatch, baseStepMs: ctx.baseReplay.stepUs.mean / 1e3, baseTokensPerSec: ctx.baseReplay.tokensPerSec, targets: tOut, changes: [] };
   }
-  const lim = analyzeLimits(model, table, { targets, groupLimits: opts.groupLimits, recordingPath: opts.recordingPath, recordingSha256: opts.recordingSha256 });
+  const without = new Set(opts.without ?? []), maxNodes = opts.maxNodes ?? 10000, byId0 = new Map(file.changes.map((c) => [c.id, c])), mand0 = new Set(file.changes.filter((c) => !c.optional).map((c) => c.id));
+  const anchorTotalUs = opts.anchorMs != null && Number.isFinite(opts.anchorMs) && opts.anchorMs > 0 ? opts.anchorMs * table.steps * 1e3 : null;
+  const makeRef = (wo: Set<string>): RefBase => {
+    let refTotalUs = ctx.baseTotalUs, mandUncertain = false;
+    if (opts.fromMandatory && mand0.size && closeNode(new Set(mand0), new Set(), new Set(), byId0)) {
+      const mM = evalSet(ctx, file, mand0, "mid", { without: wo, fast: true }), mL = evalSet(ctx, file, mand0, "lo", { without: wo, fast: true }), mH = evalSet(ctx, file, mand0, "hi", { without: wo, fast: true });
+      if (mM.feasible) { refTotalUs = mM.totalUs; mandUncertain = !mL.feasible || !mH.feasible || Math.abs(mH.totalUs - mL.totalUs) > 1e-6; }
+    }
+    return { refTotalUs, anchorTotalUs, mandUncertain, custom: !!opts.fromMandatory || anchorTotalUs != null };
+  };
+  const ref = makeRef(without), effT = ref.custom ? targets.map((tp) => { const u = targetUsFor(tp, ref); return u > 0 && u < ctx.baseTotalUs ? (ctx.baseTotalUs / u - 1) * 100 : null; }) : targets;
+  const limT = [...new Set(effT.filter((x): x is number => x !== null))];
+  const lim = analyzeLimits(model, table, { targets: limT.length ? limT : [1], groupLimits: opts.groupLimits, recordingPath: opts.recordingPath, recordingSha256: opts.recordingSha256 });
   const badFams = new Set(lim.contradictions.map((c) => `${c.device}\0${c.group}`)), badBounds = new Set(chk.contradictions.map((s) => s.split(":")[0]));
-  const famCerts = Object.fromEntries(targets.map((tp) => [tp, lim.families.map((f) => f.targets[tp]?.certificate).filter((c): c is NonNullable<typeof c> => !!c)]));
-  const without = new Set(opts.without ?? []), maxNodes = opts.maxNodes ?? 10000, res = runCore(ctx, file, targets, without, maxNodes, badFams, badBounds, famCerts);
+  const famCerts = Object.fromEntries(targets.map((tp, i) => [tp, effT[i] !== null ? lim.families.map((f) => f.targets[effT[i]!]?.certificate).filter((c): c is NonNullable<typeof c> => !!c) : []]));
+  const res = runCore(ctx, file, targets, without, maxNodes, badFams, badBounds, famCerts, ref);
   let withoutDiff: WithoutDiff | undefined;
   if (without.size) {
-    const base = runCore(ctx, file, targets, new Set(), maxNodes, badFams, badBounds, famCerts), byTarget: WithoutDiff["byTarget"] = {};
+    const base = runCore(ctx, file, targets, new Set(), maxNodes, badFams, badBounds, famCerts, makeRef(new Set())), byTarget: WithoutDiff["byTarget"] = {};
     for (const tp of targets) {
       const b = base.targets[tp], a = res.targets[tp], bK = new Set(b.minimalSets.map((s) => s.ids.join(","))), aK = new Set(a.minimalSets.map((s) => s.ids.join(",")));
       byTarget[tp] = { reopened: b.verdict === "excluded" && a.verdict !== "excluded", beforeVerdict: b.verdict, afterVerdict: a.verdict, addedSets: a.minimalSets.filter((s) => !bK.has(s.ids.join(","))).map((s) => s.ids), removedSets: b.minimalSets.filter((s) => !aK.has(s.ids.join(","))).map((s) => s.ids) };
     }
     withoutDiff = { dropped: [...without], byTarget };
   }
-  return { project: model.project, steps: table.steps, workload: ctx.workload, workloadMismatch: [], baseStepMs: ctx.baseReplay.stepUs.mean / 1e3, baseTokensPerSec: ctx.baseReplay.tokensPerSec, targets: res.targets, changes: res.changes, ...(withoutDiff ? { withoutDiff } : {}) };
+  return { project: model.project, steps: table.steps, workload: ctx.workload, workloadMismatch: [], baseStepMs: ctx.baseReplay.stepUs.mean / 1e3, baseTokensPerSec: ctx.baseReplay.tokensPerSec, ...(opts.fromMandatory ? { referenceStepMs: ref.refTotalUs / table.steps / 1e3 } : {}), ...(anchorTotalUs != null ? { anchorStepMs: opts.anchorMs } : {}), targets: res.targets, changes: res.changes, ...(withoutDiff ? { withoutDiff } : {}) };
 }

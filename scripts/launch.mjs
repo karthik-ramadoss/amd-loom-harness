@@ -1412,31 +1412,64 @@ export async function main(argv) {
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
   }
   if (opts.cmd === "discover") {
-    const o = options(opts.rest, ["--target", "--limits", "--without", "--max-nodes"], ["--json"]);
-    const [sub, modelFile, tableFile, changesFile] = o._;
+    const o = options(opts.rest, ["--target", "--limits", "--without", "--max-nodes", "--lessons", "--anchor-ms", "--proposals", "--gpu-budget", "--offline-test", "--out", "--unit", "--model", "--table", "--source", "--measured-on", "--effect"], ["--json", "--from-mandatory"]);
+    const [sub, a1, a2, a3] = o._;
     const crypto = await import("node:crypto");
     const { loadModel, loadTable } = await import("../lib/discover/model.ts");
     const targets = (o["--target"]?.[0] ?? "5,10,20").split(",").map(Number).filter((x) => Number.isFinite(x) && x > 0);
     if (!targets.length) throw new Error("invalid --target list (expected positive numbers, e.g. 5,10,20)");
     const rawLim = o["--limits"]?.[0] ? JSON.parse(fs.readFileSync(path.resolve(cwd, o["--limits"][0]), "utf-8")) : undefined;
     const groupLimits = Array.isArray(rawLim) ? rawLim : rawLim?.groupLimits;
-    if (sub === "limits" && modelFile && tableFile) {
+    const anchorMs = o["--anchor-ms"]?.[0] ? Number(o["--anchor-ms"][0]) : undefined;
+    const fromMandatory = !!o["--from-mandatory"];
+    if (sub === "limits" && a1 && a2) {
       const { analyzeLimits, formatLimitsReport } = await import("../lib/discover/limits.ts");
-      const mPath = path.resolve(cwd, modelFile), tPath = path.resolve(cwd, tableFile);
+      const mPath = path.resolve(cwd, a1), tPath = path.resolve(cwd, a2);
       const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
       const rep = analyzeLimits(loadModel(mPath), loadTable(tPath), { targets, groupLimits, recordingPath: tPath, recordingSha256: sha256 });
       return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatLimitsReport(rep));
     }
-    if (sub === "search" && modelFile && tableFile && changesFile) {
+    if (sub === "search" && a1 && a2 && a3) {
       const { loadChanges } = await import("../lib/discover/changes.ts");
       const { searchChanges, formatSearchReport } = await import("../lib/discover/search.ts");
-      const mPath = path.resolve(cwd, modelFile), tPath = path.resolve(cwd, tableFile), cPath = path.resolve(cwd, changesFile);
+      const mPath = path.resolve(cwd, a1), tPath = path.resolve(cwd, a2), cPath = path.resolve(cwd, a3);
       const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
       const maxNodes = o["--max-nodes"]?.[0] ? Number(o["--max-nodes"][0]) : undefined;
-      const rep = searchChanges(loadModel(mPath), loadTable(tPath), loadChanges(cPath), { targets, without: o["--without"], maxNodes, groupLimits, recordingPath: tPath, recordingSha256: sha256 });
+      const rep = searchChanges(loadModel(mPath), loadTable(tPath), loadChanges(cPath), { targets, without: o["--without"], maxNodes, groupLimits, recordingPath: tPath, recordingSha256: sha256, fromMandatory, anchorMs });
       return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatSearchReport(rep));
     }
-    throw new Error("usage: loom-pi discover limits MODEL TABLE ... | search MODEL TABLE CHANGES [--target 5,10,20] [--without ID]... [--max-nodes N] [--json]");
+    if (sub === "assign" && a1 && a2 && a3) {
+      if (!o["--lessons"]?.length) throw new Error("discover assign requires --lessons FILE");
+      if (o["--target"]?.[0]?.includes(",")) throw new Error("discover assign takes a single --target P");
+      const { loadChanges } = await import("../lib/discover/changes.ts");
+      const { loadLessons } = await import("../lib/discover/lessons.ts");
+      const { buildAssignments, formatAssignmentSheet, formatAssignmentsReport } = await import("../lib/discover/assign.ts");
+      const mPath = path.resolve(cwd, a1), tPath = path.resolve(cwd, a2), cPath = path.resolve(cwd, a3);
+      const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
+      const proposals = o["--proposals"]?.[0] ? JSON.parse(fs.readFileSync(path.resolve(cwd, o["--proposals"][0]), "utf-8")) : undefined;
+      const maxNodes = o["--max-nodes"]?.[0] ? Number(o["--max-nodes"][0]) : undefined;
+      const rep = buildAssignments(loadModel(mPath), loadTable(tPath), loadChanges(cPath), loadLessons(o["--lessons"].map((f) => path.resolve(cwd, f))), { target: targets[0], fromMandatory, anchorMs, without: o["--without"], maxNodes, groupLimits, proposals, gpuBudget: o["--gpu-budget"]?.[0], cheapOfflineTest: o["--offline-test"]?.[0], recordingPath: tPath, recordingSha256: sha256 });
+      if (o["--out"]?.[0]) {
+        const dir = path.resolve(cwd, o["--out"][0]); fs.mkdirSync(dir, { recursive: true });
+        for (const sh of rep.sheets) fs.writeFileSync(path.join(dir, `${sh.part.replace(/[^a-zA-Z0-9._-]+/g, "_")}.md`), formatAssignmentSheet(sh));
+      }
+      return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatAssignmentsReport(rep));
+    }
+    if (sub === "lessons-check" && o._.length >= 2) {
+      const { loadLessons, checkLessons } = await import("../lib/discover/lessons.ts");
+      const r = checkLessons(loadLessons(o._.slice(1).map((f) => path.resolve(cwd, f))));
+      console.log(o["--json"] ? JSON.stringify(r, null, 2) : r.ok ? "ok: lessons store valid" : `invalid:\n  ${r.errors.join("\n  ")}`);
+      return void (process.exitCode = r.ok ? 0 : 1);
+    }
+    if (sub === "draft-lesson" && a1 && a2 && a3 !== undefined) {
+      const { loadChanges } = await import("../lib/discover/changes.ts");
+      const { draftLesson } = await import("../lib/discover/lessons.ts");
+      const model = o["--model"]?.[0] ? loadModel(path.resolve(cwd, o["--model"][0])) : undefined;
+      const table = o["--table"]?.[0] ? loadTable(path.resolve(cwd, o["--table"][0])) : undefined;
+      const d = draftLesson(loadChanges(path.resolve(cwd, a1)), a2, Number(a3), { unit: o["--unit"]?.[0], target: o["--effect"]?.[0], model, table, source: o["--source"]?.[0], measuredOn: o["--measured-on"]?.[0] });
+      return void console.log(JSON.stringify(d, null, 2));
+    }
+    throw new Error("usage: loom-pi discover limits|search|assign|lessons-check|draft-lesson ...");
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

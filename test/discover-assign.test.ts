@@ -164,8 +164,8 @@ test("cross-project citation & origin labeling: proj-beta cites proj-alpha lesso
 
   // Same project, two devices (dev0 vs dev1): dev0 is local, dev1 says "not checked here"
   const mA = mkModel("proj-alpha", ["dev0", "dev1"], [
-    mkNode("n0", "dev0", "g0", { floorUs: 400, bytes: 10e6 }),
-    mkNode("n1", "dev1", "g1", { floorUs: 400, bytes: 10e6 }),
+    mkNode("n0", "dev0", "g0", { floorUs: 250, bytes: 10e6 }),
+    mkNode("n1", "dev1", "g1", { floorUs: 250, bytes: 10e6 }),
   ], [{ from: "n0", to: "n1", kind: "order", source: "prog" }], 1000);
   const tA = mkTable({ n0: [500, 500], n1: [500, 500] });
   const rA = buildAssignments(mA, tA, mkChanges(mA, tA, []), store, { target: 20 });
@@ -177,6 +177,9 @@ test("cross-project citation & origin labeling: proj-beta cites proj-alpha lesso
   assert.doesNotMatch(l0.origin, /not checked here/);
   assert.equal(l1.local, false);
   assert.match(l1.origin, /seen on dev0, not checked here; holds if: device honors non-temporal load hint/);
+  assert.equal(sDev0.alreadyTried.closedDoors[0].local, true);
+  assert.equal(sDev1.alreadyTried.closedDoors[0].local, false);
+  assert.match(sDev1.alreadyTried.closedDoors[0].origin, /seen on dev0, not checked here/);
 
   // Second invented project (proj-beta) with unrelated device/group names (chipX, stage_m)
   const mB = mkModel("proj-beta", ["chipX", "chipY"], [
@@ -193,9 +196,12 @@ test("cross-project citation & origin labeling: proj-beta cites proj-alpha lesso
     assert.equal(l.local, false);
     assert.match(l.origin, /seen on dev0, not checked here; holds if:/);
   }
+  assert.equal(sBeta.alreadyTried.closedDoors[0].local, false);
+  assert.match(sBeta.alreadyTried.closedDoors[0].origin, /seen on proj-alpha, not checked here/);
   const md = formatAssignmentSheet(sBeta);
   assert.match(md, /hint-on-dev0/);
   assert.match(md, /not checked here/);
+  assert.match(md, /preload second matrix concurrently.*seen on proj-alpha, not checked here/);
 });
 
 test("short sheets: full text only for challengeable assumptions or closed-door reopeners, under 900 words", () => {
@@ -227,8 +233,10 @@ test("short sheets: full text only for challengeable assumptions or closed-door 
   assert.equal(rep.sheets.length, 1);
   const sh = rep.sheets[0];
   assert.equal(sh.lessons.find((l) => l.id === "l-reopener")!.full, true);
-  for (let i = 0; i < 13; i++) assert.equal(sh.lessons.find((l) => l.id === `l-brief-${i}`)!.full, false);
+  assert.equal(sh.lessons.filter((l) => !l.full).length, 8);
+  assert.deepEqual(sh.moreLessons, { count: 5, ref: "`loom-pi discover lessons`" });
   const md = formatAssignmentSheet(sh);
+  assert.match(md, /5 more: `loom-pi discover lessons`/);
   assert.ok(md.includes("Second long background sentence"), "full lesson includes full text");
   // Brief lessons omit second sentence (only appear once from the 1 full lesson)
   assert.equal(md.split("Second long background sentence").length - 1, 1);
@@ -261,7 +269,7 @@ test("skipped parts report share and smallest recomputed pair (serial + tied par
   assert.ok(skA.shareOfMissing! > 0.5 && skA.shareOfMissing! < 0.6);
   assert.equal(skA.pairWith?.partner, "mid_b");
   assert.ok(Math.abs(skA.pairWith!.pairGoneMs - 0.47) < 0.002);
-  assert.match(skA.reason, /smallest pair that closes it: mid_a \+ mid_b.*recomputed/);
+  assert.match(skA.reason, /best pair that closes it: mid_a \+ mid_b.*recomputed/);
 
   // Tied parallel branches: par_a(500) || par_b(500) -> serial tail(500). Total 1000 us.
   // Target +40% -> need 285.7 us. Alone goneMs(par_a)=0, goneMs(par_b)=0, TOGETHER = 500 us!
@@ -449,4 +457,174 @@ test("--from-mandatory, --anchor-ms, pruning soundness on uncertain mandatory, a
   ]);
   const repU = searchChanges(m, t, cfUnc, { targets: [10], fromMandatory: true });
   assert.notEqual(repU.targets[10].verdict, "excluded");
+});
+
+test("review fixes: graph-derived assumptionsToChallenge order and unknown fallback", () => {
+  const store: LessonsStore = { format: LESSONS_FORMAT_VERSION, lessons: [], closed: [] };
+  const m = mkModel("proj-gassump", ["devA", "devB"], [
+    mkNode("prev_sm", "devA", "g_prev"),
+    mkNode("hot", "devA", "g_hot", { bytes: 12e6 }),
+    mkNode("next_bg", "devA", "g_next"),
+  ], [
+    { from: "prev_sm", to: "hot", kind: "order", source: "prog" },
+    { from: "hot", to: "next_bg", kind: "order", source: "prog" },
+  ], 1400);
+  const t = mkTable({ prev_sm: [100, 100], hot: [800, 800], next_bg: [500, 500] });
+  const rep = buildAssignments(m, t, mkChanges(m, t, []), store, { target: 25 });
+  const sh = rep.sheets.find((s) => s.part === "hot")!;
+  assert.equal(sh.assumptionsSource, "graph");
+  assert.ok(Array.isArray(sh.assumptionsToChallenge));
+  assert.equal(sh.assumptionsToChallenge.length, 4);
+  assert.match(sh.assumptionsToChallenge[0], /^order-kept on hot->next_bg/);
+  assert.match(sh.assumptionsToChallenge[1], /^placement-kept on hot \(devA; other device: devB\)/);
+  assert.match(sh.assumptionsToChallenge[2], /^reads on hot \(12\.0 MB\/step\)/);
+  assert.match(sh.assumptionsToChallenge[3], /^time-kept on unchanged parts/);
+  const md = formatAssignmentSheet(sh);
+  assert.match(md, /from the graph, not from a certificate/);
+
+  // Single-node, single-device, no bytes, no order edges -> unknown
+  const m1 = mkModel("proj-one", ["devA"], [mkNode("solo", "devA", "g_solo")], [], 1000);
+  const t1 = mkTable({ solo: [1000, 1000] });
+  const r1 = buildAssignments(m1, t1, mkChanges(m1, t1, []), store, { target: 10 });
+  assert.equal(r1.sheets[0].assumptionsSource, "none");
+  assert.equal(r1.sheets[0].assumptionsToChallenge, "unknown");
+  assert.match(formatAssignmentSheet(r1.sheets[0]), /## Assumptions to Challenge\n- unknown/);
+});
+
+test("review fixes: lessons cap<=8 ranked by concerns overlap, file ref, and positive-slack guardrails + zero-slack count", () => {
+  const store: LessonsStore = {
+    format: LESSONS_FORMAT_VERSION,
+    lessons: [
+      ...Array.from({ length: 5 }, (_, i) => ({
+        id: `one-${i}`, source: "s", class: "predicted" as const, measured_on: "dev0",
+        was: { kind: "recording" as const, text: "x" }, now: "One tag match.", holds_if: ["always"], concerns: ["memory"],
+      })),
+      ...Array.from({ length: 3 }, (_, i) => ({
+        id: `two-${i}`, source: "s", class: "predicted" as const, measured_on: "dev0",
+        was: { kind: "recording" as const, text: "x" }, now: "Two tags match.", holds_if: ["always"], concerns: ["memory", "g_hot"],
+      })),
+      ...Array.from({ length: 2 }, (_, i) => ({
+        id: `three-${i}`, source: "s", class: "predicted" as const, measured_on: "dev0",
+        was: { kind: "recording" as const, text: "x" }, now: "Three tags match.", holds_if: ["always"], concerns: ["memory", "g_hot", "dev0"],
+      })),
+    ],
+    closed: [],
+  };
+  // Critical chain: critA(700) -> (critB(300) || hid(299) || br_10(290)..br_60(240)) = 1000 us.
+  // critA and critB have 0 slack (2 visible); hid has 1 us slack (hidden); br_10..60 have 10..60 us slack.
+  const nodes: ModelNode[] = [
+    mkNode("critA", "dev0", "g_hot", { bytes: 4e6 }),
+    mkNode("critB", "dev0", "g_tail"),
+    { ...mkNode("hid", "devH", "g_hid"), hidden: true },
+    ...[10, 20, 30, 40, 50, 60].map((sl) => mkNode(`br_${sl}`, `d_${sl}`, `g_${sl}`)),
+  ];
+  const m = mkModel("proj-guard", ["dev0", "devH", ...[10, 20, 30, 40, 50, 60].map((s) => `d_${s}`)], nodes, [
+    { from: "critA", to: "critB", kind: "data", source: "p" },
+    { from: "critA", to: "hid", kind: "sync", source: "p" },
+    ...[10, 20, 30, 40, 50, 60].map((sl) => ({ from: "critA", to: `br_${sl}`, kind: "sync" as const, source: "p" })),
+  ], 1000);
+  const t = mkTable({
+    critA: [700, 700], critB: [300, 300], hid: [299, 299],
+    br_10: [290, 290], br_20: [280, 280], br_30: [270, 270], br_40: [260, 260], br_50: [250, 250], br_60: [240, 240],
+  });
+  const rep = buildAssignments(m, t, mkChanges(m, t, []), store, { target: 20, lessonsRef: "my-lessons.json" });
+  const sh = rep.sheets.find((s) => s.part === "critA")!;
+  assert.deepEqual(sh.lessons.map((l) => l.id), ["three-0", "three-1", "two-0", "two-1", "two-2", "one-0", "one-1", "one-2"]);
+  assert.deepEqual(sh.moreLessons, { count: 2, ref: "my-lessons.json" });
+  assert.equal(sh.mustStaySame.zeroSlackParts, 2);
+  assert.deepEqual(sh.mustStaySame.guardrails.map((g) => g.part), ["br_10", "br_20", "br_30", "br_40", "br_50"]);
+  const md = formatAssignmentSheet(sh);
+  assert.match(md, /2 more: my-lessons\.json/);
+  assert.match(md, /br_10\(10us\).*\(2 with no slack\)/);
+  assert.doesNotMatch(md, /hid\(/);
+});
+
+test("review fixes: assign skips parts excluded by limits (0.5 ms room vs 0.7 ms needed) and respects groupLimits", () => {
+  const store: LessonsStore = { format: LESSONS_FORMAT_VERSION, lessons: [], closed: [] };
+  // Serial: floored(1500 us, proved floor 1000 us -> 0.5 ms room) + open_p(1000 us, no floor) = 2500 us.
+  // Target +38.9% needs 2.5 - 2.5/1.389 = 0.7001 ms > 0.5 ms room -> floored MUST NOT get a sheet!
+  const m = mkModel("proj-lim", ["d0"], [
+    mkNode("floored", "d0", "g_fl", { floorUs: 1000, bytes: 10e6 }),
+    mkNode("open_p", "d0", "g_op"),
+  ], [{ from: "floored", to: "open_p", kind: "data", source: "p" }], 2500);
+  const t = mkTable({ floored: [1500, 1500], open_p: [1000, 1000] });
+  const rep = buildAssignments(m, t, mkChanges(m, t, []), store, { target: 38.9 });
+  assert.deepEqual(rep.sheets.map((s) => s.part), ["open_p"]);
+  const sk = rep.skipped.find((s) => s.part === "floored")!;
+  assert.equal(sk.kind, "excluded-by-limit");
+  assert.equal(sk.limitMs, 1);
+  assert.equal(sk.limitSource, "spec");
+  assert.match(sk.reason, /excluded by limit: floor 1\.000 ms \(spec\) leaves at most 0\.500 ms/);
+
+  // CLI --out writes only open_p.md, never floored.md
+  const dir = tmp("assign-lim");
+  const mF = path.join(dir, "m.json"), tF = path.join(dir, "t.csv"), cF = path.join(dir, "c.json"), lF = path.join(dir, "l.json"), outD = path.join(dir, "out");
+  fs.writeFileSync(mF, JSON.stringify(m));
+  fs.writeFileSync(tF, "rows,accepted,text,floored,open_p\n3,2,p1,1500,1000\n3,2,p1,1500,1000\n");
+  fs.writeFileSync(cF, JSON.stringify(mkChanges(m, t, [])));
+  fs.writeFileSync(lF, JSON.stringify(store));
+  execFileSync(process.execPath, [CLI, "discover", "assign", mF, tF, cF, "--lessons", lF, "--target", "38.9", "--out", outD], { encoding: "utf-8" });
+  assert.deepEqual(fs.readdirSync(outD), ["open_p.md"]);
+
+  // Same exclusion via groupLimits when node has no inline floor
+  const mG = mkModel("proj-glim", ["d0"], [mkNode("gl_part", "d0", "g_gl"), mkNode("open_p", "d0", "g_op")], [{ from: "gl_part", to: "open_p", kind: "data", source: "p" }], 2500);
+  const tG = mkTable({ gl_part: [1500, 1500], open_p: [1000, 1000] });
+  const rG = buildAssignments(mG, tG, mkChanges(mG, tG, []), store, {
+    target: 38.9,
+    groupLimits: [{ device: "d0", group: "g_gl", bytes: 500e6, rateBytesPerSec: 500e9, rateClass: "proven", source: "bw-spec" }],
+  });
+  assert.deepEqual(rG.sheets.map((s) => s.part), ["open_p"]);
+  const skG = rG.skipped.find((s) => s.part === "gl_part")!;
+  assert.equal(skG.kind, "excluded-by-limit");
+  assert.equal(skG.limitSource, "bw-spec");
+});
+
+test("review fixes: sheet and skipped-pair order by (time - floor) * counts, limit unknown header, and foreign closed doors", () => {
+  // Sheet ordering: big_tight(2.0 - 1.7 = 0.3 ms) < big_loose(1.8 - 0.9 = 0.9 ms) < mid_open(1.2, no floor = 1.2 ms)
+  const dir = tmp("assign-order");
+  const foreignFile = path.join(dir, "foreign.json");
+  fs.writeFileSync(foreignFile, JSON.stringify({
+    format: LESSONS_FORMAT_VERSION, project: "other-proj", lessons: [],
+    closed: [{ what: "old trick", when: "2026-12-20", because: "slow", rests_on: ["one queue"], part: "all", reopened_by: [], state: "stays closed" }],
+  }));
+  const store = loadLessons([foreignFile]);
+  const m = mkModel("proj-ord", ["d0"], [
+    mkNode("big_tight", "d0", "g1", { floorUs: 1700 }),
+    mkNode("big_loose", "d0", "g2", { floorUs: 900 }),
+    mkNode("mid_open", "d0", "g3"),
+  ], [
+    { from: "big_tight", to: "big_loose", kind: "data", source: "p" },
+    { from: "big_loose", to: "mid_open", kind: "data", source: "p" },
+  ], 5000);
+  const t = mkTable({ big_tight: [2000, 2000], big_loose: [1800, 1800], mid_open: [1200, 1200] });
+  const rep = buildAssignments(m, t, mkChanges(m, t, []), store, { target: 5 });
+  assert.deepEqual(rep.sheets.map((s) => s.part), ["mid_open", "big_loose", "big_tight"]);
+  const mdOpen = formatAssignmentSheet(rep.sheets[0]), mdTight = formatAssignmentSheet(rep.sheets[2]);
+  assert.match(mdOpen.split("\n")[0], /limit unknown/);
+  assert.doesNotMatch(mdTight.split("\n")[0], /limit unknown/);
+  assert.equal(rep.sheets[0].alreadyTried.closedDoors[0].local, false);
+  assert.match(mdOpen, /old trick.*seen on other-proj, not checked here/);
+
+  // Skipped pairs use room above floor: q_sat (floor=today -> 0 room) rejected; q_lg (0.55 ms room) beats q_sm (0.35 ms room)
+  const mP = mkModel("proj-pair", ["d0"], [
+    mkNode("p_main", "d0", "g0", { floorUs: 100 }), // today 500, room 400
+    mkNode("q_sat", "d0", "g1", { floorUs: 500 }),  // today 500, room 0
+    mkNode("q_sm", "d0", "g2"),                     // today 350, room 350
+    mkNode("q_lg", "d0", "g3"),                     // today 550, room 550
+    mkNode("anchor", "d0", "g4", { floorUs: 600 }), // today 600, room 0
+  ], [
+    { from: "p_main", to: "q_sat", kind: "data", source: "p" },
+    { from: "q_sat", to: "q_sm", kind: "data", source: "p" },
+    { from: "q_sm", to: "q_lg", kind: "data", source: "p" },
+    { from: "q_lg", to: "anchor", kind: "data", source: "p" },
+  ], 2500);
+  const tP = mkTable({ p_main: [500, 500], q_sat: [500, 500], q_sm: [350, 350], q_lg: [550, 550], anchor: [600, 600] });
+  // +38.9% on 2.5 ms needs 0.700 ms; none reaches alone; p_main + q_sat = 0.400 (<0.7), p_main + q_lg = 0.950 beats p_main + q_sm = 0.750!
+  const rP = buildAssignments(mP, tP, mkChanges(mP, tP, []), { format: LESSONS_FORMAT_VERSION, lessons: [], closed: [] }, { target: 38.9 });
+  assert.equal(rP.sheets.length, 0);
+  const skP = rP.skipped.find((s) => s.part === "p_main")!;
+  assert.equal(skP.pairWith?.partner, "q_lg");
+  assert.ok(Math.abs(skP.pairWith!.pairGoneMs - 0.95) < 0.002);
+  const skSat = rP.skipped.find((s) => s.part === "q_sat")!;
+  assert.equal(skSat.pairWith, null);
 });

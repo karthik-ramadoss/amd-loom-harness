@@ -1448,7 +1448,7 @@ export async function main(argv) {
       const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
       const proposals = o["--proposals"]?.[0] ? JSON.parse(fs.readFileSync(path.resolve(cwd, o["--proposals"][0]), "utf-8")) : undefined;
       const maxNodes = o["--max-nodes"]?.[0] ? Number(o["--max-nodes"][0]) : undefined;
-      const rep = buildAssignments(loadModel(mPath), loadTable(tPath), loadChanges(cPath), loadLessons(o["--lessons"].map((f) => path.resolve(cwd, f))), { target: targets[0], fromMandatory, anchorMs, without: o["--without"], maxNodes, groupLimits, proposals, gpuBudget: o["--gpu-budget"]?.[0], cheapOfflineTest: o["--offline-test"]?.[0], recordingPath: tPath, recordingSha256: sha256 });
+      const rep = buildAssignments(loadModel(mPath), loadTable(tPath), loadChanges(cPath), loadLessons(o["--lessons"].map((f) => path.resolve(cwd, f))), { target: targets[0], fromMandatory, anchorMs, without: o["--without"], maxNodes, groupLimits, proposals, gpuBudget: o["--gpu-budget"]?.[0], cheapOfflineTest: o["--offline-test"]?.[0], lessonsRef: o["--lessons"].join(", "), recordingPath: tPath, recordingSha256: sha256 });
       if (o["--out"]?.[0]) {
         const dir = path.resolve(cwd, o["--out"][0]); fs.mkdirSync(dir, { recursive: true });
         for (const sh of rep.sheets) fs.writeFileSync(path.join(dir, `${sh.part.replace(/[^a-zA-Z0-9._-]+/g, "_")}.md`), formatAssignmentSheet(sh));

@@ -11,17 +11,17 @@ const STOP = new Set(["the", "and", "for", "with", "from", "that", "this", "into
 
 export interface ForecastComparison { changeId: string; target?: string; forecast: { lo: number; mid: number; hi: number; unit: string }; measured: { value: number; unit: string }; share: number | null; inRange: boolean; verdict: "inside range" | "below forecast range" | "above forecast range" | "sign flipped"; }
 export interface Lesson { id: string; source: string; class: EvidenceClass; measured_on: string; was: { kind: AssumptionKind; text: string }; now: string; holds_if: string[]; concerns: string[]; project?: string; reopens?: string[]; comparison?: ForecastComparison; }
-export interface ClosedDoor { id?: string; what: string; when: string; because: string; rests_on: string[]; part: string; reopened_by: string[]; state: string; changeIds?: string[]; }
-export interface LessonsStore { format: typeof LESSONS_FORMAT_VERSION; note?: string; lessons: Lesson[]; closed: ClosedDoor[]; }
+export interface ClosedDoor { id?: string; what: string; when: string; because: string; rests_on: string[]; part: string; reopened_by: string[]; state: string; changeIds?: string[]; project?: string; measured_on?: string; }
+export interface LessonsStore { format: typeof LESSONS_FORMAT_VERSION; note?: string; project?: string; lessons: Lesson[]; closed: ClosedDoor[]; }
 export interface DraftLesson extends Lesson { status: "draft"; needsReview: true; comparison: ForecastComparison; }
 export interface ProposalInput { id?: string; text: string; part?: string; touches?: string[]; effects?: Change["effects"]; dropEdges?: Change["dropEdges"]; uses?: Change["uses"]; }
 export interface DuplicateMatch { proposal: string; relation: "identical" | "similar"; kind: "change" | "closed"; matchId: string; label: string; reason: string; reopenedBy: string[]; text: string; }
 
 const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
 const strArr = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every(nonEmpty);
+const splitToks = (s: string) => new Set(s.toLowerCase().split(/[^a-z0-9_]+/).filter(Boolean));
 export const wordTokens = (s: string): Set<string> => new Set(s.toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 2 && !STOP.has(t)));
 const jaccard = (a: Set<string>, b: Set<string>): number => { if (!a.size || !b.size) return 0; let n = 0; for (const x of a) if (b.has(x)) n++; return n / (a.size + b.size - n); };
-
 export function loadLessons(files: string | string[]): LessonsStore {
   const list = Array.isArray(files) ? files : [files];
   if (!list.length) throw new Error("at least one --lessons file is required");
@@ -30,12 +30,12 @@ export function loadLessons(files: string | string[]): LessonsStore {
     const raw = JSON.parse(fs.readFileSync(f, "utf-8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`lessons file must be a JSON object: ${f}`);
     if (raw.format !== LESSONS_FORMAT_VERSION) format = String(raw.format ?? "");
-    if (Array.isArray(raw.lessons)) lessons.push(...raw.lessons);
-    if (Array.isArray(raw.closed)) closed.push(...raw.closed);
+    const proj = nonEmpty(raw.project) ? raw.project : undefined;
+    if (Array.isArray(raw.lessons)) lessons.push(...raw.lessons.map((l: Lesson) => (proj && !l.project ? { ...l, project: proj } : l)));
+    if (Array.isArray(raw.closed)) closed.push(...raw.closed.map((d: ClosedDoor) => (proj && !d.project ? { ...d, project: proj } : d)));
   }
   return { format: format as typeof LESSONS_FORMAT_VERSION, lessons, closed };
 }
-
 export function checkLessons(store: LessonsStore): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   if (!store || typeof store !== "object") return { ok: false, errors: ["lessons store must be an object"] };
@@ -67,33 +67,35 @@ export function checkLessons(store: LessonsStore): { ok: boolean; errors: string
 }
 
 export function lessonOrigin(lesson: Lesson, project: string, deviceId: string): { local: boolean; text: string } {
-  const toks = new Set(lesson.measured_on.toLowerCase().split(/[^a-z0-9_]+/).filter(Boolean));
-  const local = (!lesson.project || lesson.project.toLowerCase() === project.toLowerCase()) && toks.has(deviceId.toLowerCase());
+  const local = (!lesson.project || lesson.project.toLowerCase() === project.toLowerCase()) && splitToks(lesson.measured_on).has(deviceId.toLowerCase());
   const holds = lesson.holds_if.join("; ");
   return { local, text: local ? `seen on ${lesson.measured_on}; holds if: ${holds}` : `seen on ${lesson.measured_on}, not checked here; holds if: ${holds}` };
 }
-
+export function closedDoorOrigin(door: ClosedDoor, project: string, deviceId: string, store?: LessonsStore): { local: boolean; text: string } {
+  const pLow = project.toLowerCase(), dLow = deviceId.toLowerCase(), reopeners = door.reopened_by.map((id) => store?.lessons.find((l) => l.id === id)).filter((l): l is Lesson => !!l);
+  const dProj = door.project ?? store?.project ?? (reopeners.length && reopeners.every((l) => l.project) ? reopeners[0].project : undefined);
+  const projOk = !dProj || dProj.toLowerCase() === pLow, dt = splitToks(`${door.what} ${door.part} ${door.state}`);
+  const local = door.measured_on ? (projOk && splitToks(door.measured_on).has(dLow)) : dProj ? (projOk && (!reopeners.length || reopeners.some((l) => lessonOrigin(l, project, deviceId).local))) : (!!store?.lessons.some((l) => lessonOrigin(l, project, deviceId).local) || dt.has(dLow) || dt.has(pLow));
+  const place = door.measured_on ?? (projOk ? reopeners[0]?.measured_on : dProj) ?? dProj ?? "another project";
+  return { local, text: local ? "seen here" : `seen on ${place}, not checked here` };
+}
 export const matchClosedDoors = (store: LessonsStore, tags: Set<string>): ClosedDoor[] =>
   store.closed.filter((d) => { const p = d.part.toLowerCase(); return p === "all" || tags.has(p) || p.split(/[:._\-\s]+/).some((t) => t && tags.has(t)); });
-
-export function matchLessons(store: LessonsStore, tags: Set<string>, openKinds: Set<AssumptionKind>, doors: ClosedDoor[]): Array<{ lesson: Lesson; full: boolean }> {
-  const reopeners = new Set(doors.flatMap((d) => d.reopened_by)), doorKeys = new Set(doors.flatMap((d) => [d.id, d.what].filter(nonEmpty)));
-  const out: Array<{ lesson: Lesson; full: boolean }> = [];
+export function matchLessons(store: LessonsStore, tags: Set<string>, openKinds: Set<AssumptionKind>, doors: ClosedDoor[]): Array<{ lesson: Lesson; full: boolean; overlap: number }> {
+  const reopeners = new Set(doors.flatMap((d) => d.reopened_by)), doorKeys = new Set(doors.flatMap((d) => [d.id, d.what].filter(nonEmpty))), out: Array<{ lesson: Lesson; full: boolean; overlap: number }> = [];
   for (const l of store.lessons) {
-    const reopens = reopeners.has(l.id) || (l.reopens ?? []).some((r) => doorKeys.has(r));
-    const hitsOpen = openKinds.has(l.was.kind), hitsTag = l.concerns.some((c) => tags.has(c.toLowerCase()));
-    if (reopens || hitsOpen || hitsTag) out.push({ lesson: l, full: reopens || hitsOpen });
+    const reopens = reopeners.has(l.id) || (l.reopens ?? []).some((r) => doorKeys.has(r)), hitsOpen = openKinds.has(l.was.kind);
+    let overlap = 0; for (const c of new Set(l.concerns.map((x) => x.toLowerCase()))) if (tags.has(c)) overlap++;
+    if (reopens || hitsOpen || overlap > 0) out.push({ lesson: l, full: reopens || hitsOpen, overlap });
   }
-  return out.sort((a, b) => Number(b.full) - Number(a.full) || a.lesson.id.localeCompare(b.lesson.id));
+  return out.sort((a, b) => Number(b.full) - Number(a.full) || b.overlap - a.overlap || a.lesson.id.localeCompare(b.lesson.id));
 }
-
 const effSig = (x: { effects?: Change["effects"]; dropEdges?: Change["dropEdges"]; uses?: Change["uses"] }): string => JSON.stringify({
   e: (x.effects ?? []).map((e) => [e.kind, e.target, e.forecast.lo, e.forecast.mid, e.forecast.hi, e.forecast.unit, e.when ?? null, e.where ?? null]).sort(),
   d: (x.dropEdges ?? []).map((r) => typeof r === "string" ? r : `${r.from}->${r.to}`).sort(),
   u: (x.uses ?? []).map((u) => [u.resource, u.node, u.amount, u.unit]).sort(),
 });
 const tgtSig = (x: { effects?: Change["effects"]; touches?: string[] }): string => JSON.stringify([...new Set([...(x.effects ?? []).map((e) => `${e.kind}:${e.target}`), ...(x.touches ?? [])])].sort());
-
 export function findDuplicates(proposals: ProposalInput[], changes: Change[], store: LessonsStore): Array<{ proposal: ProposalInput; matches: DuplicateMatch[] }> {
   const fmt = (proposal: string, relation: DuplicateMatch["relation"], kind: DuplicateMatch["kind"], matchId: string, label: string, reason: string, reopenedBy: string[] = []): DuplicateMatch =>
     ({ proposal, relation, kind, matchId, label, reason, reopenedBy, text: relation === "identical" ? `identical to ${kind} "${matchId}" (${reason})` : `similar to ${kind} "${matchId}" (${reason}; person decides)` });

@@ -9,7 +9,7 @@ export interface MissingPartLeverage { part: string; todayMs: number; counts: nu
 export interface MissingForSet {
   set: string[]; stepMs: number; targetMs: number; missingMs: number; gainPct: { lo: number; mid: number; hi: number };
   parts: MissingPartLeverage[]; assumptionsToBreak: OpeningsResult; freeMemoryBytes: Record<string, number>;
-  guardrails: Array<{ part: string; slackP50Us: number }>; conditionsLearned: SetEvalResult["activeConditions"]; summary: string;
+  guardrails: Array<{ part: string; slackP50Us: number }>; zeroSlackCount: number; conditionsLearned: SetEvalResult["activeConditions"]; summary: string;
 }
 export interface MissingReport { format: typeof MISSING_FORMAT_VERSION; targetPct: number; workload: Workload; sets: MissingForSet[]; }
 
@@ -56,7 +56,9 @@ export function computeMissing(
     }
     parts.sort((a, b) => b.counts - a.counts || b.goneMs - a.goneMs);
     const assumptionsToBreak = openings(certs);
-    const guardrails = Object.values(ev.replay.nodes).filter((n) => n.meanTimeUs > 0 && n.slackUs.p50 < 20).sort((a, b) => a.slackUs.p50 - b.slackUs.p50).slice(0, 5).map((n) => ({ part: n.id, slackP50Us: Math.round(n.slackUs.p50 * 100) / 100 }));
+    const visNodes = Object.values(ev.replay.nodes).filter((n) => n.meanTimeUs > 0 && !ctx.model.nodes[ctx.nodeIdx.get(n.id)!]?.hidden);
+    const zeroSlackCount = visNodes.filter((n) => n.slackUs.p50 <= 1e-6).length;
+    const guardrails = visNodes.filter((n) => n.slackUs.p50 > 1e-6).sort((a, b) => a.slackUs.p50 - b.slackUs.p50 || a.id.localeCompare(b.id)).slice(0, 5).map((n) => ({ part: n.id, slackP50Us: Math.round(n.slackUs.p50 * 100) / 100 }));
     const full = parts.filter((p) => p.band === "full").map((p) => `${p.part} (${(p.counts * 100).toFixed(0)}%, up to ${p.goneMs.toFixed(3)} ms)`);
     const partial = parts.filter((p) => p.band === "part").map((p) => `${p.part} (${(p.counts * 100).toFixed(0)}%)`);
     const opTxt = assumptionsToBreak.sets.slice(0, 2).map((o) => o.assumptions.map((a) => `${a.kind} on ${a.on.join(",")}`).join(" + ")).join(" or ");
@@ -66,7 +68,7 @@ export function computeMissing(
       + (partial.length ? ` In part on ${partial.join(", ")}.` : "")
       + (opTxt ? ` Assumptions to break: ${opTxt}.` : "")
       + (memTxt ? ` Free memory: ${memTxt}.` : "");
-    sets.push({ set: ids, stepMs: t0, targetMs, missingMs, gainPct: { lo: gp(lo), mid: gp(ev), hi: gp(hi) }, parts, assumptionsToBreak, freeMemoryBytes: ev.freeBytes, guardrails, conditionsLearned: ev.activeConditions, summary });
+    sets.push({ set: ids, stepMs: t0, targetMs, missingMs, gainPct: { lo: gp(lo), mid: gp(ev), hi: gp(hi) }, parts, assumptionsToBreak, freeMemoryBytes: ev.freeBytes, guardrails, zeroSlackCount, conditionsLearned: ev.activeConditions, summary });
   }
   return { format: MISSING_FORMAT_VERSION, targetPct, workload: ctx.workload, sets };
 }

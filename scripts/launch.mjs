@@ -164,6 +164,9 @@ usage:
                               package identity, or result file); --gaps lists missing steps
   loom-pi forecasts [--by basis|metric] [--dirs DIR,...] [--json]
                               forecast calibration per basis (or metric): in-range hit rate, median error, bias
+  loom-pi decisions [ID] [--dirs DIR,...] [--sort recent|tokens|gpu|wall] [--limit N] [--json]
+                              per-thread decision context (ideas on table, reason, knowledge shown) and cost
+                              (GPU s, wait, wall, turns, tokens across pi, Claude Code, and agy)
   loom-pi scout [--max N] [--query TERM]...
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
@@ -195,7 +198,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1428,8 +1431,8 @@ export async function main(argv) {
     }
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
   }
-  if (opts.cmd === "thread" || opts.cmd === "forecasts") {
-    const o = options(opts.rest, ["--dirs", "--by", "--limit"], ["--gaps", "--json"]);
+  if (opts.cmd === "thread" || opts.cmd === "forecasts" || opts.cmd === "decisions") {
+    const o = options(opts.rest, ["--dirs", "--by", "--limit", "--sort"], ["--gaps", "--json"]);
     const resolveDirs = async () => {
       if (o["--dirs"]?.length) {
         return o["--dirs"]
@@ -1454,6 +1457,27 @@ export async function main(argv) {
       }
     };
     const dirs = await resolveDirs();
+    if (opts.cmd === "decisions") {
+      const { buildDecisionsReport, formatDecisionsReport, formatThreadDecision } = await import("../lib/decisions.ts");
+      const sortRaw = o["--sort"]?.[0] ?? "recent";
+      if (!["recent", "tokens", "gpu", "wall"].includes(sortRaw)) throw new Error("--sort must be recent, tokens, gpu, or wall");
+      const limit = o["--limit"]?.[0] ? Math.max(1, Number(o["--limit"][0])) : 25;
+      const rep = await buildDecisionsReport(dirs);
+      const query = o._[0];
+      if (query) {
+        const q = query.toLowerCase();
+        const hits = rep.threads.filter((t) => t.threadId.toLowerCase() === q || t.lever?.toLowerCase() === q || t.target?.toLowerCase() === q);
+        if (!hits.length) {
+          console.log(o["--json"] ? "[]" : `no decision thread matched ${JSON.stringify(query)}`);
+          process.exitCode = 1;
+          return;
+        }
+        return void console.log(o["--json"] ? JSON.stringify(hits, null, 2) : hits.map(formatThreadDecision).join("\n\n"));
+      }
+      return void console.log(
+        o["--json"] ? JSON.stringify(rep, null, 2) : formatDecisionsReport(rep, { limit, sort: sortRaw }),
+      );
+    }
     const { readThreadsWithMeta, findThread, threadGaps, collectThreadForecasts, formatThread, formatThreadGaps } = await import("../lib/thread-view.ts");
     const { threads, unlinkedLocalJobs } = readThreadsWithMeta(dirs);
     if (opts.cmd === "forecasts") {

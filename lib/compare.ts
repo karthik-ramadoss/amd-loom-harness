@@ -67,6 +67,8 @@ export interface StartRecord {
   warmup?: Leg;
   legs: Leg[];
   tempStartC?: number;
+  /** Candidates for which the server compiled no kernel anew: they run the base's kernels. */
+  reusedAll?: string[];
   /** Seconds from the cool start to the server stopping, with the GPU held. */
   usedS: number;
   at: string;
@@ -147,6 +149,8 @@ export interface Judged {
   /** Per arm: its answers equal the base's in every run. Absent: the perf command printed none. */
   words?: Record<string, boolean>;
   invalid?: string;
+  /** Candidates that ran the base's kernels in some start (nothing compiled anew). */
+  reusedAll?: string[];
   pairs: PairResult[];
 }
 
@@ -186,6 +190,8 @@ export function judge(file: CompareFile, o: { allowWordsDiffer?: boolean } = {})
     arms: file.arms,
     pairs: [],
   };
+  const reused = [...new Set(starts.flatMap((s) => s.reusedAll ?? []))].sort();
+  if (reused.length) out.reusedAll = reused;
   const ref = all.find((l) => l.arm === ids[0])?.words;
   let same: Record<string, boolean> | undefined;
   if (n > 0 && all.every((l) => l.words !== undefined)) {
@@ -227,6 +233,7 @@ export function formatJudged(j: Judged): string {
     const differ = j.arms.filter((a) => !j.words![a.id]).map((a) => a.id);
     lines.push(differ.length ? `words differ in ${differ.join(", ")}` : "words: the same in every arm");
   }
+  for (const id of j.reusedAll ?? []) lines.push(`${id}: the server compiled no kernel anew. That is right when only command.def bodies differ; otherwise this compared the base with itself`);
   for (const p of j.pairs) {
     const pct = p.percent === null ? "" : ` (${signed(p.percent, 3)}%)`;
     lines.push(`${p.arm} vs ${p.vs}  ${p.metric}  ${signed(p.diff)} ± ${p.margin === null ? "n/a" : p.margin.toFixed(4)}${pct}  ${p.verdict}`);
@@ -399,6 +406,7 @@ export async function runCompare(d: CompareDeps, spec: CompareSpec): Promise<{ f
     });
     if (!o.ok) throw warmErr ?? new Crash(o.detail.replace(/^swap fallback: /, ""));
     const legs: Leg[] = [];
+    const reusedAll = o.pair.reusedAll?.filter((id) => id !== ids[0]);
     try {
       for (const id of runOrder) {
         const s = await o.pair.select?.(id);
@@ -411,7 +419,7 @@ export async function runCompare(d: CompareDeps, spec: CompareSpec): Promise<{ f
     } finally {
       await o.pair.close();
     }
-    return { index, stage, run: runOrder, ...(warmup ? { warmup } : {}), legs, ...(tempStartC !== undefined ? { tempStartC } : {}), usedS: round((now() - t) / 1000, 1), at: new Date(now()).toISOString() };
+    return { index, stage, run: runOrder, ...(warmup ? { warmup } : {}), legs, ...(tempStartC !== undefined ? { tempStartC } : {}), ...(reusedAll?.length ? { reusedAll } : {}), usedS: round((now() - t) / 1000, 1), at: new Date(now()).toISOString() };
   };
 
   const deadline = spec.budgetS === undefined ? Infinity : t0 + spec.budgetS * 1000;

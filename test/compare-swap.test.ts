@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { resolveConfig } from "../lib/config.ts";
 import { defaultRunner } from "../lib/exec.ts";
-import { judge, runCompare, startOrders } from "../lib/compare.ts";
+import { formatJudged, judge, runCompare, startOrders } from "../lib/compare.ts";
 import { checkSwap, openWarmPair } from "../lib/warm.ts";
 import { tmp } from "./helpers.ts";
 
@@ -113,6 +113,15 @@ test("a comparison on the fake server: staged in the starts' orders, one warm-up
   assert.deepEqual([v("N", "D").diff, v("N", "D").margin, v("N", "D").verdict], [-1, 0, "faster"]);
   assert.deepEqual([v("P", "D").diff, v("P", "D").verdict], [1, "words differ"]);
   assert.equal(v("P", "N").verdict, "words differ");
+  assert.equal(j.reusedAll, undefined, "both candidates' kernels were compiled");
+});
+
+test("a candidate for which the server compiled nothing anew is named: it may be the base compared with itself", async () => {
+  const s = setup();
+  const [base, n, p] = [pkg(s.root, "base", { step: 10 }), pkg(s.root, "n", { step: 10 }), pkg(s.root, "p", { kernel: 3, step: 9 })];
+  const r = await runCompare(s.deps, { base, candidates: [n, p], file: s.file, starts: 1, retries: 0 });
+  assert.deepEqual(r.file.starts[0].reusedAll, ["N"], "not the base copy, which always reuses them");
+  assert.match(formatJudged(judge(r.file)), /^N: the server compiled no kernel anew\. That is right when only command\.def bodies differ/m);
 });
 
 test("packages that cannot be swapped: stopped with the reason, nothing started, no file", async () => {

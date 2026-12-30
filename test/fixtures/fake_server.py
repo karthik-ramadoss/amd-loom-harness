@@ -57,6 +57,17 @@ def note(line):
             f.write(line + "\n")
 
 
+def program(folder):
+    """The text of a package's .loom files: a variant with the selected one's reuses its kernels."""
+    out = []
+    for d, _, files in sorted(os.walk(os.path.join(folder, "program"))):
+        for name in sorted(files):
+            if name.endswith(".loom"):
+                with open(os.path.join(d, name)) as f:
+                    out.append(f.read())
+    return out
+
+
 def salt():
     if not variants[selected]:
         return ""
@@ -106,7 +117,8 @@ class H(BaseHTTPRequestHandler):
                 vid = max(variants) + 1
                 variants[vid] = req["base_directory"]
                 note("stage " + req["base_directory"])
-                return self.reply(200, {"variant": {"id": vid, "phase": "ready"}})
+                same = program(variants[vid]) == program(variants[selected])
+                return self.reply(200, {"variant": {"id": vid, "phase": "ready", "compilation": {"kernels": 1, "reused_kernels": int(same)}}})
             vid = req["variant"]
             if vid not in variants:
                 return self.reply(404, {"error": {"message": f"no variant {vid}"}})

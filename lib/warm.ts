@@ -133,6 +133,8 @@ export interface WarmPair {
   close(): Promise<void>;
   select?: (arm: string) => Promise<{ ok: true } | { ok: false; detail: string }>;
   note?: string;
+  /** Staged arms (SwapSpec.stage) for which the server reused every kernel: nothing was compiled anew. */
+  reusedAll?: string[];
   /** What the first server took, for the stage's detail. */
   tookGiB?: number;
 }
@@ -199,6 +201,7 @@ async function openSwapPair(o: SwapOpts, sw: SwapSpec): Promise<{ ok: true; pair
     tmpDir = fs.mkdtempSync(path.join(sw.tmpRoot, "swap-"));
     const stateFile = path.join(tmpDir, "state.json");
     let stageS: number | undefined;
+    const reusedAll: string[] = [];
     if (!sw.stage?.length) {
       const prep = await call(["prepare", `--url=${srv.url}`, `--a=${sw.champPkg}`, `--b=${sw.trialPkg}`, `--state=${stateFile}`, `--tmp-dir=${tmpDir}`, ...preArg]);
       if (!prep.ok) return await fail(String(prep.reason || "variant prepare failed"));
@@ -212,6 +215,8 @@ async function openSwapPair(o: SwapOpts, sw: SwapSpec): Promise<{ ok: true; pair
         if (!prep.ok) return await fail(String(prep.reason || "variant prepare failed"));
         state ??= { url: prep.url, model: prep.model, ids: { A: prep.ids.A }, current: prep.current };
         state.ids[s.arm] = prep.ids.B;
+        const c = prep.compilation;
+        if (c?.kernels > 0 && c.reused_kernels === c.kernels) reusedAll.push(s.arm);
         if (typeof prep.stage_s === "number") stageS = (stageS ?? 0) + prep.stage_s;
       }
       fs.writeFileSync(stateFile, JSON.stringify(state));
@@ -225,7 +230,7 @@ async function openSwapPair(o: SwapOpts, sw: SwapSpec): Promise<{ ok: true; pair
       return r.ok ? { ok: true } : { ok: false, detail: String(r.reason || `variant select(${arm}) failed`) };
     };
     const st = stageS !== undefined ? `, stage ${stageS.toFixed(1)}s` : "";
-    return { ok: true, pair: { urls: { champ: srv.url, trial: srv.url }, select, close, note: `warm-swap: 1 server (leg 0 discarded${st})` } };
+    return { ok: true, pair: { urls: { champ: srv.url, trial: srv.url }, select, close, note: `warm-swap: 1 server (leg 0 discarded${st})`, ...(reusedAll.length ? { reusedAll } : {}) } };
   } catch (e) {
     return await fail((e as Error).message);
   }

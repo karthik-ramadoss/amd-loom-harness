@@ -7,17 +7,29 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { type LoomConfig, lockDevices } from "./config.ts";
 import { findBox } from "./box.ts";
-import { QueueFullError, acquire, gpuStatus } from "./gpulock.ts";
+import { QueueFullError, acquire, detachHolder, gpuStatus, release, setHeld } from "./gpulock.ts";
+import { lockRootFor } from "./lockroot.ts";
 import { emitEvent } from "./events.ts";
 import * as br from "./boxrun.ts";
-import { STAGES, type Stage, appendBoxRun, phaseMarkers } from "./boxruns.ts";
+import { STAGES, type Stage, appendBoxRun, boxDurationS, phaseMarkers } from "./boxruns.ts";
 import { type SpawnFn, type StepRequest, type StepResult, type Transport, registerTransport, spawnCollect, tailOf } from "./transport.ts";
+
+interface ActiveRun { tag: string; box: string; cmd: string; lockName: string; lockId: string; pid: number; host: string; startedAt: string; expiresAt?: string; lastProbeAt?: number; stateDir: string; }
+/** How long the lock outlives a silent runner: the job's own limit on the box plus a margin; a day without one. */
+const lockLimitMs = (r: br.BoxRunRequest) => (r.timeoutS ? r.timeoutS + 120 : 86_400) * 1000;
+/** What the five tries of a start can take (15 min each, and the pauses). */
+const START_MS = 80 * 60_000;
+const pidAlive = (pid: number) => { if (!(pid > 0)) return false; try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } };
+const readJson = <T>(p: string): T | undefined => { try { return JSON.parse(fs.readFileSync(p, "utf-8")) as T; } catch { return undefined; } };
+const writeAtomic = (p: string, v: unknown) => { fs.mkdirSync(path.dirname(p), { recursive: true }); const t = `${p}.${process.pid}.${Math.random().toString(36).slice(2, 6)}.tmp`; fs.writeFileSync(t, JSON.stringify(v)); fs.renameSync(t, p); };
 
 export interface BoxStepDeps {
   spawn?: SpawnFn;
+  now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   /** Progress and the run's output, as they happen. */
   out?: (s: string) => void;
@@ -36,6 +48,7 @@ export interface BoxStepResult {
   phases: Record<string, string>;
   waitS: number;
   gpuS: number;
+  gpuSUpperBound?: boolean;
   devices?: string[];
   /** The command itself ran on the box (describeExit). */
   ran?: boolean;
@@ -46,6 +59,7 @@ export interface BoxStepResult {
 /** One request on a box with safeRun, start to end. Never exits the process; the exit code is `rc`. */
 export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRunRequest, deps: BoxStepDeps = {}): Promise<BoxStepResult> {
   const spawn = deps.spawn ?? spawnCollect;
+  const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const test = deps.test ?? !!process.env.LOOM_DISTRO_TEST;
   let log = "";
@@ -53,7 +67,7 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     log += s;
     deps.out?.(s);
   };
-  const say = (m: string) => out(`[box-run ${new Date().toISOString().slice(11, 19)}] ${m}\n`);
+  const say = (m: string) => out(`[box-run ${new Date(now()).toISOString().slice(11, 19)}] ${m}\n`);
   const box = findBox(cfg, boxName);
   const sr = box.safeRun;
   const empty = (rc: number): BoxStepResult => ({ rc, out: "", log, phases: {}, waitS: 0, gpuS: 0, files: [] });
@@ -71,11 +85,16 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   }
   const lockName = devices ? `${boxName}:${devices.join("+")}` : boxName;
 
+  let hadGap = false, keepActive = false;
+  const activeDir = path.join(lockRootFor(cfg.stateDir), "gpu", boxName, "active");
+  const activeFile = (t: string) => path.join(activeDir, `${t}.json`), resultFile = (sd: string, t: string) => path.join(sd, "box-run", `${t}.result.json`);
+
   /** One ssh call; retried while the connection itself fails (exit 255), up to `tries`. */
-  const ssh = async (remote: string, { tries = 1, quiet = false } = {}) => {
+  const ssh = async (remote: string, { tries = 1, quiet = false, timeoutMs = 15 * 60_000 } = {}) => {
     const [bin, args] = br.sshArgv(box, remote);
     for (let i = 1; ; i++) {
-      const r = await spawn(bin, args, { timeoutMs: 15 * 60_000 });
+      const t0 = now(), r = await spawn(bin, args, { timeoutMs });
+      if (now() - t0 > timeoutMs + 60_000) hadGap = true;
       // A hung ssh is a lost connection (as spawnSync's timeout was); the wait script's own 124 means "still running".
       const code = r.timedOut ? 255 : r.code;
       if (code !== 255 || i >= tries) {
@@ -83,8 +102,39 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
         if (r.stderr) out(r.stderr);
         return { code, out: r.stdout ?? "" };
       }
+      hadGap = true;
       say(`ssh to ${boxName} failed (try ${i}/${tries}); retrying`);
       await sleep(test ? 0 : Math.min(60, 5 * i) * 1000);
+    }
+  };
+
+  /** Recover finished runs whose local runner died (throttled <=1/min/entry; expired gets one last probe -> unknown). */
+  const probeMinMs = test ? 100 : 60_000;
+  const recoverStranded = async () => {
+    const names = (() => { try { return fs.readdirSync(activeDir).filter((f) => f.endsWith(".json")); } catch { return []; } })();
+    for (const f of names) {
+      const af = path.join(activeDir, f), e = readJson<ActiveRun>(af);
+      if (!e || e.tag === req.tag || (e.host === os.hostname() && pidAlive(e.pid))) continue;
+      const expired = !!e.expiresAt && now() > Date.parse(e.expiresAt);
+      if (!expired && e.lastProbeAt && now() - e.lastProbeAt < probeMinMs) continue;
+      const claim = `${af}.recover`;
+      try { fs.writeFileSync(claim, String(process.pid), { flag: "wx" }); } catch {
+        try { if (!pidAlive(Number(fs.readFileSync(claim, "utf-8")))) fs.rmSync(claim, { force: true }); } catch {}
+        continue;
+      }
+      try {
+        if (!fs.existsSync(af)) continue;
+        const w = await ssh(br.waitScript(sr, e.tag, 1), { tries: 1, quiet: true, timeoutMs: 30_000 });
+        const still = w.code === 124 || w.code === 255;
+        if (still && !expired) { writeAtomic(af, { ...e, lastProbeAt: now() }); continue; }
+        const rf = resultFile(e.stateDir, e.tag), verdict = still ? "unknown" : br.describeExit(w.code, true);
+        writeAtomic(rf, { tag: e.tag, box: boxName, cmd: e.cmd, rc: still ? 255 : w.code, verdict, out: w.out, startedAt: e.startedAt });
+        release(cfg.stateDir, e.lockName, e.lockId);
+        fs.rmSync(af, { force: true });
+        const msg = `recovered stranded ${e.tag} on ${boxName}: ${verdict}${still ? " (lock expired)" : ` (exit ${w.code})`}`;
+        say(`${msg}; saved ${rf}`);
+        emitEvent({ stateDir: e.stateDir, supervise: e.stateDir === cfg.stateDir ? cfg.supervise : { ...cfg.supervise, notify: undefined } }, "result", msg, { box: boxName, tag: e.tag, rc: still ? null : w.code, verdict, resultFile: rf }, () => new Date(now()));
+      } finally { fs.rmSync(claim, { force: true }); }
     }
   };
 
@@ -104,32 +154,55 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     }
   };
   const stamp = (name: string) => {
-    phases[name] = new Date().toISOString();
+    phases[name] = new Date(now()).toISOString();
     writeMeta();
   };
   const span = (a: string, b: string) => (phases[a] && phases[b] ? Math.max(0, Math.round((Date.parse(phases[b]) - Date.parse(phases[a])) / 1000)) : 0);
+  const dropLock = () => { if (lock && !phases.released) { if (keepActive) setHeld(lockName, undefined); else { lock.release(); stamp("released"); } } };
   let ran = false;
   const done = (rc: number, extra = ""): BoxStepResult => {
-    if (lock && !phases.released) {
-      lock.release();
-      stamp("released");
-    }
+    dropLock();
     const own = phaseMarkers(runOut);
     Object.assign(phases, own.phases);
     if (Object.keys(own.phases).length) writeMeta();
+    const wallGpuS = span("acquired", "released"), boxS = boxDurationS(runOut, phases), gpuS = boxS ?? wallGpuS;
+    const gpuSUpperBound = boxS === undefined && hadGap && wallGpuS > 0 ? true : undefined;
     try {
       appendBoxRun(cfg.stateDir, {
-        ts: new Date().toISOString(), tag: req.tag, box: boxName, ...(devices ? { devices } : {}), who: req.who, ...(req.lever ? { lever: req.lever } : {}),
+        ts: new Date(now()).toISOString(), tag: req.tag, box: boxName, ...(devices ? { devices } : {}), who: req.who, ...(req.lever ? { lever: req.lever } : {}),
         stage: (STAGES as readonly string[]).includes(req.stage ?? "") ? (req.stage as Stage) : "other", priority: req.priority, exit: rc, verdict: br.describeExit(rc, ran), phases, ...(own.marked.length ? { marked: own.marked } : {}),
-        waitS: span("queued", "acquired"), gpuS: span("acquired", "released"), ...(req.results?.length ? { results: req.results } : {}), ...(req.log ? { log: req.log } : {}), ...(screenRow ? { screen: screenRow } : {}),
+        waitS: span("queued", "acquired"), gpuS, ...(gpuSUpperBound ? { gpuSUpperBound } : {}), ...(req.results?.length ? { results: req.results } : {}), ...(req.log ? { log: req.log } : {}), ...(screenRow ? { screen: screenRow } : {}),
       });
     } catch (e) {
       say(`could not record the run in box-runs.jsonl: ${(e as Error).message}`);
     }
     say(`${req.tag}: ${br.describeExit(rc, ran)}${extra}`);
-    return { rc, out: runOut, log, phases, waitS: span("queued", "acquired"), gpuS: span("acquired", "released"), ...(devices ? { devices } : {}), ...(ran ? { ran } : {}), files };
+    return { rc, out: runOut, log, phases, waitS: span("queued", "acquired"), gpuS, ...(gpuSUpperBound ? { gpuSUpperBound } : {}), ...(devices ? { devices } : {}), ...(ran ? { ran } : {}), files };
   };
 
+  // Same tag already recovered or active on the box: refuse a different command, else reuse result or reattach.
+  const resPath = resultFile(cfg.stateDir, req.tag), saved = readJson<{ cmd: string; rc: number; out: string; startedAt?: string }>(resPath);
+  const reattach = saved ? undefined : readJson<ActiveRun>(activeFile(req.tag));
+  if ((saved && saved.cmd !== req.cmd) || (reattach && reattach.cmd !== req.cmd)) {
+    deps.err?.(`tag ${req.tag} already used with a different command on ${boxName}; use a new tag\n`);
+    return empty(2);
+  }
+  if (reattach && reattach.host === os.hostname() && pidAlive(reattach.pid)) {
+    deps.err?.(`tag ${req.tag} is still running under pid ${reattach.pid} on ${boxName}; wait for it or use a new tag\n`);
+    return empty(2);
+  }
+  if (saved) {
+    fs.rmSync(resPath, { force: true });
+    if (saved.startedAt) phases.acquired = saved.startedAt;
+    stamp("released"); runOut = saved.out; ran = saved.rc !== 255; hadGap = true; out(saved.out);
+  }
+  let rc = saved ? saved.rc : 1;
+  if (!saved) {
+  if (reattach) {
+    phases.acquired = reattach.startedAt; hadGap = true;
+    lock = { id: reattach.lockId, release: () => release(cfg.stateDir, lockName, reattach.lockId) };
+    writeAtomic(activeFile(req.tag), { ...reattach, pid: process.pid, host: os.hostname() });
+  } else {
   // 1. Preflight: the box is not halted; the scripts, paths and interpreters exist, parse and take their arguments. No GPU, no lock.
   // boxRun.lookAhead: the parts that load the box's CPU (the argument check runs the script's imports, the dry run the
   // whole command) never run while another timing run holds the box; they wait for this run's own turn in the queue.
@@ -162,14 +235,16 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   // 2. The box's queue: the harness GPU lock for this box (or its device), by priority (loom-pi gpu status BOX shows it).
   // A short run (boxRun.shortS) goes ahead of longer ones of its priority; a lane's queued runs are capped per device.
   const short = !!req.timeoutS && req.timeoutS <= cfg.boxRun.shortS;
+  await recoverStranded();
   stamp("queued");
   try {
     lock = await acquire(
       cfg.stateDir,
       lockName,
       { who: req.who, purpose: req.cmd.slice(0, 120), priority: req.priority, timing: true, ...(short ? { short } : {}), ...(req.fill ? { fill: true } : {}) },
-      { maxWaitMin: cfg.gpuLocks.maxWaitMin, maxQueuedPerLane: cfg.boxRun.maxQueuedPerLane, pollMs: test ? 50 : 5000, onWait: (why, pos) => say(`queued for ${lockName}: position ${pos} (${why})`) },
+      { maxWaitMin: cfg.gpuLocks.maxWaitMin, maxQueuedPerLane: cfg.boxRun.maxQueuedPerLane, pollMs: test ? 50 : 5000, sleep: async (ms) => { await sleep(ms); await recoverStranded(); }, onWait: (why, pos) => say(`queued for ${lockName}: position ${pos} (${why})`) },
     );
+    setHeld(lockName, undefined);
   } catch (e) {
     if (!(e instanceof QueueFullError)) throw e;
     say(e.message);
@@ -184,29 +259,43 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
       if (stop !== undefined) return done(stop);
     }
   }
+  }
   /** A detached run on the box, then the wait for it; a dropped connection does not lose it. */
-  const runOnBox = async (r: br.BoxRunRequest): Promise<{ rc: number; out: string; started: boolean }> => {
-    const start = await ssh(br.startScript(sr, r), { tries: 5 });
-    if (start.code !== 0) return { rc: start.code, out: "", started: false };
-    say(`started ${r.tag} on ${boxName}`);
-    const maxS = test ? 2 : 600;
+  const runOnBox = async (r: br.BoxRunRequest, attach = false): Promise<{ rc: number; out: string; started: boolean }> => {
+    const af = activeFile(r.tag);
+    if (!attach) {
+      const stampActive = (extraMs = 0) => {
+        const expiresAt = new Date(now() + lockLimitMs(r) + extraMs).toISOString();
+        detachHolder(cfg.stateDir, lockName, lock!.id, expiresAt);
+        writeAtomic(af, { tag: r.tag, box: boxName, cmd: r.cmd, lockName, lockId: lock!.id, pid: process.pid, host: os.hostname(), startedAt: new Date(now()).toISOString(), expiresAt, stateDir: cfg.stateDir });
+      };
+      stampActive(START_MS);
+      const start = await ssh(br.startScript(sr, r), { tries: 5 });
+      if (start.code !== 0) { fs.rmSync(af, { force: true }); return { rc: start.code, out: "", started: false }; }
+      stampActive();
+      say(`started ${r.tag} on ${boxName}`);
+    }
+    const maxS = test ? 2 : 90;
     for (;;) {
-      const w = await ssh(br.waitScript(sr, r.tag, maxS), { tries: 30, quiet: true });
+      const w = await ssh(br.waitScript(sr, r.tag, maxS), { tries: 30, quiet: true, timeoutMs: (maxS + 30) * 1000 });
       if (w.code === 124) continue; // still running
       if (w.code === 255) {
+        keepActive = true;
+        const cur = readJson<ActiveRun>(af);
+        if (cur) writeAtomic(af, { ...cur, pid: 0 });
         say(`lost ${boxName} for good; the run ${r.tag} may still be going (${sr.wait} ${r.tag})`);
         return { rc: 255, out: "", started: true };
       }
+      fs.rmSync(af, { force: true });
       out(w.out);
       return { rc: w.code, out: w.out, started: true };
     }
   };
 
-  let rc = 1;
   try {
     // 2b. The screen (boxRun.screen, lib/screen.ts): a short paired perf run first, under the same lock; it can only
     // reject. A screen that fails, halts or prints no LOOM_SCREEN lines does not stop the full run.
-    if (req.screen?.cmd && cfg.boxRun.screen.enabled) {
+    if (!reattach && req.screen?.cmd && cfg.boxRun.screen.enabled) {
       const { parseScreen, screenVerdict } = await import("./screen.ts");
       const sres = await runOnBox({ ...req, tag: `${req.tag}-screen`.slice(0, 100), cmd: req.screen.cmd, timeoutS: req.screen.timeoutS ?? req.timeoutS });
       if (!sres.started) return done(sres.rc, ": the run did not start");
@@ -219,20 +308,18 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
         say(v.pairs ? `screen: ${v.verdict} (${v.pairs} pair(s); best bound ${v.metric} ${v.bestUpperPct}% vs bar ${v.barPct}%)` : `screen: no LOOM_SCREEN lines (exit ${sres.rc}); the full run decides`);
         if (v.verdict === "reject") return done(8, `; best bound ${v.metric} ${v.bestUpperPct}% is under the bar ${v.barPct}%: the full run was not started`);
       }
-    } else if (req.screen?.cmd) say("screen skipped: boxRun.screen is off; the full run decides");
+    } else if (!reattach && req.screen?.cmd) say("screen skipped: boxRun.screen is off; the full run decides");
     // 3. The run.
     if (rc !== 99 && rc !== 255) {
-      const res = await runOnBox(req);
+      const res = await runOnBox(req, !!reattach);
       if (!res.started) return done(res.rc, ": the run did not start");
       runOut = res.out;
       rc = res.rc;
       ran = rc !== 255;
     }
   } finally {
-    if (!phases.released) {
-      lock!.release();
-      stamp("released");
-    }
+    dropLock();
+  }
   }
 
   // The run's result files as a table, last in the output, so the job's end message carries it (lib/results.ts).
@@ -292,7 +379,7 @@ export const saferun: Transport = {
       cfg,
       req.box,
       { tag: req.tag, cmd: req.cmd, priority: req.priority ?? "trial", device: req.device, timeoutS: req.timeoutS, who: req.who, lever: req.lever, stage: req.stage, results: req.results },
-      { spawn: deps.spawn, sleep: deps.sleep, out: deps.out, err: deps.out },
+      { spawn: deps.spawn, now: deps.now, sleep: deps.sleep, out: deps.out, err: deps.out },
     );
     const dir = stepDir(cfg, req);
     fs.mkdirSync(dir, { recursive: true });

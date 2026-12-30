@@ -285,11 +285,13 @@ export default function (piBase: ExtensionAPI) {
       } catch (e) {
         return text(String((e as Error).message));
       }
+      const st = w.store.status(p.name);
       const stopped = await w.store.stop(p.name);
       // The agent stopped it: no "Job finished" message (and wake-up) to tell it so.
       w.store.markAnnounced(p.name);
       gate.open(`job:${p.name}`);
-      return text(stopped ? `stopped ${p.name}` : `${p.name} is not running`);
+      const boxRunning = !!st?.phases?.acquired && /\bbox-run\.mjs\b/.test(st.cmd);
+      return text(stopped ? (boxRunning ? `stopped ${p.name} here; on the box it may run until its limit` : `stopped ${p.name}`) : `${p.name} is not running`);
     },
   });
 }

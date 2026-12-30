@@ -38,6 +38,7 @@ export interface BoxRunRow {
   /** Seconds in the queue, and holding the lock (the GPU time it cost). */
   waitS: number;
   gpuS: number;
+  gpuSUpperBound?: boolean;
   /** Result files (globs on the box) and the job log, where the numbers are. */
   results?: string[];
   log?: string;
@@ -79,6 +80,13 @@ export function phaseMarkers(out: string): { phases: Record<string, string>; mar
     else if (!marked.includes(name)) marked.push(name);
   }
   return { phases, marked };
+}
+
+/** Job GPU seconds reported by the box runner (END ... elapsed=Ns / Ns, or LOOM_PHASE job-start..job-end). */
+export function boxDurationS(out: string, phases?: Record<string, string>): number | undefined {
+  const m = out.match(/^END\b[^\n]*?(?:\b(?:elapsed|dur|duration|gpu_s|secs?)[=:\s]+(\d+(?:\.\d+)?)s?\b|\b(\d+(?:\.\d+)?)s\b)/m);
+  if (m) return Math.max(0, Math.round(Number(m[1] ?? m[2])));
+  return phases?.["job-start"] && phases?.["job-end"] ? Math.max(0, Math.round((Date.parse(phases["job-end"]) - Date.parse(phases["job-start"])) / 1000)) : undefined;
 }
 
 type Span = [number, number];

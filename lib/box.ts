@@ -387,7 +387,7 @@ export function remoteExecScript(opts: {
     `LOOM_REAP_TAG=${sq(opts.tag)}`,
     REAP_SH,
     `setsid env ${TAG_VAR}="\${${TAG_VAR}:+\$${TAG_VAR}:}$LOOM_REAP_TAG" bash -c ${sq(opts.cmd)} ${opts.serve ? "<&3" : "</dev/null"} & p=$!`,
-    `setsid bash -c ${sq(watcherBody)} _ "$p" >/dev/null 2>&1 & w=$!`,
+    `setsid bash -c ${sq(watcherBody)} _ "$p" >/dev/null 2>&1 & w=$!; disown "$w"`,
     `wait $p; rc=$?; kill -KILL -- -$w 2>/dev/null; kill -KILL $w 2>/dev/null`,
     `if reap_any; then reap TERM; sleep 2; reap KILL; fi`,
     `exit $rc`,

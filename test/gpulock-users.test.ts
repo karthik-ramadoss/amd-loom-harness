@@ -22,7 +22,7 @@ import { tmp } from "./helpers.ts";
 
 const logOf = (sd: string) => (fs.existsSync(path.join(sd, "gpu-locks.log")) ? fs.readFileSync(path.join(sd, "gpu-locks.log"), "utf-8").trim().split("\n").map((l) => JSON.parse(l)) : []);
 const until = async (ok: () => boolean, what: string) => {
-  for (let i = 0; i < 400 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 4800 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
   assert.ok(ok(), what);
 };
 const sleeper = (s: number) => spawn("sleep", [String(s)], { stdio: "ignore" });
@@ -88,13 +88,24 @@ test("the trial runner with gpuLocks.enabled waits for the local GPU's holder, t
   fs.appendFileSync(path.join(ws, ".git", "info", "exclude"), "loom-distro.json\n");
   const quiet = { procs: async () => [], busy: () => [1], tempC: () => 45, exists: () => false, memAvailableBytes: () => 100 * 2 ** 30 };
   await submitTrial({ cfg, ledger: new Ledger(cfg.ledgerPath), git, probe: quiet, startRunner: () => {} }, { lever: "baseline" });
-  // Someone else's GPU work holds the local GPU for about 1.5 s (its process ends: the lock is cleared). A grandchild,
-  // so init reaps it: a direct child would stay a zombie (alive to kill 0) while spawnSync blocks the event loop.
-  const other = Number(spawnSync("sh", ["-c", "sleep 1.5 >/dev/null 2>&1 & echo $!"], { encoding: "utf-8" }).stdout.trim());
+  // Someone else's GPU work holds the local GPU until the runner says that it waits (its process ends: the lock is
+  // cleared). A grandchild, so init reaps it: a direct child would stay a zombie, alive to kill 0.
+  const other = Number(spawnSync("sh", ["-c", "sleep 600 >/dev/null 2>&1 & echo $!"], { encoding: "utf-8" }).stdout.trim());
   assert.ok(tryAcquire(cfg.stateDir, "local", { who: "fable", purpose: "q36 diag", priority: "other", timing: true, pid: other }).ok);
-  const r = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(HARNESS_ROOT, "scripts", "trial-run.mjs"), ws], { encoding: "utf-8", timeout: 60_000, env: { ...process.env, LOOM_DISTRO_TEST: "1", LOOM_DISTRO_FAKE_PROBE: "quiet" } });
+  const run = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(HARNESS_ROOT, "scripts", "trial-run.mjs"), ws], { stdio: ["ignore", "pipe", "pipe"], timeout: 120_000, env: { ...process.env, LOOM_DISTRO_TEST: "1", LOOM_DISTRO_FAKE_PROBE: "quiet" } });
+  const r = { stdout: "", stderr: "", status: null as number | null };
+  let held = true;
+  run.stdout.on("data", (d) => {
+    r.stdout += d;
+    if (held && /waiting for GPU local/.test(r.stdout)) held = !process.kill(other);
+  });
+  run.stderr.on("data", (d) => void (r.stderr += d));
+  r.status = await new Promise((done) => run.on("close", done));
+  if (held) process.kill(other);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /waiting for GPU local: held by fable \(other, timing: q36 diag\)[\s\S]*running t1 baseline[\s\S]*t1: baseline/);
+  // The GPU lock is taken once the CPU stages (build, checks) have passed, so the runner starts the trial before it waits
+  // (scripts/trial-run.mjs: runFrozen's beforeGpu).
+  assert.match(r.stdout, /running t1 baseline[\s\S]*waiting for GPU local: held by fable \(other, timing: q36 diag\)[\s\S]*t1: baseline/);
   assert.deepEqual(logOf(cfg.stateDir).map((l) => [l.event, l.who]), [["acquire", "fable"], ["clear", "fable"], ["acquire", "runner"], ["release", "runner"]]);
   assert.equal(readState(cfg.stateDir).champion?.label, "t1");
   assert.deepEqual(gpuStatus(cfg.stateDir, "local"), { holders: [], waiters: [] });

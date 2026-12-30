@@ -57,7 +57,8 @@ export const local: Transport = {
     appendBoxRun(cfg.stateDir, {
       ts: new Date(now()).toISOString(), tag: req.tag, box: "local", ...(req.device ? { devices: [req.device] } : {}), who: req.who, ...(req.lever ? { lever: req.lever } : {}),
       stage: (STAGES as readonly string[]).includes(req.stage) ? (req.stage as Stage) : "other", priority: req.priority ?? "trial", exit: r.code, verdict: describeExit(r.code, true), phases, ...(own.marked.length ? { marked: own.marked } : {}),
-      waitS: span("queued", "acquired"), gpuS: span("acquired", "released"),
+      waitS: span("queued", "acquired"), gpuS: span("acquired", "released"), ...(req.results?.length ? { results: req.results } : {}),
+      ...(req.threadId ? { threadId: req.threadId } : {}), ...(req.threadBy ? { threadBy: req.threadBy } : {}), ...(req.commit ? { commit: req.commit } : {}), ...(req.dirty ? { dirty: true } : {}), ...(req.identity ? { identity: req.identity } : {}),
     });
     log += `${req.tag}: ${describeExit(r.code, true)}\n`;
     const dir = stepDir(cfg, req);

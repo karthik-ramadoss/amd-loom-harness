@@ -1,0 +1,22 @@
+Upstream public library fixture for proofs/tilelayout
+Source: ROCm/hrx-loom-library
+Commit: 8966651c36f2
+License: MIT License — Copyright (c) 2026 AMD ROCm™ Software
+
+Files and SHA-256 hashes (verified against commit 8966651c36f2):
+- q8_0_bf16_matrix.loom (upstream: motif/linear/ggml/q8_0_bf16_matrix.loom)
+  sha256: af61462b8dd96cbc1340f4f8ecf4b1fe24b82e74e716f45f10b1d94161960520
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.

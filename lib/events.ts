@@ -53,6 +53,9 @@ export type EventType =
   | "decision" // the user recorded a decision for the orchestrator (loom-pi decide)
   | "proposal" // a research round found a strategy-level lever worth a goal (lib/researchround.ts); the orchestrator judges
   | "research" // a research round added, re-rated or closed techniques in KNOWLEDGE.md
+  | "failed-part" // advisory notice when a failed part is in a package or waiting job
+  | "row-start" // a reviewed job in `loom-pi row` started
+  | "row-end" // a reviewed job in `loom-pi row` ended or was set aside
   | "stopped";
 
 export interface LoomEvent {

@@ -74,8 +74,12 @@ test("inbox: now is steered in, next is a follow-up, after waits for the item in
     h.ctx.idle = true;
     await tick();
     assert.equal(h.sent.length, 2, "an after message waits while an item is in progress, even when idle");
-    const r = await h.tools.loom_queue.execute("2", { action: "done", note: "commit 470597e" }, undefined, undefined, h.ctx);
+    // The queue shown after a finish leaves closed items out unless asked (all: true; the tool's default is open/active only).
+    const r = await h.tools.loom_queue.execute("2", { action: "done", note: "commit 470597e", all: true }, undefined, undefined, h.ctx);
     assert.match(r.content[0].text, /q1 done[\s\S]*\[x\] q1 long-context round \(commit 470597e\)[\s\S]*Message from the user .*commit before the gufo round/);
+    const dflt = await h.tools.loom_queue.execute("3", { action: "list" }, undefined, undefined, h.ctx);
+    assert.match(dflt.content[0].text, /^\(1 closed\/stopped item omitted; pass all: true for history\)$/m);
+    assert.doesNotMatch(dflt.content[0].text, /\[x\] q1/);
   } finally {
     mock.timers.reset();
   }
@@ -532,7 +536,8 @@ test("stuck detector: a repeated failing call gets one steer naming the loop, th
 test("reactions: a plateau starts the scouts once per interval, and their result is an event", async () => {
   mock.timers.enable({ apis: ["setInterval"] });
   try {
-    const h = harness({ scout: { model: "test/flash" }, supervise: { scoutEveryH: 0, scoutCmd: "echo '3 sources, 1 leads added, 2 dropped'" } });
+    // supervise.autoScout is off by default (research rounds replace the scouts, docs/redesign-2026-11-25.md F3; siblings.test.ts).
+    const h = harness({ scout: { model: "test/flash" }, supervise: { autoScout: true, scoutEveryH: 0, scoutCmd: "echo '3 sources, 1 leads added, 2 dropped'" } });
     await h.fire("session_start");
     emitEvent(h.cfg, "plateau", "third result in a row with the same outcome");
     await tick();
@@ -555,7 +560,7 @@ test("reactions: a plateau starts the scouts once per interval, and their result
 test("reactions: a kept change that moves the hottest kernel starts the scouts; one that does not, does not", async () => {
   mock.timers.enable({ apis: ["setInterval"] });
   try {
-    const h = harness({ scout: { model: "test/flash" }, supervise: { scoutEveryH: 0, scoutCmd: "true" } });
+    const h = harness({ scout: { model: "test/flash" }, supervise: { autoScout: true, scoutEveryH: 0, scoutCmd: "true" } });
     await h.fire("session_start");
     emitEvent(h.cfg, "kept", "t5 fuse", { top: "g_moe_gu", prevTop: "g_moe_gu" });
     await tick();
@@ -771,7 +776,8 @@ test("a new lead that becomes the best open candidate is announced to the agent;
   mock.timers.enable({ apis: ["setInterval"] });
   try {
     const { addLeads } = await import("../lib/leads.ts");
-    const h = harness();
+    // leads.announce is off by default (the test below); this one asks for it.
+    const h = harness({ leads: { announce: true } });
     await h.fire("session_start");
     addLeads(h.cfg.stateDir, [{ id: "coupled", title: "coupled DSpark proposals", idea: "Share the sampler's draw.", priority: 1, expectedGain: { metric: "dec_tps", pct: [15, 25] }, credits: [{ url: "https://x/1" }] }]);
     addLeads(h.cfg.stateDir, [{ id: "hidden", title: "some kernel tweak", idea: "Tile it.", hotspot: "g_x", credits: [{ url: "https://x/2" }] }]);
@@ -811,7 +817,8 @@ test("the ranker runs when there is something new to rank, and its forecasts reo
     fs.writeFileSync(answerFile, JSON.stringify({ forecasts: [{ id: "coupled", lever: "acceptance", metric: "dec_tps", bins: [0.05, 0.1, 0.15, 0.3, 0.3, 0.1], p: 0.5, trials: 3, why: "acceptance 0.17 -> 0.45" }] }));
     const h = harness({
       supervise: { autoScout: false },
-      ranker: { minIntervalMin: 0 },
+      // ranker.enabled is off by default (siblings.test.ts): the ranker is what this test is about.
+      ranker: { enabled: true, minIntervalMin: 0 },
       companions: { ranker: { kind: "command", model: "fake", command: ["sh", "-c", `cat > /dev/null; cat ${answerFile}`], statePacket: false, internal: true } },
     });
     await h.fire("session_start");
@@ -831,7 +838,7 @@ test("the ranker runs when there is something new to rank, and its forecasts reo
 test("recurring research: the scouts also run every scoutEveryH hours", async () => {
   mock.timers.enable({ apis: ["setInterval"] });
   try {
-    const h = harness({ scout: { model: "test/flash" }, supervise: { scoutEveryH: 6, scoutCmd: "true" } });
+    const h = harness({ scout: { model: "test/flash" }, supervise: { autoScout: true, scoutEveryH: 6, scoutCmd: "true" } });
     await h.fire("session_start");
     await tick();
     assert.match(readEvents(h.cfg.stateDir).map((e) => e.text).join("\n"), /started the scouts: the periodic research run/);

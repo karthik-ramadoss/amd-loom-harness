@@ -26,6 +26,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { lockRootFor } from "./lockroot.ts";
+import { rdnaHolderFields, rdnaOnAcquire, rdnaOnClear, rdnaOnRelease } from "./rdna/events.ts";
 
 // Priority order for both local and remote GPUs (rig3): release > trial > quality > replay > other.
 export const PRIORITIES = ["release", "trial", "quality", "replay", "other"] as const;
@@ -54,9 +55,10 @@ export interface GpuRequest {
   short?: boolean;
   /** Background fill (lib/boxfill.ts): behind every other waiter, whatever its priority or age. */
   fill?: boolean;
+  runId?: string;
 }
 
-export interface GpuHolder extends Required<Omit<GpuRequest, "etaMin" | "ws" | "weight" | "detached" | "expiresAt" | "devices" | "short" | "fill">> {
+export interface GpuHolder extends Required<Omit<GpuRequest, "etaMin" | "ws" | "weight" | "detached" | "expiresAt" | "devices" | "short" | "fill" | "runId">> {
   devices?: string[];
   short?: boolean;
   fill?: boolean;
@@ -68,6 +70,7 @@ export interface GpuHolder extends Required<Omit<GpuRequest, "etaMin" | "ws" | "
   host: string;
   since: string;
   etaMin?: number;
+  runId?: string; monoMs?: number; ownerStateDir?: string; billDevices?: string[];
 }
 
 /** A lock name, GPU or GPU:DEV[+DEV]: the GPU (its queue) and the devices it names (none: the whole GPU). */
@@ -186,12 +189,14 @@ function clearDead(stateDir: string, gpu: string): void {
         if (Number.isFinite(exp) && now > exp) {
           fs.rmSync(path.join(sub(stateDir, gpu, kind), `${h.id}.json`), { force: true });
           if (kind === "holders") log(stateDir, { gpu, event: "clear", id: h.id, who: h.who, purpose: h.purpose, heldS: Math.round((now - Date.parse(h.since)) / 1000), why: `detached lock expired at ${h.expiresAt}` });
+          if (kind === "holders") rdnaOnClear(h.ownerStateDir ?? stateDir, gpu, h, Math.round((now - Date.parse(h.since)) / 1000), `detached lock expired at ${h.expiresAt}`, "detached-expired");
         }
         continue;
       }
       if (mine(h) && !alive(h.pid)) {
         fs.rmSync(path.join(sub(stateDir, gpu, kind), `${h.id}.json`), { force: true });
         if (kind === "holders") log(stateDir, { gpu, event: "clear", id: h.id, who: h.who, purpose: h.purpose, heldS: Math.round((now - Date.parse(h.since)) / 1000), why: `holder pid ${h.pid} died` });
+        if (kind === "holders") rdnaOnClear(h.ownerStateDir ?? stateDir, gpu, h, Math.round((now - Date.parse(h.since)) / 1000), `holder pid ${h.pid} died`, "holder-died");
       }
     }
   }
@@ -310,9 +315,11 @@ export function tryAcquire(stateDir: string, name: string, req: GpuRequest, opts
       return { ok: false, id, why: `held by ${devTag(h)}${h.who} (${h.priority}${h.timing ? ", timing" : ""}: ${h.purpose}) since ${h.since.slice(11, 16)} UTC${h.etaMin !== undefined ? `, ETA ${h.etaMin} min` : ""}`, position: 0 };
     }
     fs.rmSync(wfile, { force: true });
-    const held = { ...me, since: new Date().toISOString() };
+    const rdna = rdnaHolderFields(stateDir, gpu, req.runId, me.devices);
+    const held: GpuHolder = { ...me, since: new Date().toISOString(), ...(rdna ?? {}) };
     fs.writeFileSync(path.join(sub(stateDir, gpu, "holders"), `${id}.json`), JSON.stringify(held));
     log(stateDir, { gpu, event: "acquire", id, who: me.who, purpose: me.purpose, priority: me.priority, timing: me.timing, ...(me.devices ? { devices: me.devices } : {}), waitedS: Math.round((Date.now() - Date.parse(me.since)) / 1000) });
+    if (rdna) rdnaOnAcquire(stateDir, gpu, held, Math.round((Date.now() - Date.parse(me.since)) / 1000));
     return { ok: true, id };
   });
 }
@@ -328,6 +335,30 @@ export function detachHolder(stateDir: string, name: string, id: string, expires
     const h = JSON.parse(fs.readFileSync(f, "utf-8"));
     fs.writeFileSync(f, JSON.stringify({ ...h, detached: true, expiresAt }));
     return expiresAt;
+  });
+}
+
+/** How long a lock lives: with its process, or detached until `expiresAt`. */
+export type HolderTerm = Pick<GpuHolder, "detached" | "expiresAt">;
+
+/** The term of a held lock, or undefined when it is not held any more. */
+export function holderTerm(stateDir: string, name: string, id: string): HolderTerm | undefined {
+  try {
+    const h = JSON.parse(fs.readFileSync(path.join(sub(stateDir, parseLockName(name).gpu, "holders"), `${id}.json`), "utf-8")) as GpuHolder;
+    return { ...(h.detached ? { detached: true } : {}), ...(h.expiresAt ? { expiresAt: h.expiresAt } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Give a held lock back the term it had before detachHolder (a step that ran under someone else's lock has ended). */
+export function restoreHolder(stateDir: string, name: string, id: string, term: HolderTerm): void {
+  const gpu = parseLockName(name).gpu;
+  withMutex(stateDir, gpu, () => {
+    const f = path.join(sub(stateDir, gpu, "holders"), `${id}.json`);
+    if (!fs.existsSync(f)) return;
+    const { detached: _d, expiresAt: _e, ...h } = JSON.parse(fs.readFileSync(f, "utf-8"));
+    fs.writeFileSync(f, JSON.stringify({ ...h, ...term }));
   });
 }
 
@@ -347,6 +378,7 @@ export function release(stateDir: string, name: string, id: string): boolean {
     const waiting = fs.existsSync(wfile);
     fs.rmSync(wfile, { force: true });
     if (held) log(stateDir, { gpu, event: "release", id, who: held.who, purpose: held.purpose, priority: held.priority, timing: held.timing, ...(held.devices ? { devices: held.devices } : {}), heldS: Math.round((Date.now() - Date.parse(held.since)) / 1000) });
+    if (held) rdnaOnRelease(held.ownerStateDir ?? stateDir, gpu, held);
     return !!held || waiting;
   });
 }

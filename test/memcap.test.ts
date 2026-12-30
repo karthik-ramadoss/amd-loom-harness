@@ -15,7 +15,7 @@ import { DEFAULT_MEMORY_MAX, formatMemoryMax, hasSystemdRun, scopedShellLine, sh
 import { runGateHere } from "../lib/spread.ts";
 import { tmp } from "./helpers.ts";
 
-const waitFor = async (f: () => boolean, ms = 15_000) => {
+const waitFor = async (f: () => boolean, ms = 120_000) => {
   const until = Date.now() + ms;
   while (Date.now() < until && !f()) await new Promise((r) => setTimeout(r, 50));
   return f();
@@ -79,7 +79,7 @@ test("shouldAutoCapExec caps shells, python and reapOnExit workloads, not tiny g
   assert.equal(shouldAutoCapExec("bash", { memoryMax: false }), false);
 });
 
-test("Linux live scope: JobStore sets oom_score_adj=1000 and cgroup MemoryMax kills only the runaway job (exit 137)", { skip: !hasSystemdRun() }, async () => {
+test("Linux live scope: JobStore sets oom_score_adj=1000 and cgroup MemoryMax kills only the runaway job", { skip: !hasSystemdRun() }, async () => {
   const d = tmp("memcap-job-");
   const store = new JobStore(path.join(d, "jobs"));
   // 1. Verify oom_score_adj=1000 and scope cgroup on a normal job.
@@ -95,14 +95,16 @@ test("Linux live scope: JobStore sets oom_score_adj=1000 and cgroup MemoryMax ki
   // 2. Verify a runaway allocator inside MemoryMax=64M dies alone with exit 137 while the test process survives.
   store.start({
     name: "oom-child",
-    cmd: `python3 -c 'a = bytearray(200 * 1024 * 1024); a[0] = 1'`,
+    cmd: `python3 -c 'a = bytearray(200 * 1024 * 1024); a[0] = 1; print("alloc" + "ated")'`,
     cwd: d,
     memoryMax: "64M",
   });
   assert.ok(await waitFor(() => store.status("oom-child")?.state !== "running"), "oom-child exits");
   const st2 = store.status("oom-child")!;
   assert.equal(st2.state, "failed");
-  assert.equal(st2.exitCode, 137, `expected OOM kill exit 137, got ${st2.exitCode}`);
+  // The kernel kills the allocator (137); systemd then stops the scope, and now and then the shell reports that instead (143).
+  assert.ok(st2.exitCode === 137 || st2.exitCode === 143, `expected an OOM kill (137, or 143 from the scope's stop), got ${st2.exitCode}`);
+  assert.doesNotMatch(fs.readFileSync(path.join(d, "jobs", "oom-child.log"), "utf-8"), /allocated/, "the memory was never handed out");
 });
 
 test("Linux live scope: defaultRunner and spread runGateHere set oom_score_adj=1000 and enforce MemoryMax", { skip: !hasSystemdRun() }, async () => {

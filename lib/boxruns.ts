@@ -14,6 +14,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 // stage, check, build and bench: loom_submit's recipe steps (docs/submit.md).
 export const STAGES = ["screen", "gate", "guard", "profile", "release", "fill", "stage", "check", "build", "bench", "other"] as const;
@@ -38,11 +39,22 @@ export interface BoxRunRow {
   /** Seconds in the queue, and holding the lock (the GPU time it cost). */
   waitS: number;
   gpuS: number;
+  gpuSUpperBound?: boolean;
   /** Result files (globs on the box) and the job log, where the numbers are. */
   results?: string[];
   log?: string;
   /** A screen that stopped the run: its bound and the bar (lib/screen.ts). */
   screen?: { verdict: "pass" | "reject"; bestUpperPct: number; barPct: number; pairs: number };
+  /** Thread tracking (T1): links this box run to its idea, job, commit, identity, and conclusion. */
+  threadId?: string;
+  /** How `threadId` was resolved at write time (used by readers to derive certainty; guesses never look exact). */
+  threadBy?: ThreadBy;
+  jobName?: string;
+  /** git HEAD of the workspace folder at record time (does not cover uncommitted changes; see `dirty`). */
+  commit?: string;
+  /** Set to true when tracked working-tree files differed from `commit` (omitted when clean or unchecked). */
+  dirty?: boolean;
+  identity?: ThreadIdentity;
 }
 
 export const boxRunsFile = (stateDir: string) => path.join(stateDir, "box-runs.jsonl");
@@ -79,6 +91,13 @@ export function phaseMarkers(out: string): { phases: Record<string, string>; mar
     else if (!marked.includes(name)) marked.push(name);
   }
   return { phases, marked };
+}
+
+/** Job GPU seconds reported by the box runner (END ... elapsed=Ns / Ns, or LOOM_PHASE job-start..job-end). */
+export function boxDurationS(out: string, phases?: Record<string, string>): number | undefined {
+  const m = out.match(/^END\b[^\n]*?(?:\b(?:elapsed|dur|duration|gpu_s|secs?)[=:\s]+(\d+(?:\.\d+)?)s?\b|\b(\d+(?:\.\d+)?)s\b)/m);
+  if (m) return Math.max(0, Math.round(Number(m[1] ?? m[2])));
+  return phases?.["job-start"] && phases?.["job-end"] ? Math.max(0, Math.round((Date.parse(phases["job-end"]) - Date.parse(phases["job-start"])) / 1000)) : undefined;
 }
 
 type Span = [number, number];

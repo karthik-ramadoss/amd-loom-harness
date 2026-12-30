@@ -17,6 +17,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { capVerdict, formatEnvDiff, type Ledger, type LedgerEntry, type NoteKind, type Outcome } from "./ledger.ts";
+import type { ForecastBasis, ForecastOutcome, ForecastSpec } from "./forecast.ts";
+import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 export interface Policy {
   enabled: boolean;
@@ -220,11 +222,28 @@ export interface NoteParams {
   mechanism?: string;
   stage?: string;
   gainPct?: number;
+  /** Thread & forecast fields (T1 & T2, optional; populated automatically when omitted). */
+  id?: string;
+  threadId?: string;
+  threadBy?: ThreadBy;
+  commit?: string;
+  dirty?: boolean;
+  runs?: string[];
+  results?: string[];
+  identity?: ThreadIdentity;
+  expectedGainRange?: [number, number];
+  unit?: string;
+  basis?: ForecastBasis;
+  forecast?: ForecastSpec;
+  forecastOutcome?: ForecastOutcome;
 }
 
 /** The lever-note fields a row keeps, when set. */
 const leverFields = (p: NoteParams) =>
   Object.fromEntries(Object.entries({ family: p.family, sourceClass: p.sourceClass, roofPct: p.roofPct, mechanism: p.mechanism, stage: p.stage, gainPct: p.gainPct }).filter(([, v]) => v !== undefined));
+
+const threadFields = (p: NoteParams) =>
+  Object.fromEntries(Object.entries({ id: p.id, threadId: p.threadId, threadBy: p.threadBy, commit: p.commit, dirty: p.dirty, runs: p.runs, results: p.results, identity: p.identity, forecast: p.forecast, forecastOutcome: p.forecastOutcome }).filter(([, v]) => v !== undefined));
 
 const MAX_NOTE = 1200;
 const MAX_HANDOFF = 3000;
@@ -232,13 +251,18 @@ const MAX_HANDOFF = 3000;
 /** Validate and record a note or lever conclusion. Throws with a message the model can act on. */
 export function recordNote(ledger: Ledger, p: NoteParams): LedgerEntry {
   const text = (p.text ?? "").trim();
+  const expectedGain = p.expectedGainRange !== undefined
+    ? { metric: p.metric ?? "dec_tps", pct: p.expectedGainRange }
+    : p.expectedGainPct !== undefined
+      ? { metric: p.metric ?? "dec_tps", pct: p.expectedGainPct }
+      : undefined;
   if (p.kind === "lever") {
     if (!p.lever) throw new Error("kind lever needs `lever` (the lever's name)");
     const outcome = p.outcome ?? "open";
     if ((outcome === "kept" || outcome === "rejected") && text.length < 10) {
       throw new Error(`a ${outcome} lever needs a measured reason in \`text\` (what number or failure decided it)`);
     }
-    return ledger.append({ kind: "lever", lever: p.lever, outcome, reason: text || undefined, evidence: p.evidence, ...(p.artifact ? { artifact: p.artifact } : {}), ...leverFields(p) });
+    return ledger.append({ kind: "lever", lever: p.lever, outcome, reason: text || undefined, evidence: p.evidence, ...(expectedGain ? { expectedGain } : {}), ...(p.artifact ? { artifact: p.artifact } : {}), ...leverFields(p), ...threadFields(p) });
   }
   if (!text) throw new Error("`text` is required");
   if (p.kind === "ceiling" && (!p.target || !(typeof p.ceilingPct === "number" && p.ceilingPct > 0 && p.ceilingPct <= 150) || !p.evidence)) {
@@ -246,7 +270,7 @@ export function recordNote(ledger: Ledger, p: NoteParams): LedgerEntry {
   }
   const max = p.kind === "handoff" ? MAX_HANDOFF : MAX_NOTE;
   if (text.length > max) throw new Error(`${p.kind} notes are limited to ${max} characters (got ${text.length}); say it shorter`);
-  return ledger.append({ kind: "note", noteKind: p.kind, text, evidence: p.evidence, supersedes: p.supersedes, lever: p.lever, ...(p.target ? { target: p.target } : {}), ...(p.kind === "ceiling" ? { ceilingPct: p.ceilingPct } : {}), ...(p.expectedGainPct !== undefined ? { expectedGain: { metric: p.metric ?? "dec_tps", pct: p.expectedGainPct } } : {}), ...(p.artifact ? { artifact: p.artifact } : {}), ...(p.kind === "idea" ? leverFields(p) : {}) });
+  return ledger.append({ kind: "note", noteKind: p.kind, text, evidence: p.evidence, supersedes: p.supersedes, lever: p.lever, ...(p.target ? { target: p.target } : {}), ...(p.kind === "ceiling" ? { ceilingPct: p.ceilingPct } : {}), ...(expectedGain ? { expectedGain } : {}), ...(p.artifact ? { artifact: p.artifact } : {}), ...(p.kind === "idea" ? leverFields(p) : {}), ...threadFields(p) });
 }
 
 /* ------------------------------------------------------------------------------------------ */

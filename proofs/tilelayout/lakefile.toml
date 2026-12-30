@@ -1,0 +1,9 @@
+name = "tilelayout"
+defaultTargets = ["TileLayout", "check_tilelayout"]
+
+[[lean_lib]]
+name = "TileLayout"
+
+[[lean_exe]]
+name = "check_tilelayout"
+root = "Main"

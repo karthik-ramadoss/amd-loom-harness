@@ -18,6 +18,7 @@
  */
 
 import type { BoxConfig } from "./config.ts";
+import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 export interface BoxRunRequest {
   tag: string;
@@ -48,12 +49,25 @@ export interface BoxRunRequest {
   fill?: boolean;
   /** A short paired perf screen to run first (boxRun.screen; lib/screen.ts): it can only reject. */
   screen?: { cmd: string; timeoutS?: number };
+  /** Thread tracking (T1): carried from job_start into box-runs.jsonl (and mirrored to trackStateDir if set). */
+  threadId?: string;
+  /** How `threadId` was resolved at write time (used by readers to derive certainty). */
+  threadBy?: ThreadBy;
+  jobName?: string;
+  /** git HEAD of the workspace folder at job start (does not cover uncommitted changes; see `dirty`). */
+  commit?: string;
+  dirty?: boolean;
+  identity?: ThreadIdentity;
+  trackStateDir?: string;
 }
 
 export const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
-/** The ssh argv for a remote shell command. */
-export const sshArgv = (box: Pick<BoxConfig, "sshBin" | "sshArgs" | "host">, remote: string): [string, string[]] => [box.sshBin, [...box.sshArgs, box.host, remote]];
+const SSH_OPTS: ReadonlyArray<[string, string]> = [["ControlMaster", "no"], ["ControlPath", "none"], ["ServerAliveInterval", "15"], ["ServerAliveCountMax", "3"]];
+/** The ssh argv for a remote shell command; real ssh gets its own connection and keepalives. */
+export const sshArgv = (box: Pick<BoxConfig, "sshBin" | "sshArgs" | "host">, remote: string): [string, string[]] => [
+  box.sshBin, [...(/(?:^|\/)ssh$/.test(box.sshBin) ? SSH_OPTS.filter(([k]) => !box.sshArgs.some((a) => new RegExp(`^(?:-o)?\\s*${k}\\s*[= ]`, "i").test(a))).flatMap(([k, v]) => ["-o", `${k}=${v}`]) : []), ...box.sshArgs, box.host, remote],
+];
 
 /** A run tag safe for the box runner's job files: the workspace tag, the job name and a short nonce. */
 export const runTag = (ws: string, name: string, nonce: string) => `${ws}-${name}-${nonce}`.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 100);

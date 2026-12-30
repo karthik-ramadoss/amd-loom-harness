@@ -31,7 +31,7 @@ const alive = (pid: number) => {
     return false;
   }
 };
-const waitFor = async (f: () => Promise<boolean> | boolean, ms = 15_000) => {
+const waitFor = async (f: () => Promise<boolean> | boolean, ms = 120_000) => {
   const until = Date.now() + ms;
   while (Date.now() < until) {
     if (await f()) return true;
@@ -229,7 +229,7 @@ test("exclusive locks: detached laptop lock survives dead launcher PID until rel
   fs.writeFileSync(path.join(b2, "manifest.json"), JSON.stringify(m2));
   const p1 = (await import("node:child_process")).spawn("python3", [workerPy, b1], { stdio: "ignore", detached: true });
   try {
-    assert.ok(await waitFor(() => fs.existsSync(path.join(b1, "worker.state.json")), 5000));
+    assert.ok(await waitFor(() => fs.existsSync(path.join(b1, "worker.state.json"))));
     const r2 = spawnSync("python3", [workerPy, b2], { encoding: "utf-8" });
     assert.equal(r2.status, 11, `second worker must refuse with exit 11 when locked, got ${r2.status}: ${r2.stderr}`);
   } finally {

@@ -1,0 +1,9 @@
+name = "discover"
+defaultTargets = ["Discover", "check_cert"]
+
+[[lean_lib]]
+name = "Discover"
+
+[[lean_exe]]
+name = "check_cert"
+root = "Main"

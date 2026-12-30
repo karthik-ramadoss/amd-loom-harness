@@ -71,7 +71,8 @@ export const boxjob: Transport = {
       appendBoxRun(cfg.stateDir, {
         ts: new Date().toISOString(), tag: req.tag, box: req.box, ...(devices ? { devices } : {}), who: req.who, ...(req.lever ? { lever: req.lever } : {}),
         stage: (STAGES as readonly string[]).includes(req.stage) ? (req.stage as Stage) : "other", priority: req.priority ?? "trial", exit: rc, verdict: describeExit(rc, ran), phases, ...(own.marked.length ? { marked: own.marked } : {}),
-        waitS: span("queued", "acquired"), gpuS: span("acquired", "released"),
+        waitS: span("queued", "acquired"), gpuS: span("acquired", "released"), ...(req.results?.length ? { results: req.results } : {}),
+        ...(req.threadId ? { threadId: req.threadId } : {}), ...(req.threadBy ? { threadBy: req.threadBy } : {}), ...(req.commit ? { commit: req.commit } : {}), ...(req.dirty ? { dirty: true } : {}), ...(req.identity ? { identity: req.identity } : {}),
       });
       const line = `${req.tag}: ${describeExit(rc, ran)}${extra}\n`;
       log += line;

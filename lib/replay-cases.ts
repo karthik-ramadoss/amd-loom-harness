@@ -19,7 +19,9 @@ import { type ChangesFile, checkChanges, loadChanges } from "./discover/changes.
 import { type LessonsStore, checkLessons, loadLessons } from "./discover/lessons.ts";
 import { type ExecutionModel, checkModel, loadModel, parseTable } from "./discover/model.ts";
 import { type ExperimentsFile, type PlanReport, loadExperiments, planExperiments } from "./discover/plan.ts";
-import { type FindHit, type FindQuery, discoverFiles, findCards, formatFind, loadKnowledge } from "./knowledge/index.ts";
+import { loadKnowledge } from "./knowledge/index.ts";
+import { discoverFiles } from "./knowledge/ingest.ts";
+import { type FindHit, type FindQuery, findCards, formatFind } from "./knowledge/query.ts";
 import { type AllowLaterRule, filterLessonsBefore, hasAnyDate, scanSnapshotDates } from "./replay-dates.ts";
 import { redact } from "./trace.ts";
 

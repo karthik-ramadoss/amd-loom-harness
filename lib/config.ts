@@ -1009,7 +1009,14 @@ export interface LoomConfig {
    */
   recipes: { enabled: boolean; file?: string };
   /** Cross-project read-only knowledge store (lib/knowledge/, `loom-pi know`): the folders it reads, this workspace alone when empty. */
-  knowledge: { roots: string[] };
+  knowledge: {
+    roots: string[];
+    /**
+     * `loom-pi know find --judge` (lib/knowledge/judge.ts): the model that picks, from the `cards` nearest cards and all
+     * general lessons, what bears on a question. Off while `model` is empty (pi's provider/id form).
+     */
+    judge: { model: string; thinking: string; timeoutS: number; cards: number };
+  };
   /** loom_submit (lib/recipe.ts, docs/submit.md): `recipes` by name. None: no loom_submit, nothing changes. */
   submit: {
     recipes: Record<string, unknown>;
@@ -1366,7 +1373,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
     closedDoors: { enabled: false, share: [], conditions: false, notes: true, ...(raw.closedDoors ?? {}) },
     leverRules: { roofHeadroomPct: 15, streak: 4, familyRejects: 3, familyWindowH: 24, aucWindowH: 48, ...(raw.leverRules ?? {}) },
     recipes: { enabled: true, ...(raw.recipes ?? {}) },
-    knowledge: { roots: [], ...(raw.knowledge ?? {}) },
+    knowledge: { roots: [], ...(raw.knowledge ?? {}), judge: { model: "", thinking: "low", timeoutS: 120, cards: 40, ...(raw.knowledge?.judge ?? {}) } },
     submit: { foldMail: true, mailHoldMaxMin: 240, ...(raw.submit ?? {}), recipes: { ...(raw.submit?.recipes ?? {}) }, repo: raw.submit?.repo ? ex(raw.submit.repo, ".") : workspace },
     hfMessage: { rewrite: "off", ...(raw.hfMessage ?? {}) },
     autoRelease: { enabled: false, holdWhileTesting: false, minHours: 3, minGainPct: 1, target: "dev", ...(raw.autoRelease ?? {}), devtest: { inbox: "devtest/inbox", ...(raw.autoRelease?.devtest ?? {}) } },

@@ -169,7 +169,7 @@ export function readGitState(cwd?: string): { commit?: string; dirty?: true } {
   const commit = readGitCommit(cwd);
   if (!commit || !cwd) return {};
   try {
-    execFileSync("git", ["diff-index", "--quiet", "HEAD", "--"], { cwd, stdio: "ignore", timeout: 40 });
+    execFileSync("git", ["--no-optional-locks", "diff", "--quiet", "HEAD", "--"], { cwd, stdio: "ignore", timeout: process.env.LOOM_DISTRO_TEST ? 10_000 : 40 });
     return { commit };
   } catch (e: any) {
     if (e && e.status === 1) return { commit, dirty: true };

@@ -677,6 +677,10 @@ test("T1 readGitState marks dirty working tree and readJobMetas bounds by window
   const { ws, stateDir, commit } = mkWorkspace("ws-dirty-window");
   assert.deepEqual(readGitState(ws), { commit });
 
+  // A file that was only touched (a checkout, an rsync) is not a change.
+  fs.utimesSync(path.join(ws, "src", "kernel.txt"), new Date("2026-01-01T00:00:00.000Z"), new Date("2026-01-01T00:00:00.000Z"));
+  assert.deepEqual(readGitState(ws), { commit });
+
   // Modify a tracked file without committing -> dirty: true surfaces on thread.
   fs.writeFileSync(path.join(ws, "src", "kernel.txt"), "v2-uncommitted\n");
   assert.deepEqual(readGitState(ws), { commit, dirty: true });

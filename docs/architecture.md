@@ -768,8 +768,8 @@ they contain with job_start's `pkg` and `parts`.
 and discover's lessons of all folders under `roots`, read only. A card is one idea with its state per GPU: never measured, this
 version lost, contradictory, lost here (three different versions in the server, conditions written down), at the hardware's
 limit, won here. Only "lost here" and "at the limit" count as closed, and a change in what was held fixed opens them again. It
-is a search, not a memory to rely on: of 33 ideas known to have come up twice it finds 15. Nothing is shown to an agent unless
-it asks.
+is a search, not a memory to rely on: of 33 ideas known to have come up twice it finds 16. With `--kernel` and a kernel's own
+name, the records titled with it come first. Nothing is shown to an agent unless it asks.
 
 `node tools/rdna-launch-check.mjs FILE.loom` (lib/rdna/launch.ts): checks each launch of a `check.case` against what the
 kernel assumes about its sizes and buffers, with the compiler and without a GPU.

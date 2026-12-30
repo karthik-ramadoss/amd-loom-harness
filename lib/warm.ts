@@ -131,7 +131,7 @@ async function stop(child: ChildProcess, graceMs = 45_000): Promise<void> {
 export interface WarmPair {
   urls: { champ: string; trial: string };
   close(): Promise<void>;
-  select?: (arm: "champ" | "trial") => Promise<{ ok: true } | { ok: false; detail: string }>;
+  select?: (arm: string) => Promise<{ ok: true } | { ok: false; detail: string }>;
   note?: string;
   /** What the first server took, for the stage's detail. */
   tookGiB?: number;
@@ -140,6 +140,11 @@ export interface WarmPair {
 export interface SwapSpec {
   champPkg: string;
   trialPkg: string;
+  /**
+   * Several packages instead of trialPkg alone (lib/compare.ts): each is staged as a variant, in this order, and
+   * `select` takes the names given here. The server's own start stays "champ".
+   */
+  stage?: Array<{ arm: string; pkg: string }>;
   tmpRoot: string;
   focus?: string;
   metrics?: string[];
@@ -151,19 +156,35 @@ export interface SwapSpec {
 const lastPreset = (s: string): string | undefined =>
   [...s.matchAll(/(?:^|\s|["'])--preset(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"']+))/g)].map((m) => m[1] ?? m[2] ?? m[3]).at(-1);
 
-async function openSwapPair(
-  o: { serveCmd: (arm: "champ" | "trial") => string; cwd: string; env: Record<string, string>; readyTimeoutMs?: number },
-  sw: SwapSpec,
-): Promise<{ ok: true; pair: WarmPair } | { ok: false; detail: string }> {
+type SwapCall = (args: string[]) => Promise<Record<string, any>>;
+type SwapOpts = { serveCmd: (arm: "champ" | "trial") => string; cwd: string; env: Record<string, string>; readyTimeoutMs?: number };
+
+/** What a swap needs before any server starts: the command, the variantswap.py caller, and its verdict on the packages. */
+async function swapPrep(o: SwapOpts, sw: SwapSpec): Promise<{ ok: true; cmd: string; call: SwapCall; preArg: string[] } | { ok: false; detail: string }> {
   const cmd = o.serveCmd("champ");
   const pf = swapPrefillReason(cmd, sw.focus, sw.metrics);
   if (pf) return { ok: false, detail: pf };
   const py = sw.python && fs.existsSync(sw.python) ? sw.python : "python3";
-  const call = (args: string[]) => runSwapPy(py, args, o.cwd, sw.venv ? { LOOM_VENV: sw.venv, ...o.env } : o.env);
+  const call: SwapCall = (args) => runSwapPy(py, args, o.cwd, sw.venv ? { LOOM_VENV: sw.venv, ...o.env } : o.env);
   const pre = lastPreset(cmd) ?? lastPreset(("LOOM_SERVE_ARGS" in o.env ? o.env.LOOM_SERVE_ARGS : process.env.LOOM_SERVE_ARGS) ?? "");
   const preArg = pre ? [`--preset=${pre}`] : [];
-  const chk = await call(["check", `--a=${sw.champPkg}`, `--b=${sw.trialPkg}`, ...preArg]);
-  if (!chk.ok) return { ok: false, detail: String(chk.reason || "packages not swappable") };
+  for (const pkg of new Set((sw.stage?.length ? sw.stage : [{ pkg: sw.trialPkg }]).map((s) => s.pkg))) {
+    const chk = await call(["check", `--a=${sw.champPkg}`, `--b=${pkg}`, ...preArg]);
+    if (!chk.ok) return { ok: false, detail: String(chk.reason || "packages not swappable") };
+  }
+  return { ok: true, cmd, call, preArg };
+}
+
+/** Why the packages cannot be swapped inside one server, if they cannot: the check openWarmPair makes first, without a server. */
+export async function checkSwap(o: SwapOpts, sw: SwapSpec): Promise<{ ok: true } | { ok: false; detail: string }> {
+  const p = await swapPrep(o, sw);
+  return p.ok ? { ok: true } : p;
+}
+
+async function openSwapPair(o: SwapOpts, sw: SwapSpec): Promise<{ ok: true; pair: WarmPair } | { ok: false; detail: string }> {
+  const prep0 = await swapPrep(o, sw);
+  if (!prep0.ok) return prep0;
+  const { cmd, call, preArg } = prep0;
   let srv: WarmServer | undefined;
   let tmpDir = "", closed = false;
   const close = async () => {
@@ -177,8 +198,24 @@ async function openSwapPair(
     fs.mkdirSync(sw.tmpRoot, { recursive: true });
     tmpDir = fs.mkdtempSync(path.join(sw.tmpRoot, "swap-"));
     const stateFile = path.join(tmpDir, "state.json");
-    const prep = await call(["prepare", `--url=${srv.url}`, `--a=${sw.champPkg}`, `--b=${sw.trialPkg}`, `--state=${stateFile}`, `--tmp-dir=${tmpDir}`, ...preArg]);
-    if (!prep.ok) return await fail(String(prep.reason || "variant prepare failed"));
+    let stageS: number | undefined;
+    if (!sw.stage?.length) {
+      const prep = await call(["prepare", `--url=${srv.url}`, `--a=${sw.champPkg}`, `--b=${sw.trialPkg}`, `--state=${stateFile}`, `--tmp-dir=${tmpDir}`, ...preArg]);
+      if (!prep.ok) return await fail(String(prep.reason || "variant prepare failed"));
+      stageS = typeof prep.stage_s === "number" ? prep.stage_s : undefined;
+    } else {
+      // prepare stages one package as "B"; one call per package, then one state file naming every variant.
+      let state: Record<string, any> | undefined;
+      for (const [i, s] of sw.stage.entries()) {
+        const part = path.join(tmpDir, `state-${i}.json`);
+        const prep = await call(["prepare", `--url=${srv.url}`, `--a=${sw.champPkg}`, `--b=${s.pkg}`, `--state=${part}`, `--tmp-dir=${path.join(tmpDir, String(i))}`, ...preArg]);
+        if (!prep.ok) return await fail(String(prep.reason || "variant prepare failed"));
+        state ??= { url: prep.url, model: prep.model, ids: { A: prep.ids.A }, current: prep.current };
+        state.ids[s.arm] = prep.ids.B;
+        if (typeof prep.stage_s === "number") stageS = (stageS ?? 0) + prep.stage_s;
+      }
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+    }
     const wl = await sw.warmLeg(srv.url);
     if (!wl.ok) return await fail(`warm-up leg failed: ${wl.detail}`);
     const pfKey = Object.keys(wl.metrics).find((k) => PREFILL_METRIC_RE.test(k));
@@ -187,7 +224,7 @@ async function openSwapPair(
       const r = await call(["select", `--state=${stateFile}`, `--arm=${arm}`]);
       return r.ok ? { ok: true } : { ok: false, detail: String(r.reason || `variant select(${arm}) failed`) };
     };
-    const st = typeof prep.stage_s === "number" ? `, stage ${prep.stage_s.toFixed(1)}s` : "";
+    const st = stageS !== undefined ? `, stage ${stageS.toFixed(1)}s` : "";
     return { ok: true, pair: { urls: { champ: srv.url, trial: srv.url }, select, close, note: `warm-swap: 1 server (leg 0 discarded${st})` } };
   } catch (e) {
     return await fail((e as Error).message);

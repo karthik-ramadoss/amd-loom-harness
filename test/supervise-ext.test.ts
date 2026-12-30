@@ -74,8 +74,12 @@ test("inbox: now is steered in, next is a follow-up, after waits for the item in
     h.ctx.idle = true;
     await tick();
     assert.equal(h.sent.length, 2, "an after message waits while an item is in progress, even when idle");
-    const r = await h.tools.loom_queue.execute("2", { action: "done", note: "commit 470597e" }, undefined, undefined, h.ctx);
+    // The queue shown after a finish leaves closed items out unless asked (all: true; the tool's default is open/active only).
+    const r = await h.tools.loom_queue.execute("2", { action: "done", note: "commit 470597e", all: true }, undefined, undefined, h.ctx);
     assert.match(r.content[0].text, /q1 done[\s\S]*\[x\] q1 long-context round \(commit 470597e\)[\s\S]*Message from the user .*commit before the gufo round/);
+    const dflt = await h.tools.loom_queue.execute("3", { action: "list" }, undefined, undefined, h.ctx);
+    assert.match(dflt.content[0].text, /^\(1 closed\/stopped item omitted; pass all: true for history\)$/m);
+    assert.doesNotMatch(dflt.content[0].text, /\[x\] q1/);
   } finally {
     mock.timers.reset();
   }

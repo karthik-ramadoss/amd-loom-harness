@@ -16,6 +16,8 @@ import * as path from "node:path";
 import type { LoomConfig } from "./config.ts";
 import type { Git } from "./git.ts";
 import { type Ledger, UNMEASURED } from "./ledger.ts";
+import { evaluateForecast, extractActualForForecast, forecastFromEntry } from "./forecast.ts";
+import { guardThread } from "./thread.ts";
 import { type Decided, type Round, fmtPct, meanMetrics } from "./measure.ts";
 import { recordTrialClosedDoor } from "./closeddoors.ts";
 import { emitEvent } from "./events.ts";
@@ -102,6 +104,7 @@ export function verdictRecord(item: QueueItem, o: SubmitOutcome, ts: string) {
     trial: item.frozen.trial,
     lever: item.input.lever,
     ...(item.input.family ? { family: item.input.family } : {}),
+    ...(item.input.threadId ? { threadId: item.input.threadId } : {}),
     recipe: o.recipe,
     status: o.status,
     ...(o.cls ? { class: o.cls } : {}),
@@ -138,9 +141,13 @@ export async function conclude(d: ConcludeDeps, item: QueueItem, o: SubmitOutcom
             ? `failed: ${o.cls}: ${o.why}`
             : `${UNMEASURED}: ${o.why}`;
   const [box, device] = o.measuredOn.split(":");
+  const threadId = input.threadId;
+  const verdictPath = path.join(o.resultDir, "verdict.json");
   const row = ledger.append({
     kind: "variant",
     label: trial,
+    ...(threadId ? { threadId } : {}),
+    ...(o.commit ? { commit: o.commit } : {}),
     env: o.env ?? frozen.env,
     ...(frozen.envDiff ? { envDiff: frozen.envDiff } : {}),
     conditions: { hash: frozen.hash, box, ...(device ? { device } : {}), recipe: o.recipe, measuredOn: o.measuredOn, ...(o.uncalibrated ? { uncalibrated: true } : {}) },
@@ -156,13 +163,26 @@ export async function conclude(d: ConcludeDeps, item: QueueItem, o: SubmitOutcom
   // A lever row for everything that says something about the change: never for an unmeasured one.
   if (o.status !== "unmeasured") {
     const a = analyseLever(cfg, ledger, { lever: input.lever, text: `${input.family ?? ""} ${input.hypothesis ?? ""}`.trim() });
+    const leverOutcome = o.status === "kept" ? "kept" : o.status === "failed" ? "open" : o.status;
+    const forecastOutcome = guardThread(cfg.stateDir, () => {
+      if (leverOutcome === "open") return undefined;
+      const prior = [...ledger.read()].reverse().find((e) => (threadId && (e.threadId === threadId || e.id === threadId)) && forecastFromEntry(e));
+      const spec = prior ? forecastFromEntry(prior) : undefined;
+      if (!spec) return undefined;
+      const got = extractActualForForecast(spec, { id: "", ts, kind: "lever", lever: input.lever, outcome: leverOutcome, reason: o.why }, row);
+      return got ? evaluateForecast(spec, got.actual, { outcome: leverOutcome, actualFrom: got.from }) : undefined;
+    });
     ledger.append({
       kind: "lever",
       source: "harness",
       lever: input.lever,
-      outcome: o.status === "kept" ? "kept" : o.status === "failed" ? "open" : o.status,
+      outcome: leverOutcome,
       reason: o.why,
       evidence: `${trial} ${row.id}`,
+      ...(threadId ? { threadId } : {}),
+      ...(o.commit ? { commit: o.commit } : {}),
+      results: [verdictPath],
+      ...(forecastOutcome ? { forecastOutcome } : {}),
       ...a.fields,
     });
   }

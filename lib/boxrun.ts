@@ -18,6 +18,7 @@
  */
 
 import type { BoxConfig } from "./config.ts";
+import type { ThreadIdentity } from "./thread.ts";
 
 export interface BoxRunRequest {
   tag: string;
@@ -48,6 +49,12 @@ export interface BoxRunRequest {
   fill?: boolean;
   /** A short paired perf screen to run first (boxRun.screen; lib/screen.ts): it can only reject. */
   screen?: { cmd: string; timeoutS?: number };
+  /** Thread tracking (T1): carried from job_start into box-runs.jsonl (and mirrored to trackStateDir if set). */
+  threadId?: string;
+  jobName?: string;
+  commit?: string;
+  identity?: ThreadIdentity;
+  trackStateDir?: string;
 }
 
 export const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;

@@ -12,6 +12,8 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ForecastOutcome, ForecastSpec } from "./forecast.ts";
+import type { ThreadIdentity } from "./thread.ts";
 
 export type Kind = "variant" | "lever" | "note" | "consult" | "lab" | "task" | "reclass" | "amend";
 
@@ -123,6 +125,15 @@ export interface LedgerEntry {
   reason?: string;
   evidence?: string;
   text?: string;
+  /** Thread tracking (T1): shared id across idea, jobs, box runs, results, commit, identity, and conclusion. */
+  threadId?: string;
+  commit?: string;
+  runs?: string[];
+  results?: string[];
+  identity?: ThreadIdentity;
+  /** Forecast (T2): expected value/range/unit/basis written before a run, and its outcome added at conclusion. */
+  forecast?: ForecastSpec;
+  forecastOutcome?: ForecastOutcome;
 }
 
 export type NewEntry = Omit<LedgerEntry, "id" | "ts"> & { id?: string; ts?: string };

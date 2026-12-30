@@ -179,6 +179,8 @@ export interface TryInput {
   primary?: string[];
   /** loom_shootout (lib/shootout.ts): the variants measured against the champion; no commit = the frozen one. */
   shootout?: Array<{ name: string; commit?: string; env?: Record<string, string> }>;
+  /** Thread tracking (T1): carried automatically from active idea/lever through recipe steps to conclusion. */
+  threadId?: string;
 }
 
 export interface StageRecord {

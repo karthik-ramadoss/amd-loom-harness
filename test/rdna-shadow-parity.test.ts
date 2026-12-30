@@ -102,6 +102,7 @@ echo "$! $J/$tag.log"
         .replace(new RegExp(`"who":"${path.basename(ws)}"`, "g"), '"who":"<WS>"')
         .replace(/"(waitedS|heldS|waitS|gpuS)":\d+/g, '"$1":0')
         .replace(/"id":"[en][0-9a-z-]+"/g, '"id":"<NID>"')
+        .replace(/"threadId":"[en][0-9a-z-]+"/g, '"threadId":"<TID>"')
         .replace(/\brecorded [en][0-9a-z-]+\b/g, "recorded <NID>")
         .replace(/\bjob-j-[a-z-]+\.[a-z0-9]+\b/g, "<PTAG>");
 

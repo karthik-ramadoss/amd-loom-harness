@@ -11,6 +11,8 @@
  * A transport never decides what a result means; lib/submitclass.ts classifies the StepResult.
  */
 
+import type { ThreadIdentity } from "./thread.ts";
+
 export type TransportName = "safeRun" | "boxjob" | "local" | "cli";
 
 export interface StepRequest {
@@ -37,6 +39,10 @@ export interface StepRequest {
   localDir?: string;
   /** The workspace's git paths a preflight failure may name: a missing or broken one of these is the change's fault. */
   changed?: string[];
+  /** Thread tracking (T1): carried into box-runs.jsonl when set. */
+  threadId?: string;
+  commit?: string;
+  identity?: ThreadIdentity;
 }
 
 export interface StepResult {

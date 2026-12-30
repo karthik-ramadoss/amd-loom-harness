@@ -159,6 +159,11 @@ usage:
                               and conditional certificates (lib/discover/limits.ts)
   loom-pi discover search MODEL TABLE CHANGES [--target 5,10,20] [--without ID]... [--max-nodes N] [--limits FILE] [--json]
                               backwards branch-and-bound search over changes, minimal sets, enablers, and missing.v1
+  loom-pi thread [ID] [--gaps] [--dirs DIR,...] [--json]
+                              follow one experiment thread from any step (id, lever, job, run tag, commit,
+                              package identity, or result file); --gaps lists missing steps
+  loom-pi forecasts [--by basis|metric] [--dirs DIR,...] [--json]
+                              forecast calibration per basis (or metric): in-range hit rate, median error, bias
   loom-pi scout [--max N] [--query TERM]...
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
@@ -190,7 +195,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1422,6 +1427,63 @@ export async function main(argv) {
       return void console.log(`recorded ${id}: publishing ${commit} with recipe ${recipe} is approved; run the release again (loom-pi submit release ${recipe} --commit ${commit})`);
     }
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
+  }
+  if (opts.cmd === "thread" || opts.cmd === "forecasts") {
+    const o = options(opts.rest, ["--dirs", "--by", "--limit"], ["--gaps", "--json"]);
+    const resolveDirs = async () => {
+      if (o["--dirs"]?.length) {
+        return o["--dirs"]
+          .flatMap((v) => v.split(","))
+          .map((d) => d.trim())
+          .filter(Boolean)
+          .map((d) => {
+            const p = path.resolve(cwd, d);
+            const sub = path.join(p, ".loom-distro");
+            return fs.existsSync(sub) ? sub : p;
+          });
+      }
+      const { loadConfig } = await import("../lib/config.ts");
+      const { tracks } = await import("../lib/tracks.ts");
+      try {
+        const cfg = loadConfig(findWorkspace(cwd));
+        return [cfg.stateDir, ...tracks(cfg).map((t) => t.cfg.stateDir)];
+      } catch {
+        const sub = path.join(cwd, ".loom-distro");
+        if (fs.existsSync(sub)) return [sub];
+        throw new Error("no workspace (.loom-distro) found here; pass --dirs DIR");
+      }
+    };
+    const dirs = await resolveDirs();
+    const { readThreadsWithMeta, findThread, threadGaps, collectThreadForecasts, formatThread, formatThreadGaps } = await import("../lib/thread-view.ts");
+    const { threads, unlinkedLocalJobs } = readThreadsWithMeta(dirs);
+    if (opts.cmd === "forecasts") {
+      const by = o["--by"]?.[0] === "metric" ? "metric" : "basis";
+      if (o["--by"]?.[0] && !["basis", "metric"].includes(o["--by"][0])) throw new Error("--by must be basis or metric");
+      const { summarizeForecasts, formatForecastReport } = await import("../lib/forecast.ts");
+      const rep = summarizeForecasts(collectThreadForecasts(threads), by);
+      return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatForecastReport(rep));
+    }
+    if (o["--gaps"]) {
+      const rep = threadGaps(threads, unlinkedLocalJobs.length);
+      const limit = o["--limit"]?.[0] ? Math.max(1, Number(o["--limit"][0])) : 40;
+      return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatThreadGaps(rep, limit));
+    }
+    const query = o._[0];
+    if (query) {
+      const hits = findThread(threads, query, unlinkedLocalJobs);
+      if (!hits.length) {
+        console.log(o["--json"] ? "[]" : `no thread matched ${JSON.stringify(query)}`);
+        process.exitCode = 1;
+        return;
+      }
+      return void console.log(o["--json"] ? JSON.stringify(hits, null, 2) : hits.map(formatThread).join("\n\n"));
+    }
+    const limit = o["--limit"]?.[0] ? Math.max(1, Number(o["--limit"][0])) : 25;
+    const shown = threads.slice(0, limit);
+    if (o["--json"]) return void console.log(JSON.stringify(shown, null, 2));
+    const lines = [`threads: ${threads.length} total (showing ${shown.length}; pass ID or --gaps)`];
+    for (const t of shown) lines.push(`  ${t.threadId} | ${t.lever ?? "-"} | ${t.outcome ?? "open"} | ${t.certainty} | jobs=${t.jobs.length} runs=${t.boxRuns.length} results=${t.results.length}`);
+    return void console.log(lines.join("\n"));
   }
   if (opts.cmd === "discover") {
     const o = options(opts.rest, ["--target", "--limits", "--without", "--max-nodes", "--lessons", "--anchor-ms", "--proposals", "--gpu-budget", "--offline-test", "--out", "--unit", "--model", "--table", "--source", "--measured-on", "--effect", "--budget", "--explore", "--seed", "--loss-rate", "--plan", "--actual-seconds"], ["--json", "--from-mandatory"]);

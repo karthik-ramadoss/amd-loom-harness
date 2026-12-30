@@ -32,6 +32,7 @@ import * as fs from "node:fs";
 import { admitLocalJob, pruneScratch } from "../lib/admission.ts";
 import { emitEvent } from "../lib/events.ts";
 import { IMPLEMENT_JOB } from "../lib/companion.ts";
+import { guardThread, prepareJobThread } from "../lib/thread.ts";
 
 const text = (t: string, details: unknown = {}) => ({ content: [{ type: "text" as const, text: t }], details });
 
@@ -154,6 +155,7 @@ export default function (piBase: ExtensionAPI) {
       pkg: Type.Optional(Type.String({ description: "Package name tested by this job (for advisory failed-part notices)" })),
       parts: Type.Optional(Type.Array(Type.String(), { description: "Optional list of parts contained in this package" })),
       workload: Type.Optional(Type.String({ description: "Optional workload name tested by this job" })),
+      threadId: Type.Optional(Type.String({ description: "Optional thread id (attached automatically from active idea/lever when omitted)" })),
     }),
     async execute(_id, p: any, _s, _u, ctx: any) {
       let w: ReturnType<typeof at>;
@@ -162,6 +164,23 @@ export default function (piBase: ExtensionAPI) {
       } catch (e) {
         return text(String((e as Error).message), { status: "refused" });
       }
+      const th = w.cfg
+        ? guardThread(w.cfg.stateDir, () =>
+            prepareJobThread({
+              stateDir: w.cfg.stateDir,
+              cwd: w.cwd ?? ctx?.cwd ?? w.cfg.workspace,
+              ledgerPath: w.cfg.ledgerPath,
+              name: p.name,
+              cmd: p.cmd,
+              lever: p.lever,
+              pkg: p.pkg,
+              parts: p.parts,
+              device: p.device,
+              threadId: p.threadId,
+              ...(w.track && cfg ? { extraStateDirs: [cfg.stateDir] } : {}),
+            }),
+          )
+        : undefined;
       let cmd = p.cmd;
       let next = "";
       let tag: string | undefined;
@@ -178,7 +197,7 @@ export default function (piBase: ExtensionAPI) {
           fs.mkdirSync(dir, { recursive: true });
           tag = runTag(workspaceTag(w.cwd ?? cfg.workspace), p.name, Date.now().toString(36));
           const reqFile = path.join(dir, `${tag}.json`);
-          fs.writeFileSync(reqFile, JSON.stringify({ tag, cmd: p.cmd, priority: p.priority ?? "other", device: p.device, timeoutS: p.timeoutS, memMax: p.memMaxGiB ? `${p.memMaxGiB}G` : undefined, dryRun: !!p.dryRun, results: p.results, keys: p.keys, lever: p.lever, stage: p.stage, ...(p.screen ? { screen: { cmd: p.screen } } : {}), jobMeta: path.join(w.store.dir, `${p.name}.meta`), log: path.join(w.store.dir, `${p.name}.log`), who: `${workspaceTag(cfg.workspace)}${w.track ? `/${w.track}` : ""}` }));
+          fs.writeFileSync(reqFile, JSON.stringify({ tag, cmd: p.cmd, priority: p.priority ?? "other", device: p.device, timeoutS: p.timeoutS, memMax: p.memMaxGiB ? `${p.memMaxGiB}G` : undefined, dryRun: !!p.dryRun, results: p.results, keys: p.keys, lever: p.lever, stage: p.stage, ...(p.screen ? { screen: { cmd: p.screen } } : {}), jobMeta: path.join(w.store.dir, `${p.name}.meta`), log: path.join(w.store.dir, `${p.name}.log`), who: `${workspaceTag(cfg.workspace)}${w.track ? `/${w.track}` : ""}`, jobName: p.name, ...(th?.threadId ? { threadId: th.threadId } : {}), ...(th?.commit ? { commit: th.commit } : {}), ...(th?.identity ? { identity: th.identity } : {}), ...(w.track ? { trackStateDir: w.cfg.stateDir } : {}) }));
           cmd = `node --disable-warning=ExperimentalWarning ${sq(path.join(HARNESS_ROOT, "scripts", "box-run.mjs"))} ${sq(cfg.workspace)} ${sq(p.box)} ${sq(reqFile)}`;
           // boxRun.lookAhead: the GPU is busy with this one; the agent's turnaround after it is what idles it next.
           if (cfg.boxRun.lookAhead)
@@ -212,14 +231,15 @@ export default function (piBase: ExtensionAPI) {
       const locked = !!(p.gpu && !p.box && cfg?.gpuLocks.enabled);
       if (locked) cmd = gpuRunCommand(HARNESS_ROOT, "local", { purpose: `job ${p.name}`, who: "worker job" }, cmd);
       const evCfg = p.box ? cfg : w.cfg;
-      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, track: w.track, stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: roofBefore(w.cfg, p.lever), pkg: p.pkg, parts: p.parts, workload: p.workload }) : undefined;
+      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, track: w.track, stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: roofBefore(w.cfg, p.lever), pkg: p.pkg, parts: p.parts, workload: p.workload, ...(th?.threadId ? { threadId: th.threadId } : {}) }) : undefined;
       if (rdnaRunId && typeof p.timeoutS === "number" && p.timeoutS >= MIN_DECIDE_TIMEOUT_S) rdnaDecideJob(w.cfg, evCfg.stateDir, { runId: rdnaRunId, cmd: p.cmd, cwd: w.cwd ?? ctx.cwd, timeoutS: p.timeoutS, lever: p.lever, box: p.box, device: p.device, locked });
       const fpNotice = evCfg?.failedPartNotices ? guardFailedPart(evCfg.stateDir, "queued", () => {
         const n = noticeOnPackageQueued(evCfg.stateDir, { pkg: p.pkg, parts: p.parts, cmd: p.cmd }, w.track && cfg ? { extraStateDirs: [w.cfg.stateDir, cfg.stateDir] } : {});
         if (n.text) emitEvent(evCfg, "failed-part", n.text, { job: p.name, pkg: p.pkg, status: n.status });
         return n;
       }) : undefined;
-      const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, ...(rdnaRunId ? { env: { LOOM_RDNA_RUN_ID: rdnaRunId } } : {}), memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir, pkg: p.pkg, parts: p.parts });
+      const jobEnv: Record<string, string> = { ...(rdnaRunId ? { LOOM_RDNA_RUN_ID: rdnaRunId } : {}), ...(th?.threadId ? { LOOM_THREAD_ID: th.threadId } : {}) };
+      const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, ...(Object.keys(jobEnv).length ? { env: jobEnv } : {}), memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir, pkg: p.pkg, parts: p.parts, ...(th?.threadId ? { threadId: th.threadId } : {}), ...(p.lever ? { lever: p.lever } : {}), ...(p.stage ? { stage: p.stage } : {}), ...(p.results?.length ? { results: p.results } : {}), ...(th?.commit ? { commit: th.commit } : {}), ...(th?.identity ? { identity: th.identity } : {}) });
       traceEmit("job_start", { name: p.name, cmd: p.cmd.slice(0, 300), pid: m.pid, gpu: !!p.gpu, box: p.box, ...(w.track ? { track: w.track } : {}) });
       // The local agent's requests are held for a GPU job on this machine only.
       if (p.gpu && !p.box) gate.close(`job:${p.name}`, `GPU job ${p.name} running`);

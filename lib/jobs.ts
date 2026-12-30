@@ -16,6 +16,7 @@ import { reapRemoteTagsForJob } from "./box.ts";
 import { DEFAULT_MEMORY_MAX, scopedShellLine } from "./memcap.ts";
 import { REAP_SH, TAG_VAR, killTagged, newTag, tagValue } from "./proctag.ts";
 import { tailText } from "./exec.ts";
+import type { ThreadIdentity } from "./thread.ts";
 
 export interface JobMeta {
   name: string;
@@ -33,6 +34,13 @@ export interface JobMeta {
   phases?: Record<string, string>;
   pkg?: string;
   parts?: string[];
+  /** Thread tracking (T1): shared across note, job, box run, results, commit, identity, and conclusion. */
+  threadId?: string;
+  lever?: string;
+  stage?: string;
+  results?: string[];
+  commit?: string;
+  identity?: ThreadIdentity;
 }
 
 export type JobState = "running" | "done" | "failed" | "lost" | "unknown";
@@ -114,7 +122,7 @@ export class JobStore {
 
   private f = (name: string, ext: string) => path.join(this.dir, `${safe(name)}.${ext}`);
 
-  start(opts: { name: string; cmd: string; cwd: string; env?: Record<string, string>; memMaxGiB?: number; memoryMax?: number | string | false; systemdRun?: boolean; gpu?: boolean; scratchDir?: string; pkg?: string; parts?: string[] }): JobMeta {
+  start(opts: { name: string; cmd: string; cwd: string; env?: Record<string, string>; memMaxGiB?: number; memoryMax?: number | string | false; systemdRun?: boolean; gpu?: boolean; scratchDir?: string; pkg?: string; parts?: string[]; threadId?: string; lever?: string; stage?: string; results?: string[]; commit?: string; identity?: ThreadIdentity }): JobMeta {
     const { name } = opts;
     const existing = this.status(name);
     if (existing && existing.state === "running") throw new Error(`job ${name} is already running (pid ${existing.pid})`);
@@ -162,6 +170,12 @@ export class JobStore {
       ...(opts.gpu ? { gpu: true } : {}),
       ...(opts.pkg ? { pkg: opts.pkg } : {}),
       ...(opts.parts ? { parts: opts.parts } : {}),
+      ...(opts.threadId ? { threadId: opts.threadId } : {}),
+      ...(opts.lever ? { lever: opts.lever } : {}),
+      ...(opts.stage ? { stage: opts.stage } : {}),
+      ...(opts.results?.length ? { results: opts.results } : {}),
+      ...(opts.commit ? { commit: opts.commit } : {}),
+      ...(opts.identity ? { identity: opts.identity } : {}),
       tag,
     };
     fs.writeFileSync(this.f(name, "meta"), JSON.stringify(meta));

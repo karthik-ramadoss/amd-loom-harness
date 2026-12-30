@@ -198,8 +198,8 @@ export function analyzeLimits(model: ExecutionModel, table: StepTable, opts: Lim
 
     const targetMap: Record<number, TargetOutcome> = {};
     for (const p of targets) {
-      const frac = p / 100, atZero: "excluded" | "open" = zBest.gain < frac ? "excluded" : "open";
-      const atLimit: TargetOutcome["atLimit"] = contradicted ? "unknown" : !limBest ? null : (limBest.gain < frac && famCls.mayPrune ? "excluded" : "open");
+      const frac = p / 100, atZero: "excluded" | "open" = zBest.baseUs * 100 < zBest.newUs * (100 + p) ? "excluded" : "open";
+      const atLimit: TargetOutcome["atLimit"] = contradicted ? "unknown" : !limBest ? null : (limBest.baseUs * 100 < limBest.newUs * (100 + p) && famCls.mayPrune ? "excluded" : "open");
       const status: TargetOutcome["status"] = atZero === "excluded" ? "excluded" : contradicted ? "unknown" : atLimit === "excluded" ? "excluded" : "open";
       let required: RequiredBudget = { feasibleAtZero: false, maxUs: null, shareOfToday: null, shareOfLimit: null };
       if (atZero === "open" && todayUs > 0) {

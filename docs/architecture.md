@@ -741,7 +741,8 @@ start with a 95% margin, and there is none under four starts or when the words o
 repeated, a bad number never. The GPU lock is held for one start at a time, `--budget-s` covers everything, and the same
 result file goes on where it stopped. The packages must be swappable in one server (as for `measure.swap`).
 Box runs after a lost connection (lib/transport-saferun.ts): the box's lock lasts until the box says the job has ended or
-its `timeoutS` plus two minutes has passed (a day without one), not until the local process ends. The next box run there
+its `timeoutS` plus two minutes has passed (a day without one), not until the local process ends; a runner that is still
+there extends it. Under a lock that its caller holds, a step gives it back as it was. The next box run there
 asks about stranded jobs (at most once a minute each), saves their result under `.loom-distro/box-run/TAG.result.json` and
 frees the lock; the same tag with the same command picks the job up. `job_stop` ends our side only: the lock stays while
 the job may still be running on the box.

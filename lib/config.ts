@@ -462,6 +462,9 @@ export interface LoomConfig {
      * with it on before trusting the floor.
      */
     warm: boolean;
+    // Single-server kernel swap (off by default). Known limit: the server keeps its cache of earlier prompts across
+    // a swap; if a change alters how kernels lay out that cache without changing its size, use the restart path.
+    swap: boolean;
     /** Scoped warm A/B for specific focuses only (e.g. ["long32k"]); never applies to perf_longproxy.py or short/c4 focuses. */
     warmFocus?: string[];
     /** Scoped warm A/B for specific guard names only (e.g. ["long"] for pure 32k/64k); short/c4/heldout/d0 guards stay cold. */
@@ -1221,6 +1224,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
       guardExtendPairs: 0,
       perfMaxPairs: 10,
       warm: false,
+      swap: false,
       primary: [],
       focusPrimary: {},
       varySeed: "off",

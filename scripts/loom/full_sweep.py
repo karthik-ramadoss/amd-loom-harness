@@ -376,7 +376,8 @@ def preflight_dev_min_plan(spec):
     """Verify EVERY planned script exists, ALL required env vars resolve to real paths, AND `--help` matches EVERY `--flag`."""
     errors = []
     py_bin = spec["python"]
-    if not os.path.isfile(py_bin):
+    have_py = os.path.isfile(py_bin)
+    if not have_py:
         errors.append(f"python binary missing: {py_bin}")
 
     # Verify required env vars (LOOM_SKILLS, LOOM_BENCH_SCRIPTS, bench_common.py, LOOM_VENV, loom-serve)
@@ -405,6 +406,8 @@ def preflight_dev_min_plan(spec):
         if not os.path.isfile(sc):
             errors.append(f"{st['name']}: script path does not exist: {sc}")
             continue
+        if not have_py:
+            continue  # reported above; running it would end the preflight with a traceback instead of its answer
         help_cmd = [py_bin, sc, st["subcmd"], "--help"] if st.get("subcmd") else [py_bin, sc, "--help"]
         r = subprocess.run(help_cmd, env=pf_env, capture_output=True, text=True, timeout=20)
         txt = (r.stdout or "") + "\n" + (r.stderr or "")

@@ -216,19 +216,28 @@ test("idle with a long trial in flight and a large context: checkpoint while the
 });
 
 test("no compaction before a wait when it would not pay: short trials, little context, nothing in flight, or a result already arriving", async () => {
+  // The agent's prompt cache lives 1.5 minutes by default (compaction.cacheTtlMin; polling.test.ts asserts it): a wait
+  // shorter than that is not worth a compaction.
   const short = harness();
   await short.fire("session_start", { reason: "startup" });
-  waitingOn(short, 3);
+  waitingOn(short, 1);
   for (let i = 0; i < 3; i++) await short.turn(150_000, ["edit"]);
   await short.fire("agent_end", { messages: [] });
-  assert.equal(short.sent.length, 0, "a 3 minute trial ends before the cache expires");
+  assert.equal(short.sent.length, 0, "a 1 minute trial ends before the 1.5 minute cache expires");
+
+  const outlives = harness();
+  await outlives.fire("session_start", { reason: "startup" });
+  waitingOn(outlives, 3);
+  for (let i = 0; i < 3; i++) await outlives.turn(150_000, ["edit"]);
+  await outlives.fire("agent_end", { messages: [] });
+  assert.equal(outlives.sent.length, 1, "a 3 minute trial outlives the cache: checkpoint first");
 
   const almostDone = harness();
   await almostDone.fire("session_start", { reason: "startup" });
-  waitingOn(almostDone, 12, 10);
+  waitingOn(almostDone, 12, 11);
   for (let i = 0; i < 3; i++) await almostDone.turn(150_000, ["edit"]);
   await almostDone.fire("agent_end", { messages: [] });
-  assert.equal(almostDone.sent.length, 0, "a trial 10 of its 12 minutes in is nearly done");
+  assert.equal(almostDone.sent.length, 0, "a trial 11 of its 12 minutes in is nearly done");
 
   const small = harness();
   await small.fire("session_start", { reason: "startup" });

@@ -36,9 +36,13 @@ def load_claude_prices(path=DEFAULT_CLAUDE_PRICES):
         return json.load(fh)
 
 
-def match_claude_price(model, prompt_tokens, table):
+def match_claude_price(model, prompt_tokens, table, allow_provider_prefix=False):
     """Exact Claude model match (optional -YYYYMMDD suffix); selects longPrompt tier when prompt > threshold."""
-    m = CLAUDE_MODEL_RE.match((model or "").strip().lower())
+    s = (model or "").strip().lower()
+    if allow_provider_prefix:
+        s = re.sub(r"^[^/]+/", "", s)
+        s = re.sub(r"(?<=\d)\.(?=\d)", "-", s)
+    m = CLAUDE_MODEL_RE.match(s)
     if not m:
         return None
     entry = (table.get("models") or {}).get(m.group(1))
@@ -48,6 +52,11 @@ def match_claude_price(model, prompt_tokens, table):
     if thresh is not None and entry.get("longPrompt") and prompt_tokens > thresh:
         return entry["longPrompt"]
     return entry
+
+
+def is_claude_model(model):
+    s = re.sub(r"^[^/]+/", "", (model or "").strip().lower())
+    return s.startswith("claude-")
 
 
 def claude_requests(root, since, until, claude_prices=None):
@@ -195,9 +204,14 @@ def requests(path, since, until, seen):
                 if key in seen or not (since <= end < until) or not (u.get("input", 0) + u.get("cacheRead", 0)):
                     continue
                 seen.add(key)
+                cw1h = int(u.get("cacheWrite1h") or 0)
+                cw_raw = int(u.get("cacheWrite") or 0)
+                cw5m = int(u.get("cacheWrite5m") or 0) if u.get("cacheWrite5m") is not None else max(0, cw_raw - cw1h)
+                cw = max(cw_raw, cw5m + cw1h)
+                cw5m = max(cw5m, cw - cw1h)
                 out.append(dict(file=path, cwd=cwd, end=end, start=end - (m.get("durationMs") or 0) / 1000, provider=m.get("provider"), model=m.get("model"),
-                                input=u.get("input", 0), cacheRead=u.get("cacheRead", 0), cacheWrite=u.get("cacheWrite", 0), output=u.get("output", 0),
-                                pi_cost=(u.get("cost") or {}).get("total", 0), trig=trig, calls=names))
+                                input=int(u.get("input") or 0), cacheRead=int(u.get("cacheRead") or 0), cacheWrite=cw, cacheWrite5m=cw5m, cacheWrite1h=cw1h,
+                                output=int(u.get("output") or 0), pi_cost=(u.get("cost") or {}).get("total", 0), trig=trig, calls=names))
     return out
 
 
@@ -267,26 +281,43 @@ def main():
     until = dt.datetime.fromisoformat(a.until).replace(tzinfo=dt.timezone.utc).timestamp()
     price = prices(a.models)
 
+    claude_table = load_claude_prices(a.claude_prices)
     seen, by_file = set(), {}
     for f in session_files(a.root or DEFAULT_ROOTS, since):
         rs = requests(f, since, until, seen)
         if rs:
             by_file[f] = rs
     unpriced = collections.Counter()
+    claude_priced_pi = collections.Counter()
     rows = []
     for f, rs in by_file.items():
         classify(rs)
         harness = any(t.startswith("inj:loom-") for q in rs for t in q["trig"])
         implementer = "/companion/sessions/" in f
         for q in rs:
+            full_model = f"{q['provider']}/{q['model']}"
             p = price.get((q["provider"], q["model"]))
-            if p is None or not any(p):
-                unpriced[f"{q['provider']}/{q['model']}"] += 1
-                p = None
-            q["c_in"] = q["input"] * p[0] if p else q["pi_cost"]
-            q["c_cr"] = q["cacheRead"] * p[1] if p else 0.0
-            q["c_cw"] = q["cacheWrite"] * p[2] if p else 0.0
-            q["c_out"] = q["output"] * p[3] if p else 0.0
+            missing_cache = p is not None and ((q["cacheRead"] > 0 and p[1] <= 0) or (q["cacheWrite"] > 0 and p[2] <= 0))
+            prompt = q["input"] + q["cacheRead"] + q["cacheWrite5m"] + q["cacheWrite1h"]
+            if (p is None or not any(p) or missing_cache) and is_claude_model(full_model):
+                cr = match_claude_price(full_model, prompt, claude_table, allow_provider_prefix=True)
+                if cr:
+                    claude_priced_pi[full_model] += 1
+                    q["c_in"] = q["input"] * cr["input"] / 1e6
+                    q["c_cr"] = q["cacheRead"] * cr["cacheRead"] / 1e6
+                    q["c_cw"] = (q["cacheWrite5m"] * cr["cacheWrite5m"] + q["cacheWrite1h"] * cr["cacheWrite1h"]) / 1e6
+                    q["c_out"] = q["output"] * cr["output"] / 1e6
+                else:
+                    unpriced[full_model] += 1
+                    q["c_in"] = q["c_cr"] = q["c_cw"] = q["c_out"] = 0.0
+            else:
+                if p is None or not any(p):
+                    unpriced[full_model] += 1
+                    p = None
+                q["c_in"] = q["input"] * p[0] if p else q["pi_cost"]
+                q["c_cr"] = q["cacheRead"] * p[1] if p else 0.0
+                q["c_cw"] = q["cacheWrite"] * p[2] if p else 0.0
+                q["c_out"] = q["output"] * p[3] if p else 0.0
             q["c"] = q["c_in"] + q["c_cr"] + q["c_cw"] + q["c_out"]
             q["harness"] = harness
             q["implementer"] = implementer
@@ -328,7 +359,6 @@ def main():
         k = kept_trials(w.replace("~", HOME, 1), since, until)
         c["kept trials"] = k if k is not None else -1
 
-    claude_table = load_claude_prices(a.claude_prices)
     claude = collections.defaultdict(collections.Counter)
     claude_unpriced = collections.Counter()
     for q in claude_requests(a.claude_root, since, until, claude_table) if os.path.isdir(a.claude_root) else []:
@@ -341,13 +371,15 @@ def main():
             claude[k]["tokens"] += q["tokens"]
 
     if a.json:
-        print(json.dumps({"total": total, "unpriced": unpriced, **{k: {kk: dict(vv) for kk, vv in v.items()} for k, v in tables.items()}, "implementer": {w: dict(c) for w, c in impl.items()}, "claude": {k: dict(v) for k, v in claude.items()}, "claude_unpriced": dict(claude_unpriced), "claude_price_date": claude_table.get("date")}, indent=1, default=str))
+        print(json.dumps({"total": total, "unpriced": unpriced, "claude_priced_pi": dict(claude_priced_pi), **{k: {kk: dict(vv) for kk, vv in v.items()} for k, v in tables.items()}, "implementer": {w: dict(c) for w, c in impl.items()}, "claude": {k: dict(v) for k, v in claude.items()}, "claude_unpriced": dict(claude_unpriced), "claude_price_date": claude_table.get("date")}, indent=1, default=str))
         return
 
     M = lambda n: f"{n / 1e6:9.1f}M"
     print(f"{a.since} .. {a.until} (UTC): {len(rows)} requests in {len(by_file)} session files, ${total:,.0f} at {a.models} prices")
+    if claude_priced_pi:
+        print(f"  priced from config/claude-prices.json ({claude_table.get('date', '')}; models.json had 0 cache rate): " + ", ".join(f"{m} ({n} req)" for m, n in claude_priced_pi.most_common()))
     if unpriced:
-        print(f"  no price for {dict(unpriced)}: pi's recorded cost used, uncached input only")
+        print(f"  no price for {dict(unpriced)}: pi's recorded cost used (0 for unlisted Claude models)")
     c_in, c_cr, c_cw, c_out = (sum(q[k] for q in rows) for k in ("c_in", "c_cr", "c_cw", "c_out"))
     print(f"  uncached input ${c_in:,.0f} ({c_in / total:.0%})  cached input ${c_cr:,.0f} ({c_cr / total:.0%})  cache writes ${c_cw:,.0f}  output ${c_out:,.0f} ({c_out / total:.0%})")
 

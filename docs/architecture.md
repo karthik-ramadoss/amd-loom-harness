@@ -740,6 +740,37 @@ rotating order, and measures them there and back. The verdict (faster, slower, n
 start with a 95% margin, and there is none under four starts or when the words of the base copies differ. A crash may be
 repeated, a bad number never. The GPU lock is held for one start at a time, `--budget-s` covers everything, and the same
 result file goes on where it stopped. The packages must be swappable in one server (as for `measure.swap`).
+Box runs after a lost connection (lib/transport-saferun.ts): the box's lock lasts until the box says the job has ended or
+its `timeoutS` plus two minutes has passed (a day without one), not until the local process ends. The next box run there
+asks about stranded jobs (at most once a minute each), saves their result under `.loom-distro/box-run/TAG.result.json` and
+frees the lock; the same tag with the same command picks the job up. `job_stop` ends our side only: the lock stays while
+the job may still be running on the box.
+
+`loom-pi wait-ready URL [--pid PID] [--timeout S] [--log FILE]` (scripts/loom/loomserve.py): waits for loom-serve and ends as
+soon as the outcome is known: 0 ready, 3 loading failed, 4 process gone, 5 timeout. For scripts that start a server.
+
+`measure.swap` (default false; lib/warm.ts, scripts/loom/variantswap.py): the perf and confirm stages compare both versions
+inside one running server, when nothing but bodies of `kernel.def` and `command.def` differs. Anything else, and prefill
+measurements, go the normal way with the reason in the stage's detail. A failed switch makes the trial unmeasured. The
+server swaps on its first device only.
+
+`rdnaAdmission` ({mode: "off" | "shadow"}; default off; lib/rdna/): in shadow mode the harness records per run who held
+which lock and how it ended (`.loom-distro/rdna-admission/v1/events.jsonl`), and for jobs of five minutes or more whether a
+rule would have questioned them. It never stops, delays or reorders a job. `loom-pi gpu report` adds up GPU time over
+projects from locks and run logs, with or without that record.
+
+`failedPartNotices` (default false; lib/rdna/failed-part.ts): when a part is rejected, the answer names the built packages and
+waiting jobs that contain it; when a package is queued, its parts that were rejected before. Advice only. Packages say what
+they contain with job_start's `pkg` and `parts`.
+
+`node tools/rdna-launch-check.mjs FILE.loom` (lib/rdna/launch.ts): checks each launch of a `check.case` against what the
+kernel assumes about its sizes and buffers, with the compiler and without a GPU.
+
+`loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson` (lib/discover/, proofs/): works backwards from a
+target over a model of one step. Exclusions name the assumptions they rest on; `proofs/discover` holds the rules proved in
+Lean and a checker for their numbers. `discover verify` has that checker decide every exclusion again (build it once with
+`proofs/build.sh`; without it the answer is "not checked"), and says for each one it can't decide what is missing. Runs only
+when called.
 
 Recipe memory (`recipes` {enabled, file}; on by default, file `~/.cache/loom-kb/recipes.jsonl`, never written under LOOM_DISTRO_TEST unless set; lib/recipes.ts): 8+ overseer interventions only pointed a lane at a sibling project's win. A kept lever note appends one line shared by every project: what (the note's first sentence), where (kernel stems), gain (`gainPct`, else the first "+X%"), conditions (its HELD-FIXED line), workspace, `$LOOM_MAIL_PROJECT`, model and model family (`qwen4`, `qwen3.8`). `loom_status` lists up to three recipes from other workspaces among its next ideas: the same kernel family as the lane's recent levers, ideas or hot spots first, then the same model family, newest first.
 

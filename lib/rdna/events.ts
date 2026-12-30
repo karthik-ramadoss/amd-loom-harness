@@ -29,6 +29,7 @@ export type RdnaProposedEvent = RdnaEventBase & {
   runId: string; type: "proposed"; route: RdnaRoute; source: "job_start" | "runBoxStep";
   jobName?: string; tag?: string; who?: string; track?: string; box?: string; targetSet?: string[];
   leaseExpected: boolean; stage?: string; lever?: string; priority?: string; timeoutS?: number; roofPctBefore?: number;
+  pkg?: string; parts?: string[]; workload?: string;
 };
 export type RdnaDecidedEvent = RdnaEventBase & {
   runId: string; type: "decided"; decision: string;
@@ -56,7 +57,7 @@ export type RdnaCancelledEvent = RdnaEventBase & {
 };
 export type RdnaConcludedEvent = RdnaEventBase & {
   type: "concluded"; noteId: string; lever: string; outcome: string; gainPct?: number;
-  stage?: string; runs: Array<{ runId: string; how: "lever" | "named" }>;
+  stage?: string; workload?: string; withParts?: string[]; runs: Array<{ runId: string; how: "lever" | "named" }>;
 };
 export type RdnaDegradedEvent = RdnaEventBase & { type: "degraded"; reason: string };
 export type RdnaEvent = RdnaProposedEvent | RdnaDecidedEvent | RdnaLeasedEvent | RdnaReleasedEvent | RdnaMeasuredEvent | RdnaCancelledEvent | RdnaConcludedEvent | RdnaDegradedEvent;
@@ -221,7 +222,7 @@ const mentionsAny = (hayNorm: string, names: string[]) =>
   names.some((n) => new RegExp(`(?<![a-z0-9-])${esc(n)}(?![a-z0-9-])`).test(hayNorm));
 
 /** Record a concluded lever outcome, tied only by exact lever name or specific named job/tag in the note's text. */
-export function emitConcluded(stateDir: string, n: { noteId: string; lever: string; outcome: string; gainPct?: number; stage?: string; text: string; extraStateDirs?: string[]; track?: string }): boolean | undefined {
+export function emitConcluded(stateDir: string, n: { noteId: string; lever: string; outcome: string; gainPct?: number; stage?: string; workload?: string; withParts?: string[]; text: string; extraStateDirs?: string[]; track?: string }): boolean | undefined {
   return guardRdna(stateDir, () => {
     if (!isRdnaShadow(stateDir)) return false;
     const norm = n.lever.trim().toLowerCase();
@@ -239,7 +240,7 @@ export function emitConcluded(stateDir: string, n: { noteId: string; lever: stri
         else if (mentionsAny(hayNorm, runNames(e, wsTag))) runs.push({ runId: e.runId, how: "named" });
       }
     }
-    return emitRdnaEvent<RdnaConcludedEvent>(stateDir, { type: "concluded", noteId: n.noteId, lever: n.lever, outcome: n.outcome, gainPct: typeof n.gainPct === "number" ? n.gainPct : undefined, stage: n.stage, runs }) ?? false;
+    return emitRdnaEvent<RdnaConcludedEvent>(stateDir, { type: "concluded", noteId: n.noteId, lever: n.lever, outcome: n.outcome, gainPct: typeof n.gainPct === "number" ? n.gainPct : undefined, stage: n.stage, workload: n.workload, withParts: n.withParts, runs }) ?? false;
   });
 }
 
@@ -274,13 +275,13 @@ export const resolveTargetSet = (stateDir: string, box?: string, device?: string
   return want.every((d) => devs.includes(d)) ? want.map((d) => `${box}:${d}`) : [box];
 };
 
-export function rdnaOnJobStart(stateDir: string, p: { name: string; cmd: string; box?: string; device?: string; safeRun?: boolean; locked?: boolean; tag?: string; track?: string; stage?: string; lever?: string; priority?: string; timeoutS?: number; roofPctBefore?: number }): string | undefined {
+export function rdnaOnJobStart(stateDir: string, p: { name: string; cmd: string; box?: string; device?: string; safeRun?: boolean; locked?: boolean; tag?: string; track?: string; stage?: string; lever?: string; priority?: string; timeoutS?: number; roofPctBefore?: number; pkg?: string; parts?: string[]; workload?: string }): string | undefined {
   return guardRdna(stateDir, () => {
     if (!isRdnaShadow(stateDir)) return undefined;
     const runId = newRunId();
     const route: RdnaRoute = p.box ? (p.safeRun ? "safeRun" : "boxJob") : p.locked ? "localGpu" : isRawSshCommand(p.cmd) ? "ssh" : "local";
     const targetSet = resolveTargetSet(stateDir, p.box, p.device, p.locked);
-    emitProposed(stateDir, { runId, route, source: "job_start", jobName: p.name, tag: p.tag, track: p.track, box: p.box, targetSet, leaseExpected: route !== "ssh" && route !== "local", stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: p.roofPctBefore });
+    emitProposed(stateDir, { runId, route, source: "job_start", jobName: p.name, tag: p.tag, track: p.track, box: p.box, targetSet, leaseExpected: route !== "ssh" && route !== "local", stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: p.roofPctBefore, pkg: p.pkg, parts: p.parts, workload: p.workload });
     activeJobs.set(jobKey(stateDir, p.name), { runId, route, tag: p.tag, box: p.box, lever: p.lever, stage: p.stage });
     return runId;
   });

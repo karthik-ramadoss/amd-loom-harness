@@ -31,6 +31,8 @@ export interface JobMeta {
   tag?: string;
   /** A box-run's phases so far (queued, acquired, released, the run's own markers; lib/boxruns.ts). */
   phases?: Record<string, string>;
+  pkg?: string;
+  parts?: string[];
 }
 
 export type JobState = "running" | "done" | "failed" | "lost" | "unknown";
@@ -112,7 +114,7 @@ export class JobStore {
 
   private f = (name: string, ext: string) => path.join(this.dir, `${safe(name)}.${ext}`);
 
-  start(opts: { name: string; cmd: string; cwd: string; env?: Record<string, string>; memMaxGiB?: number; memoryMax?: number | string | false; systemdRun?: boolean; gpu?: boolean; scratchDir?: string }): JobMeta {
+  start(opts: { name: string; cmd: string; cwd: string; env?: Record<string, string>; memMaxGiB?: number; memoryMax?: number | string | false; systemdRun?: boolean; gpu?: boolean; scratchDir?: string; pkg?: string; parts?: string[] }): JobMeta {
     const { name } = opts;
     const existing = this.status(name);
     if (existing && existing.state === "running") throw new Error(`job ${name} is already running (pid ${existing.pid})`);
@@ -158,6 +160,8 @@ export class JobStore {
       memMaxGiB: opts.memMaxGiB,
       ...(scoped.memoryMax ? { memoryMax: scoped.memoryMax } : {}),
       ...(opts.gpu ? { gpu: true } : {}),
+      ...(opts.pkg ? { pkg: opts.pkg } : {}),
+      ...(opts.parts ? { parts: opts.parts } : {}),
       tag,
     };
     fs.writeFileSync(this.f(name, "meta"), JSON.stringify(meta));

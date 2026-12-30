@@ -8,6 +8,7 @@ import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
 import { isRdnaShadow, rdnaOnJobFinished, rdnaOnJobStart, rdnaOnJobStop } from "../lib/rdna/events.ts";
+import { guardFailedPart, noticeOnPackageQueued } from "../lib/rdna/failed-part.ts";
 import { MIN_DECIDE_TIMEOUT_S, rdnaDecideJob } from "../lib/rdna/decide.ts";
 import { roofBefore } from "../lib/rdna/roof.ts";
 import { idleMachines } from "../lib/runnerfair.ts";
@@ -150,6 +151,9 @@ export default function (piBase: ExtensionAPI) {
       lever: Type.Optional(Type.String({ description: "Box GPU work: the lever (idea) this run measures, as you name it in loom_note kind lever; recorded with the run's stage, GPU and wait time in box-runs.jsonl" })),
       stage: Type.Optional(StringEnum(["screen", "gate", "guard", "profile", "release", "other"] as const, { description: "Box GPU work: what the run is, for the record (default other)" })),
       priority: Type.Optional(StringEnum(["release", "trial", "quality", "replay", "other"] as const, { description: "Box GPU work: its place in the box's queue (release > trial > quality > replay > other, then first come); loom-pi gpu status BOX shows the queue" })),
+      pkg: Type.Optional(Type.String({ description: "Package name tested by this job (for advisory failed-part notices)" })),
+      parts: Type.Optional(Type.Array(Type.String(), { description: "Optional list of parts contained in this package" })),
+      workload: Type.Optional(Type.String({ description: "Optional workload name tested by this job" })),
     }),
     async execute(_id, p: any, _s, _u, ctx: any) {
       let w: ReturnType<typeof at>;
@@ -208,13 +212,18 @@ export default function (piBase: ExtensionAPI) {
       const locked = !!(p.gpu && !p.box && cfg?.gpuLocks.enabled);
       if (locked) cmd = gpuRunCommand(HARNESS_ROOT, "local", { purpose: `job ${p.name}`, who: "worker job" }, cmd);
       const evCfg = p.box ? cfg : w.cfg;
-      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, track: w.track, stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: roofBefore(w.cfg, p.lever) }) : undefined;
+      const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, track: w.track, stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: roofBefore(w.cfg, p.lever), pkg: p.pkg, parts: p.parts, workload: p.workload }) : undefined;
       if (rdnaRunId && typeof p.timeoutS === "number" && p.timeoutS >= MIN_DECIDE_TIMEOUT_S) rdnaDecideJob(w.cfg, evCfg.stateDir, { runId: rdnaRunId, cmd: p.cmd, cwd: w.cwd ?? ctx.cwd, timeoutS: p.timeoutS, lever: p.lever, box: p.box, device: p.device, locked });
-      const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, ...(rdnaRunId ? { env: { LOOM_RDNA_RUN_ID: rdnaRunId } } : {}), memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir });
+      const fpNotice = evCfg?.failedPartNotices ? guardFailedPart(evCfg.stateDir, "queued", () => {
+        const n = noticeOnPackageQueued(evCfg.stateDir, { pkg: p.pkg, parts: p.parts, cmd: p.cmd }, w.track && cfg ? { extraStateDirs: [w.cfg.stateDir, cfg.stateDir] } : {});
+        if (n.text) emitEvent(evCfg, "failed-part", n.text, { job: p.name, pkg: p.pkg, status: n.status });
+        return n;
+      }) : undefined;
+      const m = w.store.start({ name: p.name, cmd, cwd: w.cwd ?? ctx.cwd, ...(rdnaRunId ? { env: { LOOM_RDNA_RUN_ID: rdnaRunId } } : {}), memMaxGiB: p.memMaxGiB, memoryMax: cfg?.jobs.memoryMaxGB, systemdRun: true, gpu: !!(p.gpu || p.box), scratchDir: p.box ? undefined : cfg?.jobs.scratchDir, pkg: p.pkg, parts: p.parts });
       traceEmit("job_start", { name: p.name, cmd: p.cmd.slice(0, 300), pid: m.pid, gpu: !!p.gpu, box: p.box, ...(w.track ? { track: w.track } : {}) });
       // The local agent's requests are held for a GPU job on this machine only.
       if (p.gpu && !p.box) gate.close(`job:${p.name}`, `GPU job ${p.name} running`);
-      return text(`${w.label}started ${p.name} (pid ${m.pid})${p.box ? ` on box ${p.box} (it waits for the box's trial runner, then holds the box)` : ""}${locked ? " (it waits for the local GPU lock: trials and earlier GPU work go first)" : ""}; log: job_tail ${p.name}; you are told when it ends${p.gpu && !p.box ? "; your next request is held until it finishes (local agent)" : ""}${tmpWarn}${next}`);
+      return text(`${w.label}started ${p.name} (pid ${m.pid})${p.box ? ` on box ${p.box} (it waits for the box's trial runner, then holds the box)` : ""}${locked ? " (it waits for the local GPU lock: trials and earlier GPU work go first)" : ""}; log: job_tail ${p.name}; you are told when it ends${p.gpu && !p.box ? "; your next request is held until it finishes (local agent)" : ""}${tmpWarn}${next}${fpNotice?.text ? `\n${fpNotice.text}` : ""}`);
     },
   });
 

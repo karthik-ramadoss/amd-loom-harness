@@ -1140,6 +1140,12 @@ export interface LoomConfig {
    */
   dismissDialogs: DismissCfg;
   rdnaAdmission: RdnaAdmissionConfig;
+  /**
+   * Notices about failed parts (lib/rdna/failed-part.ts; off by default): when a part is rejected, which built packages
+   * and waiting jobs contain it; when a package is queued, which of its parts were rejected before, or that its parts
+   * are unknown. Advice only, never stops or delays a job.
+   */
+  failedPartNotices: boolean;
   compaction: {
     enabled: boolean;
     softTokens: number;
@@ -1187,6 +1193,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
   return {
     locks: { root: locksRoot },
     rdnaAdmission,
+    failedPartNotices: raw.failedPartNotices === true,
     gpuShare: Number(raw.gpuShare ?? 1) > 0 ? Number(raw.gpuShare ?? 1) : 1,
     workspace,
     model: String(raw.model ?? path.basename(workspace)),

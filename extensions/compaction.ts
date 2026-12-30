@@ -37,6 +37,7 @@ import { budgetLeftMin, readState } from "../lib/state.ts";
 import { typicalTrialMinutes } from "../lib/submit.ts";
 import { withFeature } from "../lib/features.ts";
 import { emitConcluded } from "../lib/rdna/events.ts";
+import { guardFailedPart, noticeOnNegativeVerdict } from "../lib/rdna/failed-part.ts";
 
 const asList = (v: unknown): string[] => (v instanceof Set ? [...v] : Array.isArray(v) ? v : []).map(String);
 
@@ -161,6 +162,8 @@ export default function (piBase: ExtensionAPI) {
       gainPct: Type.Optional(Type.Number({ description: "kind lever, kept: the end-to-end gain, percent" })),
       supersedes: Type.Optional(Type.String({ description: "Id of an earlier note this replaces" })),
       artifact: Type.Optional(Type.String({ description: "The results file that backs a quality number in the note (KL, TV, n/N identical, bit-identical, lossless): required for such a claim; its hash is recorded" })),
+      workload: Type.Optional(Type.String({ description: "kind lever: workload where this lever was measured" })),
+      withParts: Type.Optional(Type.Array(Type.String(), { description: "kind lever: companion parts tested together with this lever (omit if tested alone)" })),
       track: Type.Optional(Type.String({ description: "A track of this main (tracks in loom-distro.json): record it in that lane's ledger, where the track's history lives; omit for this workspace" })),
     }),
     async execute(_id, params, _signal, _update, ctx: any) {
@@ -183,7 +186,12 @@ export default function (piBase: ExtensionAPI) {
       const e = recordNote(into, { ...note, artifact, ...(lev?.fields ?? {}) });
       const advice = lev ? lev.after(e) : [];
       if (note.kind === "lever" && note.outcome && note.outcome !== "open")
-        emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}`, ...(t ? { extraStateDirs: [main.stateDir], track: t.name } : {}) });
+        emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, workload: note.workload, withParts: note.withParts, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}`, ...(t ? { extraStateDirs: [main.stateDir], track: t.name } : {}) });
+      if (c.failedPartNotices && note.kind === "lever" && note.outcome === "rejected" && note.lever)
+        guardFailedPart(c.stateDir, "verdict", () => {
+          const fp = noticeOnNegativeVerdict(c.stateDir, String(note.lever), t ? { extraStateDirs: [main.stateDir] } : {});
+          if (fp.text) { advice.push(fp.text); emitEvent(c, "failed-part", fp.text, { part: note.lever, packages: fp.packages, waitingJobs: fp.waitingJobs }); }
+        });
       traceEmit("note", { id: e.id, kind: params.kind, lever: params.lever, outcome: params.outcome, chars: (params.text ?? "").length, ...(t ? { track: t.name } : {}), ...(advice.length ? { advice: advice.length } : {}) });
       const counts = `${t ? `track ${t.name}: ` : ""}${into.notes().length} notes, ${into.levers().length} levers`;
       return { content: [{ type: "text", text: `recorded ${e.id} (${counts})${advice.length ? `\n${advice.join("\n")}` : ""}` }], details: { id: e.id } };

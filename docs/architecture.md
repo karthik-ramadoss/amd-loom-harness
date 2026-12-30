@@ -751,8 +751,8 @@ the job may still be running on the box.
 soon as the outcome is known: 0 ready, 3 loading failed, 4 process gone, 5 timeout. For scripts that start a server.
 
 `measure.swap` (default false; lib/warm.ts, scripts/loom/variantswap.py): the perf and confirm stages compare both versions
-inside one running server, when nothing but bodies of `kernel.def` and `command.def` differs. Anything else, and prefill
-measurements, go the normal way with the reason in the stage's detail. A failed switch makes the trial unmeasured. The
+inside one running server, when nothing but bodies of `kernel.def` and `command.def` differs, and inline functions that only
+one version has and the other never names (helpers of a changed kernel). Anything else, and prefill measurements, go the normal way with the reason in the stage's detail. A failed switch makes the trial unmeasured. The
 server swaps on its first device only.
 
 `rdnaAdmission` ({mode: "off" | "shadow"}; default off; lib/rdna/): in shadow mode the harness records per run who held

@@ -1,6 +1,5 @@
-// Cancel accounting test: stopping a running two-device safeRun job via job_stop leaves cancelling unchanged (process
-// dies, next caller clears the lock, existing gpu-locks.log and box-runs.jsonl stay untouched), frees both devices for
-// the next run, emits shadow `cancelled` (remoteMayRun: true) joined by the same runId, and bills each device ONCE in
+// Cancel accounting test: job_stop on a running two-device safeRun job ends our side only. Both devices stay locked until
+// the box says the job has ended or its limit has passed; gpu-locks.log and box-runs.jsonl stay untouched. It emits shadow `cancelled` (remoteMayRun: true) joined by the same runId, and bills each device ONCE in
 // readLeases (never double-billed by clear). Also proves cancelling a queued job bills 0 leases.
 //
 //   node --test test/rdna-cancel.test.ts
@@ -9,7 +8,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
-import { gpuStatus, tryAcquire, release } from "../lib/gpulock.ts";
+import { detachHolder, gpuStatus, tryAcquire, release } from "../lib/gpulock.ts";
 import { readRdnaEvents } from "../lib/rdna/events.ts";
 import { readLeases, summarizeLeases } from "../lib/rdna/leases.ts";
 import { tmp } from "./helpers.ts";
@@ -43,7 +42,7 @@ function fakeCancelWorld() {
   return { ws, remote, sd: path.join(ws, ".loom-distro") };
 }
 
-test("job_stop on a running two-device job frees both devices for the next run and bills each device once as cancelled", async () => {
+test("job_stop on a running two-device job keeps both devices until the job on the box has ended and bills each device once as cancelled", async () => {
   const { ws, remote, sd } = fakeCancelWorld();
   const tools: Record<string, any> = {};
   const handlers: Record<string, Function[]> = {};
@@ -52,12 +51,12 @@ test("job_stop on a running two-device job frees both devices for the next run a
   for (const f of handlers.session_start ?? []) await f({}, { cwd: ws });
 
   try {
-    // 1. Start a two-device job and wait until it holds both devices.
+    // 1. Start a two-device job and wait until it holds both devices and has detached its remote lock.
     const startRes = await tools.job_start.execute("1", { name: "dual-job", cmd: `bash ${remote}/long.sh`, box: "dualbox", device: "both", stage: "gate", lever: "lev-c" }, undefined, undefined, { cwd: ws });
     assert.match(startRes.content[0].text, /started dual-job/);
     for (let i = 0; i < 200; i++) {
       const st = gpuStatus(sd, "dualbox");
-      if (st.holders.length === 1 && st.holders[0].devices?.length === 2) break;
+      if (st.holders.length === 1 && st.holders[0].devices?.length === 2 && st.holders[0].detached) break;
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.equal(gpuStatus(sd, "dualbox").holders.length, 1, "dual-job should hold the two-device lock");
@@ -70,11 +69,14 @@ test("job_stop on a running two-device job frees both devices for the next run a
 
     // 3. Stop the running two-device job via job_stop.
     const stopR = await tools.job_stop.execute("4", { name: "dual-job" });
-    assert.equal(stopR.content[0].text, "stopped dual-job");
+    assert.equal(stopR.content[0].text, "stopped dual-job here; on the box it may run until its limit");
 
-    // 4. Next caller acquires both devices (triggers clearDead on the dead holder) -> both devices are free!
-    const next = tryAcquire(sd, "dualbox:dgpu+igpu", { who: "next-lane", purpose: "next run", priority: "trial", timing: true });
-    assert.equal(next.ok, true, "both devices must be free for the next run");
+    // 4. Remote job may still run: detached lock holds both devices until the box says it ended or expiresAt passes.
+    const blocked = tryAcquire(sd, "dualbox:dgpu+igpu", { who: "next-lane", purpose: "next run", priority: "trial", timing: true });
+    assert.equal(blocked.ok, false, "detached lock protects both devices while the remote job may still run");
+    detachHolder(sd, "dualbox", gpuStatus(sd, "dualbox").holders[0].id, new Date(Date.now() - 1000).toISOString());
+    const next = tryAcquire(sd, "dualbox:dgpu+igpu", { who: "next-lane", purpose: "next run", priority: "trial", timing: true }, { id: blocked.id });
+    assert.equal(next.ok, true, "once the detached lock expires, both devices are free for the next run");
     assert.equal(release(sd, "dualbox:dgpu+igpu", next.id), true);
 
     // 5. Existing files stay untouched: no row in box-runs.jsonl for cancelled runs, clear line has no devices field.

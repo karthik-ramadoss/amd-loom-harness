@@ -1513,7 +1513,7 @@ export async function main(argv) {
     if (sub === "find") {
       const q = { text: o._.slice(1).join(" "), kernel: o["--kernel"]?.[0], gpu: o["--gpu"]?.[0], format: o["--format"]?.[0], limit: o["--limit"] ? Number(o["--limit"][0]) : undefined };
       const hits = K.findCards(store.cards, q);
-      return void console.log(o["--json"] ? JSON.stringify(hits.map((h) => ({ id: h.card.id, state: h.card.state, isOpen: h.card.isOpen, score: Number(h.score.toFixed(2)), crossGpu: h.crossGpu, source: h.bestObs?.source })), null, 2) : K.formatFind(hits, q));
+      return void console.log(o["--json"] ? JSON.stringify(hits.map((h) => ({ id: h.card.id, state: h.state, isOpen: h.isOpen, stateGpu: h.stateGpu, partScope: Boolean(h.card.partScope), score: Number(h.score.toFixed(2)), crossGpu: h.crossGpu, source: h.bestObs?.source })), null, 2) : K.formatFind(hits, q));
     }
     if (sub === "card") {
       const c = store.byId.get(o._[1] ?? "");

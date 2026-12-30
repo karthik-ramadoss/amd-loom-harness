@@ -84,7 +84,7 @@ test("loadRecords tolerates torn lines, deduplicates across all three sources, a
     const loaded = loadRecords([path.join(dir, "proj-a")], { recipesFile: rec });
     assert.equal(fs.statSync(rec).mtimeMs, beforeMtime, "recipes.jsonl must never be modified");
     assert.equal(loaded.tornLines, 3);
-    assert.equal(loaded.byOrigin.experiments, 3); // L1, L2, G1
+    assert.equal(loaded.byOrigin.experiments, 4); // ceiling(84%), L1, L2, G1
     assert.equal(loaded.byOrigin["closed-doors"], 1); // L2 duplicate skipped
     assert.equal(loaded.byOrigin.recipes, 1); // L1 duplicate skipped
     assert.equal(loaded.ceilings.has("t1"), false, "short generic stem must not pollute ceilings");
@@ -98,8 +98,8 @@ test("loadRecords tolerates torn lines, deduplicates across all three sources, a
     assert.match(l1?.roofSource ?? "", /:1$/);
 
     const early = loadRecords([path.join(dir, "proj-a")], { recipesFile: rec, beforeTs: "2026-01-03T00:00:00Z" });
-    assert.equal(early.observations.length, 1);
-    assert.equal(early.observations[0].id, "L1");
+    assert.equal(early.observations.length, 2); // ceiling + L1
+    assert.ok(early.observations.some((o) => o.id === "L1") && early.observations.some((o) => o.partScope && o.partKind === "ceiling"));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -227,8 +227,10 @@ test("findCards matches synonyms, suppresses noise, gates cross-GPU wins, and ca
     const crossHits = findCards(store.cards, { text: "shared memory lookup table for moe experts", gpu: "gfx1201" });
     assert.ok(crossHits.length >= 1);
     assert.equal(crossHits[0].crossGpu, true);
+    assert.equal(crossHits[0].state, "unmeasured");
+    assert.equal(crossHits[0].stateGpu, "gfx1201");
     const crossText = formatFind(crossHits, { text: "shared memory lookup table for moe experts", gpu: "gfx1201" });
-    assert.match(crossText, /not measured on gfx1201 \(caveats only, no speed promise\)/);
+    assert.match(crossText, /unmeasured on gfx1201 \(gfx1151:won_here; caveats only, no speed promise\)/);
     assert.match(crossText, /30% left \(70% roof \[.*:1\]\)/);
 
     // Unrelated query -> 0 hits
@@ -298,6 +300,146 @@ test("buildCards does not close a card when 3 server rejects are split across di
     assert.equal(cards[0].distinctServerRejects, 2);
     assert.equal(cards[0].state, "version_lost");
     assert.equal(cards[0].isOpen, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildCards splits large buckets to <=12 obs unless same kernel stem, and keeps catch-all other open", () => {
+  const dir = mkTmp();
+  try {
+    const rows: Array<Record<string, unknown>> = [];
+    // 16 distinct gemv tiling ideas on different kernels -> must split so none exceeds 12 obs
+    const names = ["alpha", "beta", "gamma", "delta", "epsil", "zetak", "etakn", "theta", "iotak", "kappa", "lambd", "mukrn", "nukrn", "xikrn", "omicr", "pikrn"];
+    for (let i = 0; i < 16; i++) {
+      rows.push({
+        kind: "lever", ts: `2026-06-01T${String(i).padStart(2, "0")}:00:00Z`,
+        lever: `gemv_tile_idea_${names[i]} block_outer on @toy_${names[i]}_kern`,
+        outcome: "rejected",
+        reason: `Microbench on gfx1201 q4_k using unique_${names[i]} group_${i % 4}. HELD-FIXED: gfx1201.`,
+      });
+    }
+    // 15 observations on the SAME kernel stem -> allowed to stay >12 in one card
+    for (let i = 0; i < 15; i++) {
+      rows.push({
+        kind: "lever", ts: `2026-06-02T${String(i).padStart(2, "0")}:00:00Z`,
+        lever: `unroll_v${i} on @toy_same_matvec_q8`,
+        outcome: "rejected",
+        reason: `Microbench sweep step ${i} on gfx1201 q8_0. HELD-FIXED: gfx1201.`,
+      });
+    }
+    // 4 unrelated server rejects in catch-all other -> must stay open (never closed as lost_here)
+    for (let i = 0; i < 4; i++) {
+      rows.push({
+        kind: "lever", ts: `2026-06-03T0${i}:00:00Z`,
+        lever: `misc_experiment_${i}`,
+        outcome: "rejected",
+        reason: `Server ABBA -1.${i}% on gfx1201. HELD-FIXED: same build. DISPROOF: no gain in run ${i}.`,
+      });
+    }
+    writeJsonl(path.join(dir, "ws", ".loom-distro", "experiments.jsonl"), rows);
+    const store = loadKnowledge([dir]);
+    const diffCards = store.cards.filter((c) => c.kernelKind === "gemv" && c.changes.includes("tiling"));
+    assert.ok(diffCards.length >= 2, "16 distinct-kernel records must split into multiple cards");
+    assert.ok(diffCards.every((c) => c.observations.length <= 12), "no distinct-kernel card may exceed 12 obs");
+
+    const sameCard = store.cards.find((c) => c.stems.includes("toy_same_matvec"));
+    assert.equal(sameCard?.observations.length, 15, "same kernel stem may exceed 12 obs");
+
+    const otherClosed = store.cards.filter((c) => c.kernelKind === "other" && !c.isOpen);
+    assert.equal(otherClosed.length, 0, "catch-all other cards must stay open");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("whole-part lessons.json doors and ceilings get up to 2 reserved slots without leaking to unrelated parts", () => {
+  const dir = mkTmp();
+  try {
+    const discDir = path.join(dir, "discover");
+    fs.mkdirSync(discDir, { recursive: true });
+    fs.writeFileSync(path.join(discDir, "lessons.json"), JSON.stringify({
+      format: "loom.discover.lesson.v1",
+      project: "toy-proj",
+      closed: [
+        { id: 1, part: "attention", what: "attention core smaller tiles", because: "too little time left", rests_on: ["taken alone"], state: "closed", measured_on: "gfx1201" },
+        { id: 2, part: "moe", what: "unpacked experts on igpu", because: "more bytes at memory roof", rests_on: ["memory bound"], state: "closed", measured_on: "gfx1151" },
+      ],
+      lessons: [
+        { id: "queue-order", class: "proven", concerns: ["comm", "overlap"], now: "keep opposite copy directions on separate queues", holds_if: ["dual-gpu link"], measured_on: "gfx1201" },
+      ],
+    }));
+    writeJsonl(path.join(dir, "ws", ".loom-distro", "experiments.jsonl"), [
+      { kind: "lever", ts: "2026-06-04T00:00:00Z", lever: "attn_tile_a on @toy_attn_f16", outcome: "rejected", reason: "Microbench -1% on gfx1201." },
+      { kind: "lever", ts: "2026-06-04T01:00:00Z", lever: "attn_split_k on @toy_attn_f16", outcome: "kept", reason: "Server ABBA +3% on gfx1201." },
+      { kind: "note", noteKind: "ceiling", ts: "2026-06-04T02:00:00Z", target: "@toy_attn_f16", ceilingPct: 96, text: "Attention core at 96% DRAM roof, closed for local tuning." },
+    ]);
+    const store = loadKnowledge([dir]);
+    assert.equal(store.loaded.byOrigin.lessons, 3);
+
+    const attnHits = findCards(store.cards, { text: "smaller tile split on attention core", gpu: "gfx1201" });
+    const partHits = attnHits.filter((h) => h.card.partScope);
+    assert.ok(partHits.length >= 1 && partHits.length <= 2, "up to 2 reserved whole-part slots");
+    assert.ok(partHits.some((h) => h.card.observations.some((o) => o.source.includes("lessons.json#closed:1"))));
+    assert.ok(!partHits.some((h) => h.card.observations.some((o) => o.source.includes("lessons.json#closed:2"))), "moe closed door must not leak onto attention query");
+
+    const commHits = findCards(store.cards, { text: "sdma copy channel direction overlap", gpu: "gfx1201" });
+    assert.ok(commHits.some((h) => h.card.observations.some((o) => o.source.includes("lessons.json#lesson:queue-order"))));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("zero-word-overlap recall finds note:idea and offline records, fills all 6 slots <=1800 chars, and computes per-GPU state", () => {
+  const dir = mkTmp();
+  try {
+    writeJsonl(path.join(dir, "ws", ".loom-distro", "experiments.jsonl"), [
+      // Idea-only note (paper) and offline-built lever with completely different wording from the query
+      { kind: "note", noteKind: "idea", ts: "2026-07-01T00:00:00Z", target: "@toy_attn_proj", text: "Double-buffer next-layer weights via async prefetch." },
+      { kind: "lever", ts: "2026-07-01T01:00:00Z", lever: "hoist_ping_pong on @toy_attn_b", outcome: "rejected", stage: "compile report", reason: "Built only, no GPU run; compile report showed extra VGPRs." },
+      // Multi-GPU card: won on gfx1201, 3 clean server rejects on gfx1151
+      { kind: "lever", ts: "2026-07-02T01:00:00Z", lever: "wmma_v1 on @toy_moe_mxfp4", outcome: "kept", reason: "Server ABBA +9.0% on gfx1201 mxfp4. HELD-FIXED: gfx1201, mxfp4." },
+      { kind: "lever", ts: "2026-07-02T02:00:00Z", lever: "wmma_v2 on @toy_moe_mxfp4", outcome: "rejected", reason: "Server ABBA -2.1% on gfx1151 mxfp4. HELD-FIXED: gfx1151, mxfp4. DISPROOF: ALU limit." },
+      { kind: "lever", ts: "2026-07-02T03:00:00Z", lever: "wmma_v3 on @toy_moe_mxfp4", outcome: "rejected", reason: "Server ABBA -1.9% on gfx1151 mxfp4. HELD-FIXED: gfx1151, mxfp4. DISPROOF: wave stalls." },
+      { kind: "lever", ts: "2026-07-02T04:00:00Z", lever: "wmma_v4 on @toy_moe_mxfp4", outcome: "rejected", reason: "Server ABBA -1.5% on gfx1151 mxfp4. HELD-FIXED: gfx1151, mxfp4. DISPROOF: bandwidth floor." },
+      // 6 distinct gemv cards (4 mech + 2 ceiling) to verify all 6 slots fill even when slot 1 has an exact stem hit
+      { kind: "lever", ts: "2026-07-03T01:00:00Z", lever: "split_k on @toy_exact_gemv_q4", outcome: "kept", reason: "Server ABBA +5% on gfx1201 q4_k. HELD-FIXED: gfx1201." },
+      { kind: "lever", ts: "2026-07-03T02:00:00Z", lever: "unroll_u4 on @toy_gemv_b", outcome: "rejected", reason: "Microbench -1% on gfx1201 q4_k. HELD-FIXED: gfx1201." },
+      { kind: "lever", ts: "2026-07-03T03:00:00Z", lever: "vectorize_b128 on @toy_gemv_c", outcome: "kept", reason: "Server ABBA +2% on gfx1201 q4_k. HELD-FIXED: gfx1201." },
+      { kind: "lever", ts: "2026-07-03T04:00:00Z", lever: "cache_hint_nt on @toy_gemv_d", outcome: "rejected", reason: "Microbench -3% on gfx1201 q4_k. HELD-FIXED: gfx1201." },
+      { kind: "note", noteKind: "ceiling", ts: "2026-07-03T05:00:00Z", target: "@toy_gemv_e", ceilingPct: 97, text: "Q4 GEMV ceiling 97% of DRAM roof on gfx1201." },
+      { kind: "note", noteKind: "ceiling", ts: "2026-07-03T06:00:00Z", target: "@toy_gemv_f", ceilingPct: 95, text: "Dense linear matvec at 95% DRAM roof on gfx1201." },
+    ]);
+    const store = loadKnowledge([dir]);
+
+    // 0%-word-overlap query matching (attention + pipeline) recalls both note:idea and offline build
+    const pipeHits = findCards(store.cards, { text: "preload read_ahead during fmha" });
+    assert.ok(pipeHits.some((h) => h.card.observations.some((o) => o.outcome === "open" && o.features.rung === "paper")), "note:idea must be recalled");
+    assert.ok(pipeHits.some((h) => h.card.observations.some((o) => o.features.rung === "offline")), "offline build must be recalled");
+
+    // Per-GPU state on multi-GPU contradictory card
+    const h1201 = findCards(store.cards, { text: "wmma moe mxfp4", gpu: "gfx1201" })[0];
+    assert.equal(h1201.card.state, "contradictory");
+    assert.equal(h1201.state, "won_here");
+    assert.equal(h1201.stateGpu, "gfx1201");
+    assert.match(formatFind([h1201], { text: "wmma moe mxfp4", gpu: "gfx1201" }), /won_here on gfx1201.*\[also gfx1151:lost_here\]/);
+
+    const h1151 = findCards(store.cards, { text: "wmma moe mxfp4", gpu: "gfx1151" })[0];
+    assert.equal(h1151.state, "lost_here");
+    assert.equal(h1151.isOpen, false);
+    assert.match(formatFind([h1151], { text: "wmma moe mxfp4", gpu: "gfx1151" }), /lost_here on gfx1151/);
+
+    const h942 = findCards(store.cards, { text: "wmma moe mxfp4", gpu: "gfx942" })[0];
+    assert.equal(h942.state, "unmeasured");
+    assert.equal(h942.crossGpu, true);
+    assert.match(formatFind([h942], { text: "wmma moe mxfp4", gpu: "gfx942" }), /unmeasured on gfx942 .*caveats only, no speed promise/);
+
+    // Fill all 6 slots even when slot 1 has an exact stem match, staying <= 1,800 chars
+    const sixHits = findCards(store.cards, { text: "split_k unroll vectorize cache_hint on @toy_exact_gemv_q4", gpu: "gfx1201" });
+    assert.equal(sixHits.length, 6);
+    const sixOut = formatFind(sixHits, { text: "split_k", gpu: "gfx1201" });
+    assert.equal((sixOut.match(/^\[/gm) ?? []).length, 6, "all 6 hits must print inside 1800 chars");
+    assert.ok(sixOut.length <= 1800);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

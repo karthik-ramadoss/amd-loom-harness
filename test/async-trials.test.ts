@@ -326,7 +326,8 @@ test("a trial ending during a calibration leaves the calibration's marker: the a
 test("runnerLingerMin: an idle runner waits for work, and leaves a queued trial to a runner idle longer (rig3 got none)", async () => {
   const { clearIdle, markIdle, shouldYield, whoTakes } = await import("../lib/runnerfair.ts");
   assert.equal(whoTakes([{ name: "local", pid: 1, idleSince: 20, seen: 0 }, { name: "rig3", pid: 2, idleSince: 10, seen: 0 }]), "rig3");
-  const w = await workspace({ trial: { runnerLingerMin: 0.05 } });
+  // rig3 is a configured box: a runner yields only to one that may run the trial, and a machine that is not an enabled box may not.
+  const w = await workspace({ boxes: [{ name: "rig3", host: "u@h3" }], trial: { runnerLingerMin: 0.05 } });
   const d = { cfg: w.cfg, ledger: w.ledger, git: w.git, probe: quiet, startRunner: () => {} };
   await submitTrial(d, { lever: "baseline", env: { TPS: "50" } });
   // Another runner has been idle longer and polled just now (fresh for FRESH_MS, longer than this linger): this one
@@ -386,7 +387,8 @@ test("trial.spread end to end: the owner runner posts its costly guard, an idle 
     { name: "cheap", command: "sleep 0.5; cat {pkg}/m.json", marginPct: 5, pairs: 2 },
     { name: "costly", command: "sleep 0.2; cat {pkg}/m.json", marginPct: 5, pairs: 2 },
   ];
-  const w = await workspace({ trial: { spread: { enabled: true } }, measure: { guards } });
+  // rig2 is a configured box: a guard is posted only to a machine that may run the trial (runnerfair.eligible), i.e. an enabled box.
+  const w = await workspace({ boxes: [{ name: "rig2", host: "u@h2" }], trial: { spread: { enabled: true } }, measure: { guards } });
   const sd = w.cfg.stateDir;
   const d = { cfg: w.cfg, ledger: w.ledger, git: w.git, probe: quiet, startRunner: () => {} };
   await submitTrial(d, { lever: "baseline", env: { TPS: "50" } });

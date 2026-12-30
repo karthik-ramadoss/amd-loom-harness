@@ -87,6 +87,7 @@ patch("card/make_info.py", [
 ])
 
 patch("card/render_card.py", [
+    ('''LLAMA_METHOD = {"draft-dflash": "DFlash",''', '''LLAMA_METHOD = {"draft-dflash": "DFlash", "draft-dspark": "DSpark",'''),
     ('''SHORT = {"decode": "decode", "decode_2k": "decode at 2k", "decode_32k": "decode at 32k",''',
      '''SHORT = {"decode": "decode", "decode_2k": "decode at 2k", "decode_32k": "decode at 32k", "decode_code": "decode of code",'''),
     ('''def methodology_other(base, spec, drafter, values, runs_c4, measured, cross=None):

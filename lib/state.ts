@@ -8,6 +8,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+/** The champion as the state keeps it. */
+export type Champion = NonNullable<HarnessState["champion"]>;
+
 export interface HarnessState {
   /** measuredOn: the box whose runner kept it (its metrics are that machine's numbers). perfExempt: an approved fix
    * kept although slower than its champion (lib/approval.ts). */

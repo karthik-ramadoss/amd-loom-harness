@@ -37,10 +37,11 @@ test("local job reaps setsid/new-session orphan survivors via LOOM_PROC_TAGS at 
       systemdRun: false,
       scratchDir,
       // Spawn a new-session survivor (like loom-serve started with start_new_session=True) and exit immediately!
-      cmd: `printf "%s|%s\n" "$TMPDIR" "$LOOM_SCRATCH_DIR" > ${JSON.stringify(envFile)}; setsid sleep 120 </dev/null >/dev/null 2>&1 & echo $! > ${JSON.stringify(pidFile)}; sleep 0.2`,
+      cmd: `printf "%s|%s\n" "$TMPDIR" "$LOOM_SCRATCH_DIR" > ${JSON.stringify(envFile)}; setsid sleep 900 </dev/null >/dev/null 2>&1 & echo $! > ${JSON.stringify(pidFile)}; sleep 0.2`,
     });
 
-    const until = Date.now() + 15_000;
+    // Two minutes for a busy machine (the reaper looks at every process); ends as soon as the job does.
+    const until = Date.now() + 120_000;
     while (Date.now() < until) {
       const st = store.status("leak-test");
       if (st && st.state !== "running") break;

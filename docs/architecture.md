@@ -793,6 +793,14 @@ that belong to no thread are named as such, never spread. Money only for models 
 models.json (a zero cache price for a Claude model counts as none); other models show their tokens. `tools/cost-week.py` uses
 the same prices.
 
+`loom-pi replay run|check|freeze` (lib/replay-cases.ts, lib/replay-dates.ts): offline, clock-free, deterministic replay of
+frozen past situations (`loom.replay.case.v1`) for `know find`, `discover assign` and `discover plan`. Each case embeds its
+snapshot inline and records what actually followed (`actual`) and whether `expect` comes from reality (`what-happened`) or the
+tool's own prior answer (`tool-answer`, counted separately). Checking refuses incomplete snapshots, external file paths, rows
+without `ts`, and any date anywhere in the snapshot text later than `frozenAt` unless named in `allowLater`. Freezing filters
+out late/undated rows and late lessons, prints the drop counts, flags undated files (`undated`), and redacts secrets; private
+cases live outside the repo (for example `~/.local/state/<project>/replay-cases/`).
+
 Forecasts (lib/forecast.ts): an idea's `expectedGainPct`, or a range with `expectedGainRange`, plus what it rests on (`basis`:
 kernel_test, model, roofline, reference, guess). The result is added at the conclusion; `loom-pi forecasts` says per basis how
 often the result was inside the range, the median error and in which direction.

@@ -175,6 +175,10 @@ usage:
   loom-pi decisions [ID] [--dirs DIR,...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--sort recent|tokens|gpu|wall] [--limit N] [--json]
                               per-thread decision context (ideas on table, reason, knowledge shown) and cost
                               (GPU s, wait, wall, turns, tokens across pi, Claude Code, and agy)
+  loom-pi replay run|check PATH [--repeat N] [--baseline FILE] [--save FILE] [--json]
+              | replay freeze know|assign|plan ... --out FILE
+                              offline deterministic replay cases for know_find, discover_assign, and discover_plan;
+                              refuses incomplete snapshots and checks byte-identical repeats
   loom-pi compare BASE CAND [CAND...] [--starts 6] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json]
               | compare judge FILE [--allow-words-differ] [--json]
                               the standard comparison of package folders (a base and one to three candidates) in one
@@ -217,7 +221,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1692,6 +1696,106 @@ export async function main(argv) {
     }
     if (sub === "stats") return void console.log(o["--json"] ? JSON.stringify({ ...store.loaded.byOrigin, filesRead: store.loaded.filesRead, tornLines: store.loaded.tornLines, elapsedMs: store.loaded.elapsedMs, cards: store.cards.length }, null, 2) : K.formatStats(store.loaded, store.cards));
     throw new Error("usage: loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... | card ID | list [--state S] [--by-headroom] | stats");
+  }
+  if (opts.cmd === "replay") {
+    const R = await import("../lib/replay-cases.ts");
+    const sub = opts.rest[0], rest = opts.rest.slice(1);
+    const usage = "usage: loom-pi replay run PATH [--repeat N] [--baseline FILE] [--save FILE] [--json] | check PATH [--json] | freeze know|assign|plan ... --out FILE";
+    if (sub === "run" || sub === "check") {
+      const o = options(rest, ["--repeat", "--baseline", "--save"], ["--json"]);
+      if (o._.length !== 1) throw new Error(usage);
+      const target = path.resolve(cwd, o._[0]);
+      if (sub === "check") {
+        const res = R.runReplaySuite(target, { checkOnly: true });
+        console.log(o["--json"] ? JSON.stringify(res, null, 2) : R.formatReplaySuite(res));
+        process.exitCode = res.ok ? 0 : 1;
+        return;
+      }
+      const repeat = o["--repeat"] ? Number(o["--repeat"].at(-1)) : 2;
+      if (!Number.isInteger(repeat) || repeat < 1) throw new Error("--repeat must be a positive integer");
+      const baseline = o["--baseline"] ? JSON.parse(fs.readFileSync(path.resolve(cwd, o["--baseline"].at(-1)), "utf-8")) : undefined;
+      const res = R.runReplaySuite(target, { repeat, baseline });
+      if (o["--save"]) {
+        const outPath = path.resolve(cwd, o["--save"].at(-1));
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, `${JSON.stringify(res, null, 2)}\n`);
+      }
+      console.log(o["--json"] ? JSON.stringify(res, null, 2) : R.formatReplaySuite(res));
+      process.exitCode = res.ok ? 0 : 1;
+      return;
+    }
+    if (sub === "freeze") {
+      const kind = rest[0];
+      const o = options(
+        rest.slice(1),
+        ["--id", "--frozen-at", "--out", "--outcome", "--summary", "--note", "--expect-from", "--roots", "--recipes", "--text", "--kernel", "--gpu", "--format", "--limit", "--model", "--table", "--left-out", "--changes", "--lessons", "--target", "--experiments", "--budget", "--seed", "--explore", "--loss-rate"],
+        ["--json"],
+      );
+      const req = (k) => { const v = o[k]?.at(-1); if (!v) throw new Error(`${k} is required`); return v; };
+      const id = req("--id"), frozenAt = req("--frozen-at"), outFile = path.resolve(cwd, req("--out"));
+      const actual = { outcome: req("--outcome"), summary: req("--summary") };
+      const note = o["--note"]?.at(-1);
+      const expectFrom = o["--expect-from"]?.at(-1);
+      let freezeStats;
+      const onStats = (s) => { freezeStats = s; };
+      let frozen;
+      if (kind === "know") {
+        const roots = (o["--roots"] ?? []).flatMap((s) => s.split(",")).filter(Boolean).map((p) => path.resolve(cwd, p));
+        if (!roots.length) throw new Error("--roots is required for freeze know");
+        frozen = R.freezeKnowFindCase({
+          id, frozenAt, roots,
+          recipesFile: o["--recipes"] ? path.resolve(cwd, o["--recipes"].at(-1)) : undefined,
+          question: {
+            text: o["--text"]?.at(-1) ?? o._.join(" "),
+            ...(o["--kernel"] ? { kernel: o["--kernel"].at(-1) } : {}),
+            ...(o["--gpu"] ? { gpu: o["--gpu"].at(-1) } : {}),
+            ...(o["--format"] ? { format: o["--format"].at(-1) } : {}),
+            ...(o["--limit"] ? { limit: Number(o["--limit"].at(-1)) } : {}),
+          },
+          actual, ...(expectFrom ? { expectFrom } : {}), note, onStats,
+        });
+      } else if (kind === "assign") {
+        const lessons = (o["--lessons"] ?? []).flatMap((s) => s.split(",")).filter(Boolean).map((p) => path.resolve(cwd, p));
+        if (!lessons.length) throw new Error("--lessons is required for freeze assign");
+        frozen = R.freezeDiscoverAssignCase({
+          id, frozenAt,
+          modelPath: path.resolve(cwd, req("--model")),
+          tablePath: path.resolve(cwd, req("--table")),
+          tableLeftOut: o["--left-out"] ? Number(o["--left-out"].at(-1)) : undefined,
+          changesPath: path.resolve(cwd, req("--changes")),
+          lessonsPaths: lessons,
+          question: { target: Number(req("--target")) },
+          actual, ...(expectFrom ? { expectFrom } : {}), note, onStats,
+        });
+      } else if (kind === "plan") {
+        const lessons = (o["--lessons"] ?? []).flatMap((s) => s.split(",")).filter(Boolean).map((p) => path.resolve(cwd, p));
+        const budgetRaw = o["--budget"]?.at(-1) ?? opts.budget;
+        if (!budgetRaw) throw new Error("--budget is required");
+        frozen = R.freezeDiscoverPlanCase({
+          id, frozenAt,
+          experimentsPath: path.resolve(cwd, req("--experiments")),
+          ...(lessons.length ? { lessonsPaths: lessons } : {}),
+          question: {
+            budget: Number(budgetRaw),
+            seed: Number(req("--seed")),
+            ...(o["--explore"] ? { explore: Number(o["--explore"].at(-1)) } : {}),
+            ...(o["--loss-rate"] ? { lossRate: Number(o["--loss-rate"].at(-1)) } : {}),
+          },
+          actual, ...(expectFrom ? { expectFrom } : {}), note, onStats,
+        });
+      } else {
+        throw new Error(usage);
+      }
+      fs.mkdirSync(path.dirname(outFile), { recursive: true });
+      fs.writeFileSync(outFile, `${JSON.stringify(frozen, null, 2)}\n`);
+      console.log(
+        o["--json"]
+          ? JSON.stringify({ file: outFile, id: frozen.id, kind: frozen.kind, stats: freezeStats }, null, 2)
+          : `froze ${frozen.kind} case "${frozen.id}" -> ${outFile} (${R.formatFreezeStats(freezeStats)})`,
+      );
+      return;
+    }
+    throw new Error(usage);
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

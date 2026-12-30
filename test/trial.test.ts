@@ -1746,8 +1746,12 @@ test("fastTrack: a clear win stops perf at the first look, and is recorded on th
   assert.ok(readEvents(cfg.stateDir).some((e) => e.type === "fast-track" && e.text.startsWith("t2 clear")));
 });
 
-test("a guard with when: acceptance runs when the drafter or sampler changed (paths, knobs) and is skipped otherwise", async () => {
-  const s = await setup();
+test("a guard with when: acceptance runs when the drafter or sampler changed (a knob, or the built drafter program) and is skipped otherwise", async () => {
+  // The fake package carries a drafter kernel, as a real one does: the content check (kernelscope.drafterProgramChanged)
+  // runs the guard to be safe when it finds none to compare. $DSP is the drafter kernel's body. The metrics go to a *.log
+  // file, which that check does not count as package content (a real package's numbers are not in it either).
+  const build = `mkdir -p {pkg}/program && echo "{\\"dec_tps\\": \${TPS:-50}}" > {pkg}/metrics.log && printf 'kernel.def @g_dsp_attn() {\\n  // dsp %s\\n}\\n' "\${DSP:-v1}" > {pkg}/program/llm.loom`;
+  const s = await setup({ commands: { build, perf: "cat {pkg}/metrics.log" } });
   const guards = [{ name: "heldout", command: s.cfg.commands.perf!, marginPct: 2, pairs: 2, when: "acceptance" as const, blind: true, metrics: ["dec_tps"], acceptancePaths: ["kit/draft/**"], acceptanceKnobs: "^DSPARK_" }];
   const cfg = { ...s.cfg, measure: { ...s.cfg.measure, guards } };
   const deps = { ...s.deps, cfg };
@@ -1760,9 +1764,16 @@ test("a guard with when: acceptance runs when the drafter or sampler changed (pa
   const knob = await loomTry(deps, { lever: "drafter knob", env: { TPS: "58", DSPARK_X: "1" } });
   assert.equal(knob.status, "kept");
   assert.match(knob.summary, /guard heldout .*blind: dec_tps PASS/);
+  // The drafter's source changed (a path in acceptancePaths) but the program it builds is byte-identical, an off-by-default
+  // hook: not run. Whether the drafter changed is decided on the built package, not on the paths (heldout-content-select.test.ts).
   fs.mkdirSync(path.join(s.ws, "kit", "draft"), { recursive: true });
   fs.writeFileSync(path.join(s.ws, "kit", "draft", "gen.py"), "x = 1\n");
-  const draft = await loomTry(deps, { lever: "drafter code", env: { TPS: "62", DSPARK_X: "1" } });
+  const hook = await loomTry(deps, { lever: "dormant drafter hook", env: { TPS: "62", DSPARK_X: "1" } });
+  assert.equal(hook.status, "kept");
+  assert.doesNotMatch(hook.summary, /guard heldout/, "drafter source changed, drafter program identical: not run");
+  // The built drafter kernel differs: run.
+  fs.writeFileSync(path.join(s.ws, "kit", "draft", "gen.py"), "x = 2\n");
+  const draft = await loomTry(deps, { lever: "drafter code", env: { TPS: "66", DSPARK_X: "1", DSP: "v2" } });
   assert.equal(draft.status, "kept");
   assert.match(draft.summary, /guard heldout .*blind: dec_tps PASS/);
 });

@@ -34,6 +34,10 @@ usage:
   loom-pi leads [add [--update] FILE | link LEAD-ID TRIAL... | reject LEAD-ID --reason TEXT | credits]
                               list leads and their status; add cards from a JSON array or JSONL file (prose
                               ideas with credits; code is refused); print CREDITS.md
+  loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... [--before ISO]
+              | card ID [--roots DIR]... | list [--state S] [--by-headroom] [--roots DIR]... | stats [--roots DIR]...
+                              read-only cross-project knowledge store (lib/knowledge/): computed mechanism cards,
+                              six closure states, <=6 cards / <=1800 chars, every number tied to its source line
   loom-pi digest [--changed | --wait [--heartbeat MIN] [--every S]] [--project NAME] [--memo NAME|FILE] [WORKSPACE...]
                               one line per workspace (session, champion, item, trials, jobs with its tracks', inbox,
                               block, and stall flags once a threshold is crossed: OVERDUE job, STALE-BLOCK, idle /
@@ -190,7 +194,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "know", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1498,6 +1502,32 @@ export async function main(argv) {
       return void console.log(JSON.stringify(d, null, 2));
     }
     throw new Error("usage: loom-pi discover limits|search|assign|plan|lessons-check|draft-lesson ...");
+  }
+  if (opts.cmd === "know") {
+    const { loadConfig } = await import("../lib/config.ts");
+    const K = await import("../lib/knowledge/index.ts");
+    const o = options(opts.rest, ["--kernel", "--gpu", "--format", "--state", "--roots", "--before", "--limit"], ["--by-headroom", "--no-recipes", "--json"]);
+    const sub = o._[0];
+    const cfg = loadConfig(findWorkspace(cwd));
+    const store = K.loadKnowledgeForConfig(cfg, { roots: o["--roots"], cwd, beforeTs: o["--before"]?.[0], includeRecipes: !o["--no-recipes"] });
+    if (sub === "find") {
+      const q = { text: o._.slice(1).join(" "), kernel: o["--kernel"]?.[0], gpu: o["--gpu"]?.[0], format: o["--format"]?.[0], limit: o["--limit"] ? Number(o["--limit"][0]) : undefined };
+      const hits = K.findCards(store.cards, q);
+      return void console.log(o["--json"] ? JSON.stringify(hits.map((h) => ({ id: h.card.id, state: h.card.state, isOpen: h.card.isOpen, score: Number(h.score.toFixed(2)), crossGpu: h.crossGpu, source: h.bestObs?.source })), null, 2) : K.formatFind(hits, q));
+    }
+    if (sub === "card") {
+      const c = store.byId.get(o._[1] ?? "");
+      if (!c) throw new Error(`unknown card ${JSON.stringify(o._[1] ?? "")} (run loom-pi know list)`);
+      return void console.log(o["--json"] ? JSON.stringify(c, (_k, v) => (v instanceof Set ? [...v] : v), 2) : K.formatCard(c));
+    }
+    if (sub === "list") {
+      const st = o["--state"]?.[0], lo = { state: st, byHeadroom: Boolean(o["--by-headroom"]), limit: o["--limit"] ? Number(o["--limit"][0]) : undefined };
+      if (st && !K.CARD_STATES.includes(st)) throw new Error(`--state must be one of ${K.CARD_STATES.join(", ")}`);
+      if (o["--json"]) return void console.log(JSON.stringify(K.listCards(store.cards, lo).map((c) => ({ id: c.id, state: c.state, isOpen: c.isOpen, headroomPct: c.headroomPct, obs: c.observations.length })), null, 2));
+      return void console.log(K.formatList(store.cards, lo));
+    }
+    if (sub === "stats") return void console.log(o["--json"] ? JSON.stringify({ ...store.loaded.byOrigin, filesRead: store.loaded.filesRead, tornLines: store.loaded.tornLines, elapsedMs: store.loaded.elapsedMs, cards: store.cards.length }, null, 2) : K.formatStats(store.loaded, store.cards));
+    throw new Error("usage: loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... | card ID | list [--state S] [--by-headroom] | stats");
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

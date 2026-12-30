@@ -469,3 +469,87 @@ test("busy machine waits via injected sleep, fault latch pauses, and CLI smoke t
   assert.equal(runOut.status, 0, runOut.stdout + runOut.stderr);
   assert.match(runOut.stdout, /\[passed\] cli-one/);
 });
+
+test("box job checks files on the box before running (aside on mismatch, nothing ran) and rule hash pinned at row add", async () => {
+  const { ws, cfg, mail, now, baseOpts, remote } = makeWorld(true);
+  // 1. Rule hashed at `row add`: editing the rule between add and start sets job aside without running it.
+  const ranRule = path.join(ws, "rule-ran.txt");
+  const ruleFile = path.join(ws, "pinned.rule");
+  fs.writeFileSync(ruleFile, "PASS_V1\n");
+  const added = addRowJob(cfg.stateDir, loadJobFile(writeJob(ws, { name: "rule-drift", command: `echo ran > ${ranRule}`, rule: "pinned.rule", ruleText: "PASS_V1\n" })), { now });
+  assert.equal(added.ruleSha, sha256("PASS_V1\n"), "rule hash stored at row add");
+  fs.writeFileSync(ruleFile, "PASS_V2\n");
+  addRowJob(cfg.stateDir, loadJobFile(writeJob(ws, { name: "rule-ok", command: "true" })), { now });
+  const rRule = await runRow(cfg, baseOpts());
+  assert.equal(rRule.last.action, "idle");
+  assert.equal(fs.existsSync(ranRule), false, "job with rule changed after add never ran");
+  const stRule = readRow(cfg.stateDir);
+  const drifted = stRule.jobs.find((j) => j.name === "rule-drift")!;
+  assert.equal(drifted.status, "aside");
+  assert.match(drifted.reason ?? "", /changed rule/);
+  assert.equal(stRule.jobs.find((j) => j.name === "rule-ok")?.status, "passed");
+
+  // 2. Box job checks pinned files ON THE BOX via sha256sum -c relative to folder before running command.
+  const boxMarker = path.join(remote!, "should-not-run.txt");
+  const boxOkMarker = path.join(remote!, "did-run.txt");
+  fs.writeFileSync(path.join(remote!, "run.sh"), `echo ran > ${boxMarker}\nexit 0\n`);
+  fs.writeFileSync(path.join(remote!, "weights.cfg"), "v1\n");
+  fs.writeFileSync(path.join(remote!, "ok.sh"), `echo ok > ${boxOkMarker}\nexit 0\n`);
+  fs.writeFileSync(path.join(remote!, "good.cfg"), "same\n");
+  const runSha = sha256(`echo ran > ${boxMarker}\nexit 0\n`);
+  const cfgV1Sha = sha256("v1\n");
+  const okSha = sha256(`echo ok > ${boxOkMarker}\nexit 0\n`);
+  const goodCfgSha = sha256("same\n");
+
+  // Note: weights.cfg and good.cfg exist ONLY on the box (remote), not in local ws.
+  addRowJob(
+    cfg.stateDir,
+    loadJobFile(
+      writeJob(ws, {
+        name: "box-changed",
+        command: `bash run.sh; echo tail > ${boxMarker}`,
+        folder: remote!,
+        machine: "dualrig",
+        files: { "run.sh": runSha, "weights.cfg": cfgV1Sha },
+        owner: "carol",
+      }),
+    ),
+    { now },
+  );
+  addRowJob(
+    cfg.stateDir,
+    loadJobFile(
+      writeJob(ws, {
+        name: "box-verified",
+        command: "bash ok.sh",
+        folder: remote!,
+        machine: "dualrig",
+        files: { "ok.sh": okSha, "good.cfg": goodCfgSha },
+        owner: "carol",
+      }),
+    ),
+    { now },
+  );
+  // Mutate weights.cfg ON THE BOX after adding the job.
+  fs.writeFileSync(path.join(remote!, "weights.cfg"), "v2-tampered\n");
+
+  const prevTest = process.env.LOOM_DISTRO_TEST;
+  process.env.LOOM_DISTRO_TEST = "1";
+  try {
+    const rBox = await runRow(cfg, baseOpts());
+    assert.equal(rBox.last.action, "idle");
+    const st = readRow(cfg.stateDir);
+    assert.equal(st.paused, false, "changed file on box is not a fault and does not pause the row");
+    assert.equal(fs.existsSync(boxMarker), false, "command on box never ran when pinned file changed");
+    const ch = st.jobs.find((j) => j.name === "box-changed")!;
+    assert.equal(ch.status, "aside");
+    assert.equal(ch.reason, "changed on dualrig: weights.cfg");
+    assert.equal(st.jobs.find((j) => j.name === "box-verified")?.status, "passed");
+    assert.equal(fs.existsSync(boxOkMarker), true, "verified box job ran normally");
+    assert.equal(readEvents(cfg.stateDir).filter((e) => e.type === "incident").length, 0, "no incident on box file change");
+    assert.ok(inbox("carol", {}, mail).some((m) => m.text.includes("changed on dualrig: weights.cfg")));
+  } finally {
+    if (prevTest === undefined) delete process.env.LOOM_DISTRO_TEST;
+    else process.env.LOOM_DISTRO_TEST = prevTest;
+  }
+});

@@ -20,12 +20,12 @@ import { type SpawnFn, type StepRequest, getTransport, loadTransports, spawnColl
 export type RowStatus = "queued" | "running" | "passed" | "failed" | "no_verdict" | "aside" | "faulted";
 export interface RowJobSpec {
   name: string; command: string; folder: string; machine: string; timeLimitS: number;
-  files: Record<string, string>; rule: string; reviewedBy: string; owner: string;
+  files: Record<string, string>; rule: string; ruleSha?: string; reviewedBy: string; owner: string;
   after?: string[]; judge?: string; device?: string;
 }
 export interface RowJob extends RowJobSpec {
   status: RowStatus; addedAt: string; startedAt?: string; endedAt?: string; reason?: string;
-  pid?: number; host?: string; tag?: string; ruleCopy?: string; ruleSha?: string; logFile?: string; exit?: number; judgeExit?: number;
+  pid?: number; host?: string; tag?: string; ruleCopy?: string; logFile?: string; exit?: number; judgeExit?: number;
 }
 export interface RowState { jobs: RowJob[]; paused: boolean; pauseReason?: string; pauseFault: boolean; }
 export interface RowRunOpts {
@@ -41,6 +41,7 @@ type LogRow =
   | { op: "pause"; ts: string; reason?: string; fault?: boolean } | { op: "resume"; ts: string }
   | ({ op: "state"; ts: string; name: string; status: RowStatus } & Partial<Pick<RowJob, "reason" | "pid" | "host" | "tag" | "ruleCopy" | "ruleSha" | "logFile" | "exit" | "judgeExit">>);
 
+const BOX_CHANGED_EXIT = 94;
 const FAULT_CODES = new Set([99, 98, 97, 96, 124, 255]);
 const FAULT_RE = /\b(?:device[\s_-]?lost|gpu[\s_-]?hang|hipError(?:DeviceLost|IllegalAddress|Unknown)|amdgpu[^\n]*(?:page fault|gpu reset|ring[^\n]*timeout|hang)|kfd[^\n]*(?:fault|hang)|HALTED the box)\b/i;
 const rowFile = (stateDir: string) => path.join(stateDir, "row.jsonl");
@@ -51,11 +52,11 @@ const readTail = (f?: string) => { try { return f ? tailOf(fs.readFileSync(f, "u
 const append = (stateDir: string, r: LogRow) => { fs.mkdirSync(stateDir, { recursive: true }); fs.appendFileSync(rowFile(stateDir), JSON.stringify(r) + "\n"); };
 const needStr = (v: unknown, f: string) => { if (typeof v !== "string" || !v.trim()) throw new Error(`job file missing ${f}`); return v.trim(); };
 
+const needSha = (v: unknown, f: string) => { const h = needStr(v, f).toLowerCase(); if (!/^[0-9a-f]{64}$/.test(h)) throw new Error(`invalid sha256 for ${f}`); return h; };
 const defaultPidAlive = (pid: number): boolean => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === "EPERM"; }
 };
-
 export function loadJobFile(file: string): RowJobSpec {
   const abs = path.resolve(file), raw = JSON.parse(fs.readFileSync(abs, "utf-8")) as Record<string, unknown>;
   const name = needStr(raw.name, "name"), timeLimitS = Number(raw.timeLimitS ?? raw.timeoutS ?? raw.time_limit_s);
@@ -64,17 +65,16 @@ export function loadJobFile(file: string): RowJobSpec {
   if (!raw.files || typeof raw.files !== "object") throw new Error("job file missing files");
   const reviewedBy = needStr(raw.reviewedBy ?? raw.reviewed_by, "reviewedBy");
   const pairs: Array<[string, string]> = Array.isArray(raw.files)
-    ? raw.files.map((x: any) => [needStr(x?.path, "files[].path"), needStr(x?.sha256, "files[].sha256")])
-    : Object.entries(raw.files as Record<string, unknown>).map(([k, v]) => [k, needStr(v, `files.${k}`)]);
-  const files: Record<string, string> = {};
-  for (const [k, h] of pairs) {
-    if (!/^[0-9a-f]{64}$/i.test(h)) throw new Error(`invalid sha256 for ${k}`);
-    files[k] = h.toLowerCase();
-  }
+    ? raw.files.map((x: any) => [needStr(x?.path, "files[].path"), needSha(x?.sha256, "files[].sha256")])
+    : Object.entries(raw.files as Record<string, unknown>).map(([k, v]) => [k, needSha(v, k)]);
+  const files = Object.fromEntries(pairs);
+  const rawFolder = needStr(raw.folder, "folder"), folder = rawFolder.startsWith("~/") ? rawFolder : path.resolve(path.dirname(abs), rawFolder);
+  const machine = needStr(raw.machine, "machine"), rawRule = needStr(raw.rule, "rule");
+  const rule = !path.isAbsolute(rawRule) && !fs.existsSync(path.resolve(folder, rawRule)) && machine !== "local" && fs.existsSync(path.resolve(path.dirname(abs), rawRule)) ? path.resolve(path.dirname(abs), rawRule) : rawRule;
+  const ruleSha = raw.ruleSha === undefined ? undefined : needSha(raw.ruleSha, "ruleSha");
   const after = raw.after === undefined ? undefined : Array.isArray(raw.after) ? raw.after.map((x) => needStr(x, "after[]")) : (() => { throw new Error("after must be an array"); })();
   return {
-    name, command: needStr(raw.command, "command"), folder: path.resolve(path.dirname(abs), needStr(raw.folder, "folder")),
-    machine: needStr(raw.machine, "machine"), timeLimitS, files, rule: needStr(raw.rule, "rule"), reviewedBy,
+    name, command: needStr(raw.command, "command"), folder, machine, timeLimitS, files, rule, ...(ruleSha ? { ruleSha } : {}), reviewedBy,
     owner: raw.owner !== undefined ? needStr(raw.owner, "owner") : reviewedBy,
     ...(after?.length ? { after } : {}), ...(raw.judge !== undefined ? { judge: needStr(raw.judge, "judge") } : {}), ...(raw.device !== undefined ? { device: needStr(raw.device, "device") } : {}),
   };
@@ -102,9 +102,11 @@ export function readRow(stateDir: string): RowState {
 
 export function addRowJob(stateDir: string, job: RowJobSpec, opts: { at?: number; now?: () => number } = {}): RowJob {
   if (readRow(stateDir).jobs.some((j) => j.name === job.name)) throw new Error(`job ${job.name} already exists in row`);
-  const ts = iso(opts.now ?? Date.now);
-  append(stateDir, { op: "add", ts, job, ...(opts.at !== undefined ? { at: opts.at } : {}) });
-  return { ...job, status: "queued", addedAt: ts };
+  let ruleSha = job.ruleSha;
+  if (!ruleSha) try { const rp = path.resolve(job.folder, job.rule), b = fs.statSync(rp).isFile() ? fs.readFileSync(rp) : undefined; if (b?.toString("utf-8").trim()) ruleSha = sha256(b); } catch {}
+  const stored: RowJobSpec = ruleSha ? { ...job, ruleSha } : job, ts = iso(opts.now ?? Date.now);
+  append(stateDir, { op: "add", ts, job: stored, ...(opts.at !== undefined ? { at: opts.at } : {}) });
+  return { ...stored, status: "queued", addedAt: ts };
 }
 export function moveRowJob(stateDir: string, name: string, at: number, now: () => number = Date.now): void {
   if (!readRow(stateDir).jobs.some((j) => j.name === name)) throw new Error(`unknown row job ${name}`);
@@ -148,7 +150,12 @@ function haltRow(cfg: LoomConfig, job: RowJob, reason: string, opts: RowRunOpts)
   return { action: "paused", job: job.name, reason };
 }
 
-function checkInputs(job: RowJob): { ok: true; ruleBytes: Buffer } | { ok: false; reason: string } {
+function markAside(cfg: LoomConfig, job: RowJob, reason: string, opts: RowRunOpts, exit?: number): StepOutcome {
+  append(cfg.stateDir, { op: "state", ts: iso(opts.now ?? Date.now), name: job.name, status: "aside", reason, ...(exit !== undefined ? { exit } : {}) });
+  notify(cfg, job.owner, "row-end", `row job ${job.name} set aside: ${reason}`, { job: job.name, machine: job.machine, status: "aside", ...(exit !== undefined ? { exit } : {}), reason }, opts);
+  return { action: "ran", job: job.name, status: "aside", reason };
+}
+function checkInputs(job: RowJob): { ok: true; ruleBytes: Buffer; ruleSha: string } | { ok: false; reason: string } {
   let ruleBytes: Buffer;
   try {
     const rp = path.resolve(job.folder, job.rule);
@@ -156,12 +163,14 @@ function checkInputs(job: RowJob): { ok: true; ruleBytes: Buffer } | { ok: false
     ruleBytes = fs.readFileSync(rp);
   } catch { return { ok: false, reason: `missing rule: ${job.rule}` }; }
   if (!ruleBytes.toString("utf-8").trim()) return { ok: false, reason: `empty rule: ${job.rule}` };
-  for (const [rel, want] of Object.entries(job.files)) {
+  const ruleSha = sha256(ruleBytes);
+  if (job.ruleSha && ruleSha !== job.ruleSha) return { ok: false, reason: `changed rule ${job.rule}: expected ${job.ruleSha.slice(0, 12)}, got ${ruleSha.slice(0, 12)}` };
+  if (job.machine === "local") for (const [rel, want] of Object.entries(job.files)) {
     let got: string;
     try { got = sha256(fs.readFileSync(path.resolve(job.folder, rel))); } catch { return { ok: false, reason: `missing file: ${rel}` }; }
     if (got !== want) return { ok: false, reason: `changed file ${rel}: expected ${want.slice(0, 12)}, got ${got.slice(0, 12)}` };
   }
-  return { ok: true, ruleBytes };
+  return { ok: true, ruleBytes, ruleSha };
 }
 async function detectFault(cfg: LoomConfig, machine: string, rc: number, tail: string, opts: RowRunOpts): Promise<string | undefined> {
   const latch = readFaultLatch(cfg.stateDir, machine);
@@ -181,7 +190,12 @@ async function detectFault(cfg: LoomConfig, machine: string, rc: number, tail: s
   return undefined;
 }
 async function finishJob(cfg: LoomConfig, job: RowJob, rc: number, tail: string, opts: RowRunOpts): Promise<StepOutcome> {
-  const now = opts.now ?? Date.now, fault = await detectFault(cfg, job.machine, rc, tail, opts);
+  const now = opts.now ?? Date.now;
+  if (job.machine !== "local" && Object.keys(job.files).length > 0 && rc === BOX_CHANGED_EXIT) {
+    const names = [...tail.matchAll(/^(.+?): FAILED(?: open or read)?$/gm)].map((m) => m[1]);
+    return markAside(cfg, job, `changed on ${job.machine}: ${names.length ? names.join(", ") : Object.keys(job.files).join(", ")}`, opts, rc);
+  }
+  const fault = await detectFault(cfg, job.machine, rc, tail, opts);
   if (fault) {
     append(cfg.stateDir, { op: "state", ts: iso(now), name: job.name, status: "faulted", reason: fault, exit: rc });
     haltRow(cfg, job, `${job.name}: ${fault}`, opts);
@@ -258,29 +272,24 @@ export async function stepRow(cfg: LoomConfig, opts: RowRunOpts = {}): Promise<S
   if (rec.outcome) return rec.outcome;
   if (rec.reconciled) return { action: "reconciled" };
   let claimed: { job: RowJob; tag: string; localDir: string } | undefined, busy = false, faultOut: StepOutcome | undefined;
-  const setAside = (job: RowJob, reason: string) => {
-    append(cfg.stateDir, { op: "state", ts: iso(now), name: job.name, status: "aside", reason });
-    notify(cfg, job.owner, "row-end", `row job ${job.name} set aside: ${reason}`, { job: job.name, machine: job.machine, status: "aside", reason }, opts);
-  };
   withLock(cfg.stateDir, () => {
     const st = readRow(cfg.stateDir);
     if (st.paused) return;
     for (const job of st.jobs) {
-      if (job.status !== "queued") continue;
-      if (depState(job, st.jobs).kind !== "ready") continue;
+      if (job.status !== "queued" || depState(job, st.jobs).kind !== "ready") continue;
       const inp = checkInputs(job);
-      if (!inp.ok) { setAside(job, inp.reason); continue; }
+      if (!inp.ok) { markAside(cfg, job, inp.reason, opts); continue; }
       const m = machineBusy(cfg, job, rec.activeMachines, now());
       if (m === "busy") { busy = true; continue; }
-      if (typeof m === "object" && "aside" in m) { setAside(job, m.aside); continue; }
+      if (typeof m === "object" && "aside" in m) { markAside(cfg, job, m.aside, opts); continue; }
       if (typeof m === "object" && "fault" in m) { faultOut = haltRow(cfg, job, `${job.name}: ${m.fault}`, opts); return; }
       const tag = runTag(workspaceTag(cfg.workspace), `row-${job.name}`, String(now()).slice(-6));
       const localDir = path.join(cfg.stateDir, "row", "runs", tag), rulesDir = path.join(cfg.stateDir, "row", "rules");
       fs.mkdirSync(rulesDir, { recursive: true });
-      const ruleCopy = path.join(rulesDir, `${safe(job.name)}.rule`), ruleSha = sha256(inp.ruleBytes), logFile = path.join(localDir, "step.log");
+      const ruleCopy = path.join(rulesDir, `${safe(job.name)}.rule`), logFile = path.join(localDir, "step.log");
       fs.writeFileSync(ruleCopy, inp.ruleBytes);
-      append(cfg.stateDir, { op: "state", ts: iso(now), name: job.name, status: "running", pid: process.pid, host: os.hostname(), tag, ruleCopy, ruleSha, logFile });
-      claimed = { job: { ...job, status: "running", tag, ruleCopy, ruleSha, logFile }, tag, localDir };
+      append(cfg.stateDir, { op: "state", ts: iso(now), name: job.name, status: "running", pid: process.pid, host: os.hostname(), tag, ruleCopy, ruleSha: inp.ruleSha, logFile });
+      claimed = { job: { ...job, status: "running", tag, ruleCopy, ruleSha: inp.ruleSha, logFile }, tag, localDir };
       return;
     }
   });
@@ -290,7 +299,9 @@ export async function stepRow(cfg: LoomConfig, opts: RowRunOpts = {}): Promise<S
   notify(cfg, job.owner, "row-start", `row job ${job.name} started on ${job.machine}`, { job: job.name, machine: job.machine, tag, ruleCopy: job.ruleCopy, ruleSha: job.ruleSha }, opts);
   await loadTransports();
   const tr = getTransport(isLocal ? "local" : findBox(cfg, job.machine).safeRun ? "safeRun" : "boxjob");
-  const cmd = !isLocal && path.resolve(job.folder) !== path.resolve(cfg.workspace) ? `cd ${sq(job.folder)} && ${job.command}` : job.command;
+  const files = Object.entries(job.files), dir = job.folder.startsWith("~/") ? `~/${sq(job.folder.slice(2))}` : sq(job.folder);
+  const check = files.length ? `(printf '%s\\n' ${files.map(([f, h]) => sq(`${h}  ${f}`)).join(" ")} | sha256sum -c || exit ${BOX_CHANGED_EXIT}) || exit $?; ` : "";
+  const cmd = isLocal ? job.command : `cd ${dir} || exit $?; ${check}${job.command}`;
   const req: StepRequest = { box: job.machine, device: job.device, cmd, tag, stage: "bench", who: job.owner, timing: true, timeoutS: job.timeLimitS, localDir };
   const res = await tr.run(isLocal ? { ...cfg, workspace: job.folder } : cfg, req, { spawn: opts.spawn, now, sleep: opts.sleep, out: opts.out });
   return finishJob(cfg, job, res.rc, res.tail, opts);

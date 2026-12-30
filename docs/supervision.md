@@ -184,8 +184,9 @@ commands in the workspace's `leases` config, so no overseer turn is spent extend
 
 `loom-pi row` runs reviewed jobs sequentially via the harness's transports and locks (`add FILE | list | move NAME POS |
 drop NAME | pause | resume | run [--once]`). Append-only `<stateDir>/row.jsonl` is re-read before each start so live
-edits apply immediately; nothing starts unless `row run` is run. Each job JSON sets command, folder, machine (`local` or
-box), time limit, files with SHA-256, rule file, reviewer/owner, and optional `after` and `judge` (`0` pass, `1` fail,
-else no verdict). Pre-start checks enforce no pause, `after` passed, machine free, and matching rule/file hashes (else
-`aside`), freezing a copy of the rule under `<stateDir>/row/rules/`. Machine faults (halt, timeout, latch, GPU hang, or
-exit 137 with a fault sign) or an unresolvable dead runner pause the row until `resume`; starts/ends emit events + mail.
+edits apply; nothing starts unless `row run` is run. Each job JSON sets command, folder, machine (`local` or box), time
+limit, files with SHA-256, rule file (hashed at `row add`), reviewer/owner, and optional `after` and `judge` (`0` pass,
+`1` fail, else no verdict). Pre-start checks enforce no pause, `after` passed, machine free, and matching rule/file
+hashes (box jobs run `sha256sum -c` on the box first; mismatches set `aside`), freezing a rule copy under
+`<stateDir>/row/rules/`. Machine faults (halt, timeout, latch, GPU hang, exit 137 w/ fault) or an unknown dead runner
+pause the row until `resume`; starts and ends emit events and owner mail.

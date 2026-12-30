@@ -786,6 +786,13 @@ name, or only a guess from the words or because nothing else was open). `loom-pi
 of it, `--gaps` what is missing. Older records are tied together when read, each link with its certainty, and never
 rewritten. The commit is the folder's HEAD, with `dirty` when there were changes on top. An error in it never stops a job.
 
+`loom-pi decisions [ID]` (lib/decisions.ts, lib/session-usage.ts): per thread which ideas were open, the reason in the note
+("not said" if there is none), what knowledge was looked at before, and what it cost: GPU seconds, waiting, wall time, turns
+and tokens from the sessions of pi, Claude Code and agy. Read only, and no text of prompts or answers, only counts. Turns
+that belong to no thread are named as such, never spread. Money only for models in `config/claude-prices.json` or pi's
+models.json (a zero cache price for a Claude model counts as none); other models show their tokens. `tools/cost-week.py` uses
+the same prices.
+
 Forecasts (lib/forecast.ts): an idea's `expectedGainPct`, or a range with `expectedGainRange`, plus what it rests on (`basis`:
 kernel_test, model, roofline, reference, guess). The result is added at the conclusion; `loom-pi forecasts` says per basis how
 often the result was inside the range, the median error and in which direction.

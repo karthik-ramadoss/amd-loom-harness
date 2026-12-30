@@ -55,7 +55,9 @@ test("queue: the user orders items, the agent works one at a time and must say w
   finishItem(dir, "q2", "stopped", "needs the new weights");
   reopenItem(dir, "q2");
   dropItem(dir, "q3");
-  assert.deepEqual(formatQueue(items(dir)), ["[x] q1 long-context round (commit edda818, +8% at 150k)", "[ ] q2 gufo part A (needs the new weights)"]);
+  assert.deepEqual(formatQueue(items(dir), { all: true }), ["[x] q1 long-context round (commit edda818, +8% at 150k)", "[ ] q2 gufo part A (needs the new weights)"]);
+  // The default view is open and active items only, and says how many closed ones it leaves out (context-cleanup-b1.test.ts).
+  assert.deepEqual(formatQueue(items(dir)), ["[ ] q2 gufo part A (needs the new weights)", "(1 closed/stopped item omitted; pass all: true for history)"]);
   const v = queueVersion(dir);
   startItem(dir, "q2");
   assert.equal(queueVersion(dir), v + 1);

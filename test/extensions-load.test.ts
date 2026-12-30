@@ -39,9 +39,23 @@ test("every extension in the manifest exists, imports, and has a default export"
   }
 });
 
-test("every file in extensions/ is in the manifest", () => {
+// Extensions a process loads by name for itself (`pi -ne -e <file>`), never for a lane: orchestrator-guard.ts allows read-only
+// tools and bare loom-pi calls (lib/orchguard.ts), so listing it in the manifest would take edit and write from every session.
+const LOADED_BY_NAME: Record<string, string> = { "orchestrator-guard.ts": "lib/orchestrator.ts" };
+
+test("every file in extensions/ is in the manifest, except those one process loads by name", async () => {
   const listed = new Set((manifest.pi.extensions as string[]).map((r) => path.basename(r)));
-  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".ts"))) assert.ok(listed.has(f), `${f} is not in package.json pi.extensions`);
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".ts"))) {
+    const by = LOADED_BY_NAME[f];
+    if (!by) {
+      assert.ok(listed.has(f), `${f} is not in package.json pi.extensions`);
+      continue;
+    }
+    assert.ok(!listed.has(f), `${f} must not be in package.json pi.extensions: ${by} loads it for its own process only`);
+    assert.ok(fs.readFileSync(new URL(`../${by}`, import.meta.url), "utf-8").includes(f), `${by} does not load ${f}`);
+    // The manifest test above never imports it, and a module no test imports can hide a syntax error.
+    assert.equal(typeof (await import(path.join(dir, f))).default, "function", `${f} has no default export function`);
+  }
 });
 
 test("together the extensions register the promised tools and commands", async () => {

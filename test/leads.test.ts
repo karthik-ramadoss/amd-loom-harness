@@ -86,7 +86,9 @@ async function workspace() {
       workspace: ws,
       noiseFloorPct: 1,
       // These tests are about pushed delivery and credit; pull delivery and the own-ideas gate: creativity.test.ts.
-      leads: { delivery: "push", ownIdeasFirst: 0, maxLeadStreak: 0 },
+      // perDelivery is 0 by default (research rounds replace the lead pool, docs/redesign-2026-11-25.md F3; siblings.test.ts
+      // asserts it), so the delivery these tests exercise is switched on here.
+      leads: { delivery: "push", perDelivery: 2, ownIdeasFirst: 0, maxLeadStreak: 0 },
       commands: { build: 'mkdir -p {pkg} && echo "{\\"dec_tps\\": ${TPS:-50}}" > {pkg}/m.json', perf: "cat {pkg}/m.json", finish: { report: "true" } },
     },
     { cwd: ws },
@@ -143,8 +145,10 @@ test("a rejected trial records the lead as tried, with the cause", async () => {
   assert.match(st.reason!, /worse/);
 });
 
-test("delivery can be turned off", async () => {
+test("delivery can be turned off (and is off unless a config asks for it)", async () => {
   const s = await workspace();
+  assert.equal(s.cfg.leads.perDelivery, 2, "this suite's workspace asks for it");
+  assert.equal(resolveConfig({}, { cwd: s.ws }).leads.perDelivery, 0, "the default");
   s.cfg.leads.perDelivery = 0;
   addLeads(s.cfg.stateDir, [card("a")]);
   const r = await loomTry(s.deps, { lever: "baseline", env: { TPS: "50" } });

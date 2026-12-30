@@ -18,6 +18,7 @@ server gives the same text alone and concurrently. FAKE_SERVE_MODE injects the f
   cut-answer          the first /v1/status answer breaks off in the middle, then "ready"
   unknown-state       /v1/status returns registration "warming" (forever, or for FAKE_SERVE_AFTER polls then "ready")
   counter-failed      /v1/status is "ready" with a counters.failed field (must not look like a failure)
+  no-states           /v1/status names no registration, only "status": "ready" per model
   exit-immediately    logs a fatal line and exits 1 without serving
 
 It also knows the variants API of loom-serve (what lib/warm.ts and scripts/loom/variantswap.py use to swap kernels
@@ -150,6 +151,8 @@ class H(BaseHTTPRequestHandler):
             entry = {"id": "fake-model", "loom": {"registration": st, **({"error": err} if err else {})}}
             data = [] if (mode == "empty-models" and os.environ.get("FAKE_SERVE_EMPTY_STATUS") == "1") else [entry]
             payload = {"object": "list", "status": st, "data": data}
+            if mode == "no-states":
+                entry = {"id": "fake-model", "loom": {"kind": "llm", "status": "ready"}}
             if mode == "counter-failed":
                 payload["counters"] = {"failed": 5, "requests_failed": 2}
             body = json.dumps(payload).encode()

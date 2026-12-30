@@ -444,3 +444,26 @@ test("zero-word-overlap recall finds note:idea and offline records, fills all 6 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a kernel asked for by name brings its own record first, also when its name has no stem and other parts score higher on the words", () => {
+  const dir = mkTmp();
+  try {
+    const at = (i: number) => `2026-06-05T0${i}:00:00Z`;
+    writeJsonl(path.join(dir, "ws", ".loom-distro", "experiments.jsonl"), [
+      { kind: "note", noteKind: "ceiling", ts: at(0), target: "toy_hc_post", ceilingPct: 96.4, text: "toy_hc_post reads at 96.4% of the DRAM roof on gfx1201, closed." },
+      { kind: "note", noteKind: "ceiling", ts: at(1), target: "toy_moe_combine_top6", ceilingPct: 80, text: "moe combine roof ceiling on gfx1201 80%, one hc_post beside it." },
+      { kind: "note", noteKind: "ceiling", ts: at(2), target: "toy_moe_gate_top6", ceilingPct: 97, text: "moe gate roof ceiling on gfx1201 97%, moe combine after it." },
+      { kind: "lever", ts: at(3), lever: "moe_combine_wide on @toy_moe_combine_a", outcome: "kept", reason: "Server ABBA +2% on gfx1201, moe combine nearer the roof." },
+    ]);
+    const { cards } = loadKnowledge([dir]);
+    const own = (kernel?: string) => findCards(cards, { text: "hc_post moe_combine roof ceiling", gpu: "gfx1201", kernel }).findIndex((h) => h.bestObs?.lever === "toy_hc_post");
+    const parts = (kernel?: string) => findCards(cards, { text: "hc_post moe_combine roof ceiling", gpu: "gfx1201", kernel }).filter((h) => h.card.partScope).map((h) => h.bestObs?.lever);
+    assert.equal(own(), -1, "without the name the two moe ceilings take both places");
+    assert.equal(parts("toy_hc_post")[0], "toy_hc_post");
+    assert.equal(parts("@Toy_HC_Post")[0], "toy_hc_post", "written as in the source");
+    assert.deepEqual(parts("moe"), parts(), "a part is not a kernel's name: nothing is moved up for it");
+    assert.equal(findCards(cards, { text: "", kernel: "toy_hc_post" })[0]?.bestObs?.lever, "toy_hc_post", "the name alone is enough");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

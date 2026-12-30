@@ -17,7 +17,8 @@ import { test } from "node:test";
 import { readBoxRuns } from "../lib/boxruns.ts";
 import { loadConfig } from "../lib/config.ts";
 import { readEvents } from "../lib/events.ts";
-import { detachHolder, gpuStatus, tryAcquire } from "../lib/gpulock.ts";
+import { acquire, detachHolder, gpuStatus, holderTerm, tryAcquire } from "../lib/gpulock.ts";
+import { sshArgv } from "../lib/boxrun.ts";
 import { runBoxStep } from "../lib/transport-saferun.ts";
 import type { SpawnFn } from "../lib/transport.ts";
 import { tmp } from "./helpers.ts";
@@ -653,4 +654,71 @@ test("same tag while first runner is still alive is refused", async (t) => {
   assert.match(errs.join("") + r.log, /still running/i);
   assert.equal(env.jobs.get("t-alive")!.starts, 1, "did not start a duplicate job");
   assert.ok(fs.existsSync(activeFile), "alive runner's active entry untouched");
+});
+
+test("no timeoutS: a job of 30 h keeps its lock while its runner lives, and gives it up at the end", async (t) => {
+  const env = fakeBoxEnv(t, { jobS: 30 * 3600, onWait: ({ nowS }) => {
+    const h = gpuStatus(env.cfg.stateDir, "worker1", undefined, Date.now()).holders;
+    assert.equal(h.length, 1, `nobody holds the box after ${nowS()} s, the job still runs`);
+    return undefined;
+  } });
+  const r = await runBoxStep(env.cfg, "worker1", env.req("t-30h", { timeoutS: undefined }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r.rc, 0, r.log);
+  assert.equal(gpuStatus(env.cfg.stateDir, "worker1", undefined, Date.now()).holders.length, 0);
+});
+
+test("under a lock its caller holds: the caller has it back as it was, whether it lived with its process or until a time", async (t) => {
+  const env = fakeBoxEnv(t, { jobS: 60 });
+  t.after(() => { delete process.env.LOOM_GPU_LOCK_HELD; });
+  const lock = await acquire(env.cfg.stateDir, "worker1", { who: "gates", purpose: "a row of steps", priority: "quality", timing: true });
+  let during: unknown;
+  const spawn: SpawnFn = async (bin, args, o) => {
+    if ((args.at(-1) ?? "").startsWith("fake-wait")) during = holderTerm(env.cfg.stateDir, "worker1", lock.id);
+    return env.spawn(bin, args, o);
+  };
+  // Two steps in a row: the second one must not queue behind its own caller.
+  for (const tag of ["t-under-1", "t-under-2"]) {
+    const r = await runBoxStep(env.cfg, "worker1", env.req(tag), { spawn, sleep: env.sleep, test: false });
+    assert.equal(r.rc, 0, r.log);
+    assert.equal((during as { detached?: boolean }).detached, true, "while the job runs the lock does not hang on a process");
+    assert.deepEqual(holderTerm(env.cfg.stateDir, "worker1", lock.id), {}, "afterwards it lives with the caller again");
+  }
+  // A hold until a time (loom-pi gpu acquire) is never shortened.
+  const until = new Date(Date.now() + 5 * 3600_000).toISOString();
+  detachHolder(env.cfg.stateDir, "worker1", lock.id, until);
+  const r = await runBoxStep(env.cfg, "worker1", env.req("t-under-3"), { spawn, sleep: env.sleep, test: false });
+  assert.equal(r.rc, 0, r.log);
+  assert.deepEqual(during, { detached: true, expiresAt: until });
+  assert.deepEqual(holderTerm(env.cfg.stateDir, "worker1", lock.id), { detached: true, expiresAt: until });
+  lock.release();
+});
+
+test("a stranded entry that cannot be recovered does not stop the next run", async (t) => {
+  const env = fakeBoxEnv(t, { jobS: 30 });
+  // Its owner's state folder cannot be written: a file is in the way.
+  const blocked = path.join(env.ws, "blocked");
+  fs.writeFileSync(blocked, "");
+  const { lockId } = env.seedStranded("t-broken", "bash old.sh", 0, 0, undefined, { stateDir: blocked });
+  detachHolder(env.cfg.stateDir, "worker1", lockId, new Date(Date.now() - 1000).toISOString());
+  const r = await runBoxStep(env.cfg, "worker1", env.req("t-goes-on"), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r.rc, 0, r.log);
+  assert.match(r.log, /could not recover stranded t-broken on worker1/);
+});
+
+test("a box's own ssh options win over the defaults, in every way of writing them", () => {
+  const opts = (sshArgs: string[]) => sshArgv({ sshBin: "ssh", sshArgs, host: "u@box" }, "true")[1].join(" ");
+  assert.match(opts([]), /ControlMaster=no/);
+  for (const own of [["-o", "ControlMaster=auto"], ["-oControlMaster=auto"], ["-o", "ControlMaster auto"], ["-o", "controlmaster = auto"]]) assert.doesNotMatch(opts(own), /ControlMaster=no/, own.join(" "));
+});
+
+test("the job's meta file is replaced in one step: a reader never sees half of it", async (t) => {
+  const env = fakeBoxEnv(t, { jobS: 30 });
+  const meta = path.join(env.ws, "bench.meta"), before = JSON.stringify({ name: "bench", pid: 1, startedAt: new Date().toISOString() });
+  fs.writeFileSync(meta, before);
+  const fd = fs.openSync(meta, "r"); // a reader that has the file open while the run writes its phases
+  t.after(() => fs.closeSync(fd));
+  const r = await runBoxStep(env.cfg, "worker1", env.req("t-meta", { jobMeta: meta }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r.rc, 0, r.log);
+  assert.equal(fs.readFileSync(fd, "utf-8"), before, "the open file is the old one, whole");
+  assert.ok(JSON.parse(fs.readFileSync(meta, "utf-8")).phases.released, "the path has the new one");
 });

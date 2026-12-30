@@ -45,6 +45,7 @@ export interface LinkedItem<T> {
 export interface ThreadRecord {
   threadId: string;
   workspace: string;
+  stateDir: string;
   lever?: string;
   target?: string;
   outcome?: string;
@@ -680,6 +681,7 @@ export function readThreadsWithMeta(stateDirs: string | string[]): ReadThreadsRe
     result.push({
       threadId: t.threadId,
       workspace: t.ws,
+      stateDir: t.stateDir,
       ...(t.lever ? { lever: t.lever } : {}),
       ...(t.target ? { target: t.target } : {}),
       ...(latestConcl?.outcome ? { outcome: latestConcl.outcome } : {}),
@@ -742,6 +744,7 @@ export function findThread(threads: ThreadRecord[], query: string, unlinkedLocal
   return local.map((j) => ({
     threadId: `job:${j.name}`,
     workspace: wsLabel(j.stateDir),
+    stateDir: j.stateDir,
     ...(j.lever ? { lever: j.lever } : {}),
     startedAt: j.startedAt,
     endedAt: j.startedAt,

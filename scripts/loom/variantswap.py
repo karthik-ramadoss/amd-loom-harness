@@ -6,6 +6,7 @@ from pathlib import Path
 _WEIGHT_EXTS = (".gguf", ".safetensors", ".bin", ".irpa", ".hset")
 _SKIP_EXTS = (".md", ".txt", ".log", ".jsonl")
 _BLOCK = re.compile(r"^(kernel|command)\.def\b[^\n}]*?@([\w.$-]+)\s*[\[(<{][^\n}]*\n(?:(?:[ \t][^\n]*|//[^\n]*|(?:\} launch\(|\) \{)[^\n}]*|)\n)*?\}[ \t]*(?:\n|\Z)", re.M)
+_HELPER = re.compile(r"^func\.def inline @([\w.$-]+)\([^\n}]*\{[ \t]*\n(?:(?:[ \t][^\n]*|//[^\n]*|)\n)*?\}[ \t]*(?:\n|\Z)", re.M)
 _INNER_DEF = re.compile(r"^[ \t]+(?:\}[ \t]*)?(?:func|config|template|global(?:\.[\w-]+)*)\.def\b", re.M)
 _SKIP_LINE = re.compile(r"^[ \t]*kernel\.decl\b(?:(?!//|(?<![@.\w])[a-zA-Z_]\w*\.[a-zA-Z_]\w*)[^{};=\n])*(?://[^\n]*)?$")
 _UNSAFE = re.compile(r"prep|pack|inplace|vis|image", re.I)
@@ -79,10 +80,18 @@ def _prog_libs(pdir, card, prog):
     rd = lambda r: Path(_res(pdir, r, sub)).read_text(encoding="utf-8", errors="replace")
     return {relp(r): rd(r) for r in libs_raw if isinstance(r, str) and r.endswith(".loom")}
 
+def _names(libs):
+    return {n.rstrip(".-") for t in libs.values() for n in re.findall(r"@([\w.$-]+)", t)}
+
+def _drop_own_helpers(text, other):
+    """Without the inline functions the other package never names: only a kernel that itself changed can call them."""
+    return _HELPER.sub(lambda m: m[0] if m[1] in other or _INNER_DEF.search(m[0]) else "", text)
+
 def _check_strict(la, lb):
+    in_a, in_b = _names(la), _names(lb)
     why, hdr = [], lambda b: re.sub(r'"(?:\\.|[^"\\])*"|[ \t]*//[^\n]*', lambda m: m[0] if m[0][0] == '"' else "", b).split("{", 1)[0]
     for f in sorted(set(la) | set(lb)):
-        (na, ra), (nb, rb) = _split_loom(la.get(f, "")), _split_loom(lb.get(f, ""))
+        (na, ra), (nb, rb) = _split_loom(_drop_own_helpers(la.get(f, ""), in_b)), _split_loom(_drop_own_helpers(lb.get(f, ""), in_a))
         if ra != rb:
             why.append(f"{f}: other code")
         for k in sorted(k for k in set(na) | set(nb) if na.get(k) != nb.get(k)):

@@ -32,6 +32,18 @@ const FORBIDDEN = new Set([
   "numericgate.ts",
 ]);
 
+/** Every file that importing lite-api loads. A list instead of a number: a new one has to be added here on purpose. */
+const CLOSURE = [
+  "admission.ts", "autofeed.ts", "boundaryshapes.ts", "box.ts", "boxasync.ts", "boxhealth.ts", "buildenv.ts",
+  "calibrate.ts", "canary.ts", "closeddoors.ts", "conclint.ts", "conditions.ts", "config.ts", "determinism.ts",
+  "dialogs.ts", "envmerge.ts", "escapedbugs.ts", "events.ts", "exec.ts", "fleetrunner.ts", "git.ts", "gpu.ts",
+  "gpuhang.ts", "gpulock.ts", "gpumetrics.ts", "guards.ts", "host/agentscfg.ts", "jobs.ts", "kernels.ts",
+  "kernelscope.ts", "laneisolation.ts", "ledger.ts", "lint.ts", "lite-api.ts", "lockroot.ts", "measure.ts",
+  "memcap.ts", "microdiag.ts", "pause.ts", "platform.ts", "polling.ts", "precheck.ts", "proctag.ts", "profile.ts",
+  "promotion.ts", "protect.ts", "queue.ts", "rdna/config.ts", "rdna/events.ts", "recipe.ts", "rocprofgui.ts",
+  "runnerfair.ts", "siblings.ts", "stages.ts", "state.ts", "stats.ts", "warm.ts", "workqueue.ts",
+];
+
 test("lite-api exports expected core symbols and scripts", () => {
   assert.equal(lite.LITE_API_VERSION, 1);
   assert.ok(fs.existsSync(lite.BOX_WORKER_SCRIPT), "box-worker.py exists");
@@ -72,7 +84,7 @@ test("lite-api has ZERO transitive runtime imports of trial.ts, stack.ts, submit
 
   walk("lite-api.ts", ["lite-api.ts"]);
   assert.deepEqual(hits, [], `forbidden runtime imports reachable from lite-api.ts:\n${hits.join("\n")}`);
-  assert.ok(visited.size <= 50, `lite-api transitive runtime closure grew unexpectedly large (${visited.size} files)`);
+  assert.deepEqual([...visited].sort(), CLOSURE, "what lite-api loads has changed: every file here is loaded by all its users, so add one only on purpose");
 });
 
 test("package.json exposes ./lite-api pointing to ./lib/lite-api.ts", () => {

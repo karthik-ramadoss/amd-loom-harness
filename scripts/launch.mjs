@@ -159,6 +159,17 @@ usage:
                               and conditional certificates (lib/discover/limits.ts)
   loom-pi discover search MODEL TABLE CHANGES [--target 5,10,20] [--without ID]... [--max-nodes N] [--limits FILE] [--json]
                               backwards branch-and-bound search over changes, minimal sets, enablers, and missing.v1
+  loom-pi compare BASE CAND [CAND...] [--starts 6] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json]
+              | compare judge FILE [--allow-words-differ] [--json]
+                              the standard comparison of package folders (a base and one to three candidates) in one
+                              running server (lib/compare.ts): several server starts, each staging every arm, in a
+                              rotating order, through the variants API and running them in a palindrome; the verdict
+                              (faster, slower, no difference, per arm pair and primary metric) is the mean of the
+                              per-start differences with its 95% margin, no verdict under 4 starts. It stops, saying
+                              why, when the packages cannot be swapped in one server. The GPU lock is held for one
+                              start at a time; --budget-s covers everything; the result file (--out, default under the
+                              state directory) is written after every attempt and a second call with it goes on
+                              where it stopped; judge reads one
   loom-pi scout [--max N] [--query TERM]...
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
@@ -190,7 +201,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "compare"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1498,6 +1509,34 @@ export async function main(argv) {
       return void console.log(JSON.stringify(d, null, 2));
     }
     throw new Error("usage: loom-pi discover limits|search|assign|plan|lessons-check|draft-lesson ...");
+  }
+  if (opts.cmd === "compare") {
+    const C = await import("../lib/compare.ts");
+    const o = options(opts.rest, ["--starts", "--budget-s", "--focus", "--out"], ["--json", "--allow-words-differ"]);
+    const usage = "usage: loom-pi compare BASE CAND [CAND...] [--starts N] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json] | compare judge FILE [--allow-words-differ] [--json]";
+    const allowWordsDiffer = !!o["--allow-words-differ"];
+    if (o._[0] === "judge") {
+      if (o._.length !== 2) throw new Error(usage);
+      const j = C.judge(JSON.parse(fs.readFileSync(path.resolve(cwd, o._[1]), "utf-8")), { allowWordsDiffer });
+      return void console.log(o["--json"] ? JSON.stringify(j, null, 2) : C.formatJudged(j));
+    }
+    if (o._.length < 2) throw new Error(usage);
+    const { loadConfig } = await import("../lib/config.ts");
+    const { defaultRunner } = await import("../lib/exec.ts");
+    const { systemProbe } = await import("../lib/gpu.ts");
+    const cfg = loadConfig(findWorkspace(cwd));
+    const num = (k) => (o[k] ? Number(o[k].at(-1)) : undefined);
+    const file = path.resolve(cwd, o["--out"]?.at(-1) ?? path.join(cfg.stateDir, "compare", `compare-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}.json`));
+    const log = (line) => console.error(line);
+    const r = await C.runCompare(
+      { cfg, run: defaultRunner, probe: systemProbe(cfg, defaultRunner), sleep: (ms) => new Promise((res) => setTimeout(res, ms)), gpu: C.compareLock(cfg, { log }), log },
+      { base: path.resolve(cwd, o._[0]), candidates: o._.slice(1).map((p) => path.resolve(cwd, p)), file, starts: num("--starts"), budgetS: num("--budget-s"), focus: o["--focus"]?.at(-1), allowWordsDiffer },
+    );
+    const j = C.judge(r.file);
+    if (o["--json"]) console.log(JSON.stringify({ file, stopped: r.stopped, ...(r.detail ? { detail: r.detail } : {}), ...j }, null, 2));
+    else console.log(`${C.formatJudged(j)}\nresult file: ${file}${r.stopped === "done" ? "" : `\nstopped: ${r.stopped}: ${r.detail ?? ""}`}`);
+    process.exitCode = r.stopped === "done" || r.stopped === "budget" ? 0 : 1;
+    return;
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

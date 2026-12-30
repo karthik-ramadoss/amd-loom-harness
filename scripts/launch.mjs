@@ -161,6 +161,8 @@ usage:
   loom-pi discover limits MODEL TABLE [--target 5,10,20] [--limits FILE] [--json]
                               per-family gain at zero time and at hardware limits, required budgets, contradictions,
                               and conditional certificates (lib/discover/limits.ts)
+  loom-pi discover verify MODEL TABLE [--target 5,10,20] [--limits FILE] [--checker PATH] [--json]
+                              check each discover limits exclusion with the proved Lean check_cert (exit 0/1/3)
   loom-pi discover search MODEL TABLE CHANGES [--target 5,10,20] [--without ID]... [--max-nodes N] [--limits FILE] [--json]
                               backwards branch-and-bound search over changes, minimal sets, enablers, and missing.v1
   loom-pi scout [--max N] [--query TERM]...
@@ -1428,7 +1430,7 @@ export async function main(argv) {
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
   }
   if (opts.cmd === "discover") {
-    const o = options(opts.rest, ["--target", "--limits", "--without", "--max-nodes", "--lessons", "--anchor-ms", "--proposals", "--gpu-budget", "--offline-test", "--out", "--unit", "--model", "--table", "--source", "--measured-on", "--effect", "--budget", "--explore", "--seed", "--loss-rate", "--plan", "--actual-seconds"], ["--json", "--from-mandatory"]);
+    const o = options(opts.rest, ["--target", "--limits", "--checker", "--without", "--max-nodes", "--lessons", "--anchor-ms", "--proposals", "--gpu-budget", "--offline-test", "--out", "--unit", "--model", "--table", "--source", "--measured-on", "--effect", "--budget", "--explore", "--seed", "--loss-rate", "--plan", "--actual-seconds"], ["--json", "--from-mandatory"]);
     const [sub, a1, a2, a3] = o._;
     const crypto = await import("node:crypto");
     const { loadModel, loadTable } = await import("../lib/discover/model.ts");
@@ -1444,6 +1446,15 @@ export async function main(argv) {
       const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
       const rep = analyzeLimits(loadModel(mPath), loadTable(tPath), { targets, groupLimits, recordingPath: tPath, recordingSha256: sha256 });
       return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatLimitsReport(rep));
+    }
+    if (sub === "verify" && a1 && a2) {
+      const { verifyLimits, formatVerifyReport } = await import("../lib/discover/verify.ts");
+      const mPath = path.resolve(cwd, a1), tPath = path.resolve(cwd, a2);
+      const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
+      const checker = o["--checker"]?.[0] ? path.resolve(cwd, o["--checker"][0]) : undefined;
+      const rep = verifyLimits(loadModel(mPath), loadTable(tPath), { targets, groupLimits, checker, recordingPath: tPath, recordingSha256: sha256 });
+      console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatVerifyReport(rep));
+      return void (process.exitCode = rep.exitCode);
     }
     if (sub === "search" && a1 && a2 && a3) {
       const { loadChanges } = await import("../lib/discover/changes.ts");
@@ -1501,7 +1512,7 @@ export async function main(argv) {
       const d = draftLesson(loadChanges(path.resolve(cwd, a1)), a2, Number(a3), { unit: o["--unit"]?.[0], target: o["--effect"]?.[0], model, table, source: o["--source"]?.[0], measuredOn: o["--measured-on"]?.[0] });
       return void console.log(JSON.stringify(d, null, 2));
     }
-    throw new Error("usage: loom-pi discover limits|search|assign|plan|lessons-check|draft-lesson ...");
+    throw new Error("usage: loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson ...");
   }
   if (opts.cmd === "know") {
     const { loadConfig } = await import("../lib/config.ts");

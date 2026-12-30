@@ -210,6 +210,23 @@ class VariantSwapTests(unittest.TestCase):
                 else:
                     self.assertIsNotNone(err, f"{label} should be refused")
                     self.assertIn("other code", err.lower())
+        # An inline function that only one side has can only be called by a kernel that changed.
+        fn, k = "func.def inline @h2(%x: i32) -> (i32) {\n  a\n}\n", "kernel.def @x() {\n  k %s\n}\n"
+        old = {"f": k % "1", "g": "kernel.def @y() {\n  k\n}\n"}
+        for label, a, b, allow in [
+            ("new helper for a changed kernel", old, {**old, "f": fn + k % "@h2"}, True),
+            ("new helper in another file", old, {"f": k % "@h2", "g": old["g"] + fn}, True),
+            ("its body changes", {**old, "f": fn + k % "@h2"}, {**old, "f": fn.replace("  a", "  b") + k % "@h2"}, False),
+            ("the other side names it already", {**old, "g": "func.decl @h2(i32)\n" + old["g"]}, {"f": fn + k % "2", "g": "func.decl @h2(i32)\n" + old["g"]}, False),
+            ("not inline", old, {**old, "f": fn.replace("inline ", "") + k % "@h2"}, False),
+            ("public", old, {**old, "f": fn.replace("inline", "public") + k % "@h2"}, False),
+            ("a constant hidden behind it", old, {**old, "f": fn + "config.def @c = 1 : i32\n" + k % "@h2"}, False),
+            ("a constant hidden inside it", old, {**old, "f": fn.replace("  a", "  }\n  config.def @c = 1 : i32") + k % "@h2"}, False),
+        ]:
+            for x, y in ((a, b), (b, a)):
+                with self.subTest(label=label):
+                    err = self.vs._check_strict(x, y)
+                    self.assertIsNone(err, label) if allow else self.assertIn("other code", (err or "").lower(), label)
         # Comment containing '{' must not truncate command.def header comparison.
         cmd_a = "command.def @step( // {\n    %a: buffer, %b: buffer) {\n  return\n}\n"
         cmd_b = "command.def @step( // {\n    %b: buffer, %a: buffer) {\n  return\n}\n"

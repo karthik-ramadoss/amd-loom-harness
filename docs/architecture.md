@@ -751,8 +751,8 @@ the job may still be running on the box.
 soon as the outcome is known: 0 ready, 3 loading failed, 4 process gone, 5 timeout. For scripts that start a server.
 
 `measure.swap` (default false; lib/warm.ts, scripts/loom/variantswap.py): the perf and confirm stages compare both versions
-inside one running server, when nothing but bodies of `kernel.def` and `command.def` differs. Anything else, and prefill
-measurements, go the normal way with the reason in the stage's detail. A failed switch makes the trial unmeasured. The
+inside one running server, when nothing but bodies of `kernel.def` and `command.def` differs, and inline functions that only
+one version has and the other never names (helpers of a changed kernel). Anything else, and prefill measurements, go the normal way with the reason in the stage's detail. A failed switch makes the trial unmeasured. The
 server swaps on its first device only.
 
 `rdnaAdmission` ({mode: "off" | "shadow"}; default off; lib/rdna/): in shadow mode the harness records per run who held
@@ -768,8 +768,8 @@ they contain with job_start's `pkg` and `parts`.
 and discover's lessons of all folders under `roots`, read only. A card is one idea with its state per GPU: never measured, this
 version lost, contradictory, lost here (three different versions in the server, conditions written down), at the hardware's
 limit, won here. Only "lost here" and "at the limit" count as closed, and a change in what was held fixed opens them again. It
-is a search, not a memory to rely on: of 33 ideas known to have come up twice it finds 15. Nothing is shown to an agent unless
-it asks.
+is a search, not a memory to rely on: of 33 ideas known to have come up twice it finds 16. With `--kernel` and a kernel's own
+name, the records titled with it come first. Nothing is shown to an agent unless it asks.
 
 `node tools/rdna-launch-check.mjs FILE.loom` (lib/rdna/launch.ts): checks each launch of a `check.case` against what the
 kernel assumes about its sizes and buffers, with the compiler and without a GPU.
@@ -785,6 +785,21 @@ files, the package's identity and the conclusion (`threadId`), with how it was f
 name, or only a guess from the words or because nothing else was open). `loom-pi thread ID` shows the whole way from any point
 of it, `--gaps` what is missing. Older records are tied together when read, each link with its certainty, and never
 rewritten. The commit is the folder's HEAD, with `dirty` when there were changes on top. An error in it never stops a job.
+
+`loom-pi decisions [ID]` (lib/decisions.ts, lib/session-usage.ts): per thread which ideas were open, the reason in the note
+("not said" if there is none), what knowledge was looked at before, and what it cost: GPU seconds, waiting, wall time, turns
+and tokens from the sessions of pi, Claude Code and agy. Read only, and no text of prompts or answers, only counts. Turns
+that belong to no thread are named as such, never spread. Money only for models in `config/claude-prices.json` or pi's
+models.json (a zero cache price for a Claude model counts as none); other models show their tokens. `tools/cost-week.py` uses
+the same prices.
+
+`loom-pi replay run|check|freeze` (lib/replay-cases.ts, lib/replay-dates.ts): offline, clock-free, deterministic replay of
+frozen past situations (`loom.replay.case.v1`) for `know find`, `discover assign` and `discover plan`. Each case embeds its
+snapshot inline and records what actually followed (`actual`) and whether `expect` comes from reality (`what-happened`) or the
+tool's own prior answer (`tool-answer`, counted separately). Checking refuses incomplete snapshots, external file paths, rows
+without `ts`, and any date anywhere in the snapshot text later than `frozenAt` unless named in `allowLater`. Freezing filters
+out late/undated rows and late lessons, prints the drop counts, flags undated files (`undated`), and redacts secrets; private
+cases live outside the repo (for example `~/.local/state/<project>/replay-cases/`).
 
 Forecasts (lib/forecast.ts): an idea's `expectedGainPct`, or a range with `expectedGainRange`, plus what it rests on (`basis`:
 kernel_test, model, roofline, reference, guess). The result is added at the conclusion; `loom-pi forecasts` says per basis how

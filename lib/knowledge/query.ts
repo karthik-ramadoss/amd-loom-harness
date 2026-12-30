@@ -24,11 +24,17 @@ function stateForGpu(c: Card, qGpu?: string): Pick<FindHit, "state" | "isOpen" |
   return { state: "unmeasured", isOpen: true, stateGpu: qGpu, otherGpuNote: others.join(","), crossGpu: true, reopenNow: `not measured on ${qGpu}` };
 }
 
+/** A kernel's own name (`attn_core_v2`), not a part like "moe": that is a word many records share. */
+const kernelName = (k?: string) => { const n = (k ?? "").trim().replace(/^@/, "").toLowerCase(); return n.includes("_") ? n : ""; };
+/** The record is about this very kernel: its title is the name, or holds it as a whole word. */
+const isAbout = (o: Observation, kernel: string) => o.lever.toLowerCase().split(/[^a-z0-9_.$-]+/).includes(kernel);
+
 export function findCards(cards: Card[], q: FindQuery): FindHit[] {
   const limit = Math.min(6, Math.max(1, q.limit ?? 6));
   const qf = extractFeatures({ lever: q.text, text: q.text, gpu: q.gpu, format: q.format, kernel: q.kernel });
   const qGpu = q.gpu ? (normGpu(q.gpu) ?? q.gpu.toLowerCase()) : qf.gpu;
   const qTokens = new Set(qf.tokens), qConcerns = new Set(qf.concerns);
+  const kernel = kernelName(q.kernel);
   const filterOnly = !q.text.trim() && Boolean(q.kernel || q.gpu || q.format);
   const N = Math.max(1, cards.length), chDf = new Map<string, number>(), tokDf = new Map<string, number>();
   for (const c of cards) {
@@ -42,6 +48,8 @@ export function findCards(cards: Card[], q: FindQuery): FindHit[] {
     let stemScore = 0;
     for (const qs of qf.stems) if (c.stems.some((cs) => stemsMatch(qs, cs))) stemScore += 6;
     stemScore = Math.min(9, stemScore);
+    // Asked for by name: its own record comes first, also when the name is too short or too special to have a stem.
+    if (kernel && c.observations.some((o) => isAbout(o, kernel))) stemScore += 12;
 
     const samePrimary = qf.kernelKind !== "other" && c.kernelKind !== "other" && qf.kernelKind === c.kernelKind;
     const sameKind = samePrimary || (c.kernelKind !== "other" && qf.kernelKinds.includes(c.kernelKind));
@@ -67,6 +75,7 @@ export function findCards(cards: Card[], q: FindQuery): FindHit[] {
     for (const o of c.observations) {
       let s = (qGpu && o.features.gpu === qGpu ? 2 : 0) + (qf.formats.some((f) => o.features.formats.includes(f)) ? 1.5 : 0) + (o.outcome !== "open" ? 0.3 : 0);
       for (const qs of qf.stems) if (o.features.stems.some((os) => stemsMatch(qs, os))) s += 3;
+      if (kernel && isAbout(o, kernel)) s += 12;
       for (const ch of qf.primaryChanges) if (o.features.primaryChanges.includes(ch)) s += 1.5;
       for (const t of qTokens) if (o.features.tokens.some((ot) => ot === t || (t.length >= 4 && ot.length >= 4 && (ot.startsWith(t) || t.startsWith(ot))))) s += idf(tokDf, t) * 0.4;
       if (s >= bestS) { bestS = s; bestObs = o; }

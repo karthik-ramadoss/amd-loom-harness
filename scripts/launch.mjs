@@ -99,6 +99,8 @@ usage:
                               lanes again with --continue; install prints the systemd commands (runs nothing)
   loom-pi queue [add TITLE [--detail TEXT] [--goal TEXT] [--metric M --target T] [--constraints TEXT] [--bound TEXT] [--at N] | move ID N | drop ID | reopen ID]
                               the work queue the agent follows, in order (no arguments: list it)
+  loom-pi row [add FILE | list | move NAME POSITION | drop NAME | pause [REASON] | resume | run [--once]]
+                              ordered row of reviewed jobs; nothing starts unless row run is invoked
   loom-pi events [--wait] [--from N] [--type T]... [--timeout MIN] [--json]
                               what happened (questions, stalls, kept changes, ...); --wait sleeps until the next one
   loom-pi status [--watch [SECONDS]]
@@ -212,7 +214,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "compare", "know"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "row", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "compare", "know"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -799,6 +801,28 @@ async function doQueue(opts, cwd) {
   console.log(list.length ? list.join("\n") : "the queue is empty");
 }
 
+async function doRow(opts, cwd) {
+  const { loadConfig } = await import("../lib/config.ts");
+  const row = await import("../lib/row.ts");
+  const cfg = loadConfig(findWorkspace(cwd)), o = options(opts.rest, [], ["--once"]), [sub, ...args] = o._;
+  if (sub === "add") {
+    if (!args[0]) throw new Error("usage: loom-pi row add FILE");
+    console.log(`added ${row.addRowJob(cfg.stateDir, row.loadJobFile(path.resolve(cwd, args[0]))).name}`);
+  } else if (sub === "move") {
+    const pos = Number(args[1]);
+    if (!args[0] || !Number.isInteger(pos) || pos < 1) throw new Error("usage: loom-pi row move NAME POSITION");
+    row.moveRowJob(cfg.stateDir, args[0], pos - 1);
+  } else if (sub === "drop") row.dropRowJob(cfg.stateDir, args[0] ?? "");
+  else if (sub === "pause") row.pauseRow(cfg.stateDir, args.join(" ") || undefined);
+  else if (sub === "resume") row.resumeRow(cfg.stateDir);
+  else if (sub === "run") {
+    const r = await row.runRow(cfg, { once: !!o["--once"], out: (s) => process.stdout.write(s) });
+    if (r.last.action === "faulted" || (r.last.action === "paused" && row.readRow(cfg.stateDir).pauseFault)) process.exitCode = 2;
+  } else if (sub && sub !== "list") throw new Error("usage: loom-pi row [add FILE | list | move NAME POSITION | drop NAME | pause [REASON] | resume | run [--once]]");
+  const lines = row.formatRow(row.readRow(cfg.stateDir));
+  console.log(lines.length ? lines.join("\n") : "the row is empty");
+}
+
 async function doEvents(opts, cwd) {
   const { loadConfig } = await import("../lib/config.ts");
   const ev = await import("../lib/events.ts");
@@ -1100,6 +1124,7 @@ export async function main(argv) {
   if (opts.cmd === "tell") return doTell(opts, cwd);
   if (opts.cmd === "pane") return doPane(opts, cwd);
   if (opts.cmd === "queue") return doQueue(opts, cwd);
+  if (opts.cmd === "row") return doRow(opts, cwd);
   if (opts.cmd === "events") return doEvents(opts, cwd);
   if (opts.cmd === "release") return doRelease(opts, cwd);
   if (opts.cmd === "pause" || opts.cmd === "resume") return doPauseResume(opts, cwd);

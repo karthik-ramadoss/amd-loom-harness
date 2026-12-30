@@ -710,3 +710,15 @@ test("a box's own ssh options win over the defaults, in every way of writing the
   assert.match(opts([]), /ControlMaster=no/);
   for (const own of [["-o", "ControlMaster=auto"], ["-oControlMaster=auto"], ["-o", "ControlMaster auto"], ["-o", "controlmaster = auto"]]) assert.doesNotMatch(opts(own), /ControlMaster=no/, own.join(" "));
 });
+
+test("the job's meta file is replaced in one step: a reader never sees half of it", async (t) => {
+  const env = fakeBoxEnv(t, { jobS: 30 });
+  const meta = path.join(env.ws, "bench.meta"), before = JSON.stringify({ name: "bench", pid: 1, startedAt: new Date().toISOString() });
+  fs.writeFileSync(meta, before);
+  const fd = fs.openSync(meta, "r"); // a reader that has the file open while the run writes its phases
+  t.after(() => fs.closeSync(fd));
+  const r = await runBoxStep(env.cfg, "worker1", env.req("t-meta", { jobMeta: meta }), { spawn: env.spawn, sleep: env.sleep, test: false });
+  assert.equal(r.rc, 0, r.log);
+  assert.equal(fs.readFileSync(fd, "utf-8"), before, "the open file is the old one, whole");
+  assert.ok(JSON.parse(fs.readFileSync(meta, "utf-8")).phases.released, "the path has the new one");
+});

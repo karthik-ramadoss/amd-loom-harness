@@ -12,6 +12,13 @@ server gives the same text alone and concurrently. FAKE_SERVE_MODE injects the f
                       (what the Inkling champion did on the Windows lab machine)
   failed-registration /v1/status reports the model's registration failed (the server keeps running: the qwen35 t68
                       audit's start_srv leaked such servers)
+  slow-ready          /v1/status returns "preparing" for FAKE_SERVE_AFTER polls (default 3), then "ready"
+  fail-after          /v1/status returns "preparing" for FAKE_SERVE_AFTER polls (default 1), then "failed" with error
+  empty-models        /v1/models returns data: [] (and /v1/status data: [] if FAKE_SERVE_EMPTY_STATUS=1)
+  cut-answer          the first /v1/status answer breaks off in the middle, then "ready"
+  unknown-state       /v1/status returns registration "warming" (forever, or for FAKE_SERVE_AFTER polls then "ready")
+  counter-failed      /v1/status is "ready" with a counters.failed field (must not look like a failure)
+  exit-immediately    logs a fatal line and exits 1 without serving
 """
 import hashlib
 import json
@@ -24,7 +31,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 listen = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--listen="))
 host, port = listen.rsplit(":", 1)
 mode = os.environ.get("FAKE_SERVE_MODE", "ok")
+after = int(os.environ.get("FAKE_SERVE_AFTER", "3" if mode == "slow-ready" else ("1" if mode == "fail-after" else "0")))
+if mode == "exit-immediately":
+    print("fatal: device init aborted", flush=True)
+    sys.exit(1)
 active = 0
+status_polls = 0
 overlapped = set()
 lock = threading.Lock()
 
@@ -34,14 +46,48 @@ def words(prompt, n):
     return [f"w{h[i % 60:i % 60 + 4]}" for i in range(n)]
 
 
+def status_state(poll_n):
+    if mode == "failed-registration":
+        return "failed", {"code": 12, "message": "view.load failed"}
+    if mode == "slow-ready":
+        return ("ready", None) if poll_n > after else ("preparing", None)
+    if mode == "fail-after":
+        if poll_n > after:
+            print("compile error: out of registers", flush=True)
+            return "failed", {"code": 12, "message": "view.load failed"}
+        return "preparing", None
+    if mode == "unknown-state":
+        return ("ready", None) if (after > 0 and poll_n > after) else ("warming", None)
+    return "ready", None
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
     def do_GET(self):
-        body = json.dumps({"status": "failed" if mode == "failed-registration" else "ready"}).encode()
+        global status_polls
+        if self.path == "/v1/models":
+            with lock:
+                n = status_polls
+            st, _ = status_state(max(n, 1))
+            data = [] if (mode == "empty-models" or st != "ready") else [{"id": "fake-model"}]
+            body = json.dumps({"object": "list", "data": data}).encode()
+        else:
+            with lock:
+                status_polls += 1
+                n = status_polls
+            st, err = status_state(n)
+            entry = {"id": "fake-model", "loom": {"registration": st, **({"error": err} if err else {})}}
+            data = [] if (mode == "empty-models" and os.environ.get("FAKE_SERVE_EMPTY_STATUS") == "1") else [entry]
+            payload = {"object": "list", "status": st, "data": data}
+            if mode == "counter-failed":
+                payload["counters"] = {"failed": 5, "requests_failed": 2}
+            body = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if mode == "cut-answer" and status_polls == 1 and self.path != "/v1/models":
+            self.send_header("Content-Length", str(len(body) + 100))
         self.end_headers()
         self.wfile.write(body)
 

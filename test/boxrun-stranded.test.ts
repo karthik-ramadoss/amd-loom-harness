@@ -470,7 +470,10 @@ test("(d1) runner killed mid-job: second job never starts while first still runs
 
   const c1 = spawnChild(process.execPath, ["--disable-warning=ExperimentalWarning", `${ROOT}/scripts/box-run.mjs`, ws, "worker1", req1], { env: { ...process.env, LOOM_DISTRO_TEST: "1" }, stdio: "pipe" });
   const c1Exit = new Promise<void>((res) => c1.on("exit", () => res()));
-  for (let i = 0; i < 300 && !(fs.existsSync(path.join(jobsDir, "t-kill.started")) && gpuStatus(sd, "worker1").holders[0]?.detached); i++) await new Promise((r) => setTimeout(r, 20));
+  // The runner says "started" only after it has set the lock's final limit; killed earlier, the lock still has the start's longer one.
+  let c1Out = "";
+  await new Promise<void>((res) => { c1.stdout.on("data", (d) => { if (/started t-kill on worker1/.test((c1Out += d))) res(); }); c1.on("exit", () => res()); });
+  assert.match(c1Out, /started t-kill on worker1/);
   assert.ok(fs.existsSync(path.join(jobsDir, "t-kill.started")));
 
   // Kill runner 1 while t-kill still runs on the fake box.

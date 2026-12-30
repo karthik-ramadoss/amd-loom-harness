@@ -129,3 +129,67 @@ test("cost-week reads config/claude-prices.json: 1h cache writes, exact match, h
   assert.equal(j.claude["model claude-opus-4-9"].c, 0);
   assert.deepEqual(j.claude_unpriced, { "claude-opus-4-9": 15_500 });
 });
+
+test("cost-week falls back to config/claude-prices.json for pi Claude models with zero cache price in models.json", () => {
+  const root = tmp("cw-");
+  const ws = path.join(root, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const models = path.join(root, "models.json");
+  fs.writeFileSync(
+    models,
+    JSON.stringify({
+      providers: {
+        "gw-anth": {
+          models: [
+            { id: "Claude-Opus-5.6", cost: { input: 4, cacheRead: 0, cacheWrite: 0, output: 20 } },
+            { id: "Claude-Opus-9.9", cost: { input: 4, cacheRead: 0, cacheWrite: 0, output: 20 } },
+          ],
+        },
+      },
+    }),
+  );
+  const file = path.join(root, "sessions", "pi-claude.jsonl");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lines = [
+    { type: "session", id: "s1", timestamp: "2026-12-03T00:00:00Z", cwd: ws },
+    {
+      type: "message",
+      timestamp: "2026-12-03T00:01:00Z",
+      message: {
+        role: "assistant",
+        provider: "gw-anth",
+        model: "Claude-Opus-5.6",
+        responseId: "r1",
+        durationMs: 1000,
+        content: [],
+        usage: { input: 100, cacheRead: 1_000_000, cacheWrite: 10_000, cacheWrite1h: 0, output: 1000, cost: { total: 0.02 } },
+      },
+    },
+    {
+      type: "message",
+      timestamp: "2026-12-03T00:02:00Z",
+      message: {
+        role: "assistant",
+        provider: "gw-anth",
+        model: "Claude-Opus-9.9",
+        responseId: "r2",
+        durationMs: 1000,
+        content: [],
+        usage: { input: 100, cacheRead: 500_000, cacheWrite: 0, output: 500, cost: { total: 0.01 } },
+      },
+    },
+  ];
+  fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n" + " ".repeat(2000));
+  const run = (extra: string[]) =>
+    spawnSync("python3", ["-I", SCRIPT, "--since", "2026-12-02", "--until", "2026-12-04", "--root", path.join(root, "sessions"), "--models", models, "--claude-root", path.join(root, "claude"), ...extra], { encoding: "utf-8" });
+  const rText = run([]);
+  assert.equal(rText.status, 0, rText.stderr);
+  assert.match(rText.stdout, /priced from config\/claude-prices\.json.*gw-anth\/Claude-Opus-5\.6/);
+  assert.match(rText.stdout, /no price for.*gw-anth\/Claude-Opus-9\.9/);
+  const j = JSON.parse(run(["--json"]).stdout);
+  const expOpus56 = (100 * 4 + 1_000_000 * 0.2 + 10_000 * 5 + 1000 * 20) / 1e6;
+  assert.ok(Math.abs(j.model["gw-anth/Claude-Opus-5.6"].c - expOpus56) < 1e-9);
+  assert.equal(j.model["gw-anth/Claude-Opus-9.9"].c, 0, "unlisted Claude model with zero cache price stays unpriced");
+  assert.deepEqual(j.claude_priced_pi, { "gw-anth/Claude-Opus-5.6": 1 });
+  assert.deepEqual(j.unpriced, { "gw-anth/Claude-Opus-9.9": 1 });
+});

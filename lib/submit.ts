@@ -115,10 +115,10 @@ export async function submitTrial(d: SubmitDeps, input: TryInput): Promise<Submi
     }
   }
   const frozen = await freeze(d, input, hash, Date.now, flight.map((i) => i.frozen));
-  const threadId = guardThread(d.cfg.stateDir, () =>
+  const th = guardThread(d.cfg.stateDir, () =>
     prepareSubmitThread({ stateDir: d.cfg.stateDir, entries: d.ledger.read(), lever: input.lever, idea: input.idea, threadId: input.threadId, now: new Date((d.now ?? Date.now)()) }),
   );
-  enqueue(d.cfg.stateDir, { frozen, input: threadId ? { ...input, threadId } : input });
+  enqueue(d.cfg.stateDir, { frozen, input: th ? { ...input, threadId: th.threadId, threadBy: th.threadBy } : input });
   d.startRunner();
   const ahead = flight.length;
   const typical = typicalTrialMinutes(d.ledger);
@@ -216,10 +216,10 @@ export async function submitRecipe(d: SubmitRecipeDeps, input: TryInput & { reci
     const head = await d.git.parent(full);
     frozen = { trial, hash, commit: full, ...(head ? { head } : {}), env: input.env ?? {}, ...(input.envDiff ? { envDiff: input.envDiff } : {}), submittedAt: new Date((d.now ?? Date.now)()).toISOString(), ...(st.champion ? { base: { label: st.champion.label, commit: st.champion.commit } } : {}) };
   } else frozen = await freeze(d, input, hash, d.now ?? Date.now);
-  const threadId = guardThread(d.cfg.stateDir, () =>
+  const th = guardThread(d.cfg.stateDir, () =>
     prepareSubmitThread({ stateDir: d.cfg.stateDir, entries: d.ledger.read(), lever: input.lever, idea: input.idea, threadId: input.threadId, now: new Date((d.now ?? Date.now)()) }),
   );
-  enqueue(d.cfg.stateDir, { frozen, input: threadId ? { ...input, threadId } : input });
+  enqueue(d.cfg.stateDir, { frozen, input: th ? { ...input, threadId: th.threadId, threadBy: th.threadBy } : input });
   d.startRunner();
   const prior = d.cfg.closedDoors.enabled ? formatPriorAttempts(findPriorAttempts(d.cfg, { lever: input.lever, knobs: frozen.envDiff?.set, text: `${input.lever} ${input.family ?? ""} ${input.hypothesis ?? ""}` })) : "";
   const ahead = mine.length;

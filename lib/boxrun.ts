@@ -18,7 +18,7 @@
  */
 
 import type { BoxConfig } from "./config.ts";
-import type { ThreadIdentity } from "./thread.ts";
+import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 export interface BoxRunRequest {
   tag: string;
@@ -51,8 +51,12 @@ export interface BoxRunRequest {
   screen?: { cmd: string; timeoutS?: number };
   /** Thread tracking (T1): carried from job_start into box-runs.jsonl (and mirrored to trackStateDir if set). */
   threadId?: string;
+  /** How `threadId` was resolved at write time (used by readers to derive certainty). */
+  threadBy?: ThreadBy;
   jobName?: string;
+  /** git HEAD of the workspace folder at job start (does not cover uncommitted changes; see `dirty`). */
   commit?: string;
+  dirty?: boolean;
   identity?: ThreadIdentity;
   trackStateDir?: string;
 }

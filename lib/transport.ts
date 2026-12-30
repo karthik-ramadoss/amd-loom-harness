@@ -11,7 +11,7 @@
  * A transport never decides what a result means; lib/submitclass.ts classifies the StepResult.
  */
 
-import type { ThreadIdentity } from "./thread.ts";
+import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 export type TransportName = "safeRun" | "boxjob" | "local" | "cli";
 
@@ -41,7 +41,10 @@ export interface StepRequest {
   changed?: string[];
   /** Thread tracking (T1): carried into box-runs.jsonl when set. */
   threadId?: string;
+  threadBy?: ThreadBy;
+  /** git HEAD of the workspace folder or arm commit (does not cover uncommitted changes; see `dirty`). */
   commit?: string;
+  dirty?: boolean;
   identity?: ThreadIdentity;
 }
 

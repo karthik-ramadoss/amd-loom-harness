@@ -105,6 +105,7 @@ export function verdictRecord(item: QueueItem, o: SubmitOutcome, ts: string) {
     lever: item.input.lever,
     ...(item.input.family ? { family: item.input.family } : {}),
     ...(item.input.threadId ? { threadId: item.input.threadId } : {}),
+    ...(item.input.threadBy ? { threadBy: item.input.threadBy } : {}),
     recipe: o.recipe,
     status: o.status,
     ...(o.cls ? { class: o.cls } : {}),
@@ -142,11 +143,13 @@ export async function conclude(d: ConcludeDeps, item: QueueItem, o: SubmitOutcom
             : `${UNMEASURED}: ${o.why}`;
   const [box, device] = o.measuredOn.split(":");
   const threadId = input.threadId;
+  const threadBy = input.threadBy;
   const verdictPath = path.join(o.resultDir, "verdict.json");
   const row = ledger.append({
     kind: "variant",
     label: trial,
     ...(threadId ? { threadId } : {}),
+    ...(threadBy ? { threadBy } : {}),
     ...(o.commit ? { commit: o.commit } : {}),
     env: o.env ?? frozen.env,
     ...(frozen.envDiff ? { envDiff: frozen.envDiff } : {}),
@@ -180,6 +183,7 @@ export async function conclude(d: ConcludeDeps, item: QueueItem, o: SubmitOutcom
       reason: o.why,
       evidence: `${trial} ${row.id}`,
       ...(threadId ? { threadId } : {}),
+      ...(threadBy ? { threadBy } : {}),
       ...(o.commit ? { commit: o.commit } : {}),
       results: [verdictPath],
       ...(forecastOutcome ? { forecastOutcome } : {}),

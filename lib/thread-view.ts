@@ -19,6 +19,7 @@ import {
 import { Ledger, rowIdeas, type LedgerEntry } from "./ledger.ts";
 import { readRdnaEvents, type RdnaConcludedEvent, type RdnaProposedEvent } from "./rdna/events.ts";
 import {
+  certaintyForThreadBy,
   extractFilePaths,
   fileRefMatches,
   isInfraJob,
@@ -57,6 +58,8 @@ export interface ThreadRecord {
   jobs: Array<LinkedItem<JobMetaRecord>>;
   boxRuns: Array<LinkedItem<BoxRunRow>>;
   commits: string[];
+  /** True if any recorded commit on this thread had uncommitted tracked changes (`dirty: true`). */
+  commitDirty?: boolean;
   identities: ThreadIdentity[];
   results: string[];
   forecast?: ForecastSpec;
@@ -253,7 +256,7 @@ export function readThreadsWithMeta(stateDirs: string | string[]): ReadThreadsRe
     for (const e of w.entries) {
       if (e.threadId) {
         const t = ensure(e.threadId, w.stateDir, w.ws);
-        const link: ThreadLink = { how: "threadId", certainty: "exact" };
+        const link: ThreadLink = { how: e.threadBy ?? "threadId", certainty: certaintyForThreadBy(e.threadBy) };
         if (e.kind === "note" && e.noteKind === "idea") t.ideas.push({ item: e, workspace: w.ws, link });
         else if (e.kind === "lever" && e.outcome && e.outcome !== "open") {
           t.conclusions.push({ item: e, workspace: w.ws, link });
@@ -270,7 +273,7 @@ export function readThreadsWithMeta(stateDirs: string | string[]): ReadThreadsRe
     for (const j of w.jobs) {
       if (j.threadId) {
         const t = ensure(j.threadId, w.stateDir, w.ws);
-        t.jobs.push({ item: j, workspace: w.ws, link: { how: "threadId", certainty: "exact" } });
+        t.jobs.push({ item: j, workspace: w.ws, link: { how: j.threadBy ?? "threadId", certainty: certaintyForThreadBy(j.threadBy) } });
         if (!t.lever && j.lever) t.lever = j.lever;
         absorbTime(t, j.startedAt);
       } else {
@@ -280,7 +283,7 @@ export function readThreadsWithMeta(stateDirs: string | string[]): ReadThreadsRe
     for (const { row } of w.boxRuns) {
       if (row.threadId) {
         const t = ensure(row.threadId, w.stateDir, w.ws);
-        t.boxRuns.push({ item: row, workspace: w.ws, link: { how: "threadId", certainty: "exact" } });
+        t.boxRuns.push({ item: row, workspace: w.ws, link: { how: row.threadBy ?? "threadId", certainty: certaintyForThreadBy(row.threadBy) } });
         if (!t.lever && row.lever) t.lever = row.lever;
         absorbTime(t, row.phases.acquired ?? row.ts);
       } else {
@@ -669,6 +672,11 @@ export function readThreadsWithMeta(stateDirs: string | string[]): ReadThreadsRe
     if (!commits.length) missing.push("commit");
     if (!identities.length) missing.push("identity");
 
+    const commitDirty =
+      [...t.ideas, ...t.notes, ...t.variants, ...t.conclusions].some((x) => x.item.dirty) ||
+      t.jobs.some((x) => x.item.dirty) ||
+      t.boxRuns.some((x) => x.item.dirty);
+
     result.push({
       threadId: t.threadId,
       workspace: t.ws,
@@ -685,6 +693,7 @@ export function readThreadsWithMeta(stateDirs: string | string[]): ReadThreadsRe
       jobs: t.jobs,
       boxRuns: t.boxRuns,
       commits,
+      ...(commitDirty ? { commitDirty: true } : {}),
       identities,
       results,
       ...(forecast ? { forecast } : {}),
@@ -811,7 +820,7 @@ export function formatThread(t: ThreadRecord): string {
   ].filter(Boolean).join(" | ");
   const lines = [head];
   if (t.startedAt || t.endedAt) lines.push(`  time: ${t.startedAt ?? "?"} -> ${t.endedAt ?? "?"}`);
-  if (t.commits.length) lines.push(`  commit: ${t.commits.map((c) => c.slice(0, 12)).join(", ")}`);
+  if (t.commits.length) lines.push(`  commit: ${t.commits.map((c) => c.slice(0, 12)).join(", ")}${t.commitDirty ? " (dirty)" : ""}`);
   if (t.identities.length) {
     lines.push(`  identity: ${t.identities.map((id) => `${id.status} pkg=${id.pkg ?? "-"} sha=${(id.key ?? id.artifactSha256 ?? "none").slice(0, 12)}`).join("; ")}`);
   }

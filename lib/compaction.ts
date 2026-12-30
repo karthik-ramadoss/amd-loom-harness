@@ -18,7 +18,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { capVerdict, formatEnvDiff, type Ledger, type LedgerEntry, type NoteKind, type Outcome } from "./ledger.ts";
 import type { ForecastBasis, ForecastOutcome, ForecastSpec } from "./forecast.ts";
-import type { ThreadIdentity } from "./thread.ts";
+import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 export interface Policy {
   enabled: boolean;
@@ -225,7 +225,9 @@ export interface NoteParams {
   /** Thread & forecast fields (T1 & T2, optional; populated automatically when omitted). */
   id?: string;
   threadId?: string;
+  threadBy?: ThreadBy;
   commit?: string;
+  dirty?: boolean;
   runs?: string[];
   results?: string[];
   identity?: ThreadIdentity;
@@ -241,7 +243,7 @@ const leverFields = (p: NoteParams) =>
   Object.fromEntries(Object.entries({ family: p.family, sourceClass: p.sourceClass, roofPct: p.roofPct, mechanism: p.mechanism, stage: p.stage, gainPct: p.gainPct }).filter(([, v]) => v !== undefined));
 
 const threadFields = (p: NoteParams) =>
-  Object.fromEntries(Object.entries({ id: p.id, threadId: p.threadId, commit: p.commit, runs: p.runs, results: p.results, identity: p.identity, forecast: p.forecast, forecastOutcome: p.forecastOutcome }).filter(([, v]) => v !== undefined));
+  Object.fromEntries(Object.entries({ id: p.id, threadId: p.threadId, threadBy: p.threadBy, commit: p.commit, dirty: p.dirty, runs: p.runs, results: p.results, identity: p.identity, forecast: p.forecast, forecastOutcome: p.forecastOutcome }).filter(([, v]) => v !== undefined));
 
 const MAX_NOTE = 1200;
 const MAX_HANDOFF = 3000;

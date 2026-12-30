@@ -16,7 +16,7 @@ import { reapRemoteTagsForJob } from "./box.ts";
 import { DEFAULT_MEMORY_MAX, scopedShellLine } from "./memcap.ts";
 import { REAP_SH, TAG_VAR, killTagged, newTag, tagValue } from "./proctag.ts";
 import { tailText } from "./exec.ts";
-import type { ThreadIdentity } from "./thread.ts";
+import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 export interface JobMeta {
   name: string;
@@ -36,10 +36,15 @@ export interface JobMeta {
   parts?: string[];
   /** Thread tracking (T1): shared across note, job, box run, results, commit, identity, and conclusion. */
   threadId?: string;
+  /** How `threadId` was resolved at write time (used by readers to derive certainty; guesses never look exact). */
+  threadBy?: ThreadBy;
   lever?: string;
   stage?: string;
   results?: string[];
+  /** git HEAD of the workspace folder at job start (does not cover uncommitted changes; see `dirty`). */
   commit?: string;
+  /** Set to true when tracked working-tree files differed from `commit` (omitted when clean or unchecked). */
+  dirty?: boolean;
   identity?: ThreadIdentity;
 }
 
@@ -122,7 +127,7 @@ export class JobStore {
 
   private f = (name: string, ext: string) => path.join(this.dir, `${safe(name)}.${ext}`);
 
-  start(opts: { name: string; cmd: string; cwd: string; env?: Record<string, string>; memMaxGiB?: number; memoryMax?: number | string | false; systemdRun?: boolean; gpu?: boolean; scratchDir?: string; pkg?: string; parts?: string[]; threadId?: string; lever?: string; stage?: string; results?: string[]; commit?: string; identity?: ThreadIdentity }): JobMeta {
+  start(opts: { name: string; cmd: string; cwd: string; env?: Record<string, string>; memMaxGiB?: number; memoryMax?: number | string | false; systemdRun?: boolean; gpu?: boolean; scratchDir?: string; pkg?: string; parts?: string[]; threadId?: string; threadBy?: ThreadBy; lever?: string; stage?: string; results?: string[]; commit?: string; dirty?: boolean; identity?: ThreadIdentity }): JobMeta {
     const { name } = opts;
     const existing = this.status(name);
     if (existing && existing.state === "running") throw new Error(`job ${name} is already running (pid ${existing.pid})`);
@@ -171,10 +176,12 @@ export class JobStore {
       ...(opts.pkg ? { pkg: opts.pkg } : {}),
       ...(opts.parts ? { parts: opts.parts } : {}),
       ...(opts.threadId ? { threadId: opts.threadId } : {}),
+      ...(opts.threadBy ? { threadBy: opts.threadBy } : {}),
       ...(opts.lever ? { lever: opts.lever } : {}),
       ...(opts.stage ? { stage: opts.stage } : {}),
       ...(opts.results?.length ? { results: opts.results } : {}),
       ...(opts.commit ? { commit: opts.commit } : {}),
+      ...(opts.dirty ? { dirty: true } : {}),
       ...(opts.identity ? { identity: opts.identity } : {}),
       tag,
     };

@@ -89,7 +89,7 @@ export async function runSubmission(d: SubmitRunDeps, item: QueueItem): Promise<
   const changed = await git.changedBetween(champion.commit, frozen.commit).catch(() => [] as string[]);
   const champArm: Arm = { commit: champion.commit, env: champState?.env ?? {}, champion: true };
   const candArm: Arm = { commit: frozen.commit, env: frozen.env };
-  ses = recipeSession({ ...d, now, sleep, log, transport: tr }, r, { trial, dir, lever: input.lever, ...(input.threadId ? { threadId: input.threadId } : {}), champion: champArm, changed, steps });
+  ses = recipeSession({ ...d, now, sleep, log, transport: tr }, r, { trial, dir, lever: input.lever, ...(input.threadId ? { threadId: input.threadId } : {}), ...(input.threadBy ? { threadBy: input.threadBy } : {}), champion: champArm, changed, steps });
   const { runStep, settle, simple } = ses;
   const failed = (s: Extract<StepOutcome, { ok: false }>): SubmitOutcome => {
     const logLines = relevantLines(s.tail);

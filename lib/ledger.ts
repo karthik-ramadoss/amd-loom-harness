@@ -13,7 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ForecastOutcome, ForecastSpec } from "./forecast.ts";
-import type { ThreadIdentity } from "./thread.ts";
+import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 export type Kind = "variant" | "lever" | "note" | "consult" | "lab" | "task" | "reclass" | "amend";
 
@@ -127,7 +127,12 @@ export interface LedgerEntry {
   text?: string;
   /** Thread tracking (T1): shared id across idea, jobs, box runs, results, commit, identity, and conclusion. */
   threadId?: string;
+  /** How `threadId` was resolved at write time (used by readers to derive certainty; guesses never look exact). */
+  threadBy?: ThreadBy;
+  /** git HEAD of the workspace folder at record time (does not cover uncommitted changes; see `dirty`). */
   commit?: string;
+  /** Set to true when tracked working-tree files differed from `commit` (omitted when clean or unchecked). */
+  dirty?: boolean;
   runs?: string[];
   results?: string[];
   identity?: ThreadIdentity;

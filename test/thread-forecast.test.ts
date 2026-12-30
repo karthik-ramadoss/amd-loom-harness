@@ -26,7 +26,11 @@ import { Ledger } from "../lib/ledger.ts";
 import {
   guardThread,
   packageIdentityFor,
+  prepareJobThread,
+  prepareNoteThread,
   readGitCommit,
+  readGitState,
+  readJobMetas,
   resetThreadErrors,
   threadErrorCount,
   threadErrorReason,
@@ -194,7 +198,15 @@ test("T1 round-trip: threadId travels automatically and is findable from every s
   assert.equal(threads.length, 1);
   const t = threads[0];
   assert.equal(t.threadId, ideaId);
-  assert.equal(t.certainty, "exact");
+  // Idea seeded the thread (exact), job matched by target name (high), conclusion matched by lever (high).
+  assert.equal(t.certainty, "high");
+  assert.equal(t.ideas[0].link.how, "seed");
+  assert.equal(t.ideas[0].link.certainty, "exact");
+  assert.equal(t.jobs[0].link.how, "name");
+  assert.equal(t.jobs[0].link.certainty, "high");
+  assert.equal(t.conclusions[0].link.how, "lever");
+  assert.equal(t.conclusions[0].link.certainty, "high");
+  assert.equal(t.commitDirty, undefined);
   assert.deepEqual(t.missing, []);
   assert.equal(t.ideas.length, 1);
   assert.equal(t.jobs.length, 1);
@@ -556,4 +568,159 @@ test("T1+T2 conclude propagates threadId, commit, verdict.json, and evaluates fo
   assert.equal(threads[0].forecastOutcome?.actual, 5);
   assert.equal(threads[0].forecastOutcome?.insideRange, true);
   assert.ok(threads[0].results.some((r) => r.endsWith("verdict.json")));
+});
+
+test("T1 write-time threadBy preserves certainty so guesses never look exact", async () => {
+  const { ws, stateDir } = mkWorkspace("ws-threadby");
+  const ledgerPath = path.join(stateDir, "experiments.jsonl");
+  const ledger = new Ledger(ledgerPath);
+  const t0 = new Date("2026-04-01T10:00:00.000Z");
+
+  // Idea 1: tested with an unambiguous 'only-open' guess from an untagged job.
+  const pIdea1 = prepareNoteThread({
+    stateDir,
+    cwd: ws,
+    entries: ledger.read(),
+    params: { kind: "idea", text: "Reduce sync barriers in attention loop" },
+    now: t0,
+  });
+  assert.equal(pIdea1.threadBy, "seed");
+  ledger.append({
+    id: pIdea1.id,
+    ts: t0.toISOString(),
+    kind: "note",
+    noteKind: "idea",
+    threadId: pIdea1.threadId,
+    threadBy: pIdea1.threadBy,
+    text: "Reduce sync barriers in attention loop",
+  });
+
+  const jOnlyOpen = prepareJobThread({
+    stateDir,
+    cwd: ws,
+    ledgerPath,
+    name: "misc-probe",
+    cmd: "echo hi",
+    now: new Date(t0.getTime() + 10 * 60_000),
+  });
+  assert.equal(jOnlyOpen.threadId, pIdea1.threadId);
+  assert.equal(jOnlyOpen.threadBy, "only-open");
+  fs.mkdirSync(path.join(stateDir, "jobs"), { recursive: true });
+  fs.writeFileSync(
+    path.join(stateDir, "jobs", "misc-probe.meta"),
+    JSON.stringify({
+      name: "misc-probe",
+      cmd: "echo hi",
+      cwd: ws,
+      pid: 1,
+      pgid: 1,
+      startedAt: new Date(t0.getTime() + 10 * 60_000).toISOString(),
+      log: path.join(stateDir, "jobs", "misc-probe.log"),
+      threadId: jOnlyOpen.threadId,
+      threadBy: jOnlyOpen.threadBy,
+    }),
+  );
+
+  // Word-overlap conclusion match (medium certainty, never exact).
+  const pWords = prepareNoteThread({
+    stateDir,
+    cwd: ws,
+    entries: ledger.read(),
+    params: { kind: "lever", lever: "sync_trim_v1", outcome: "kept", text: "Reduce sync barriers in attention loop +2.1%" },
+    now: new Date(t0.getTime() + 3 * 3600_000),
+  });
+  assert.equal(pWords.threadId, pIdea1.threadId);
+  assert.equal(pWords.threadBy, "words");
+  ledger.append({
+    id: pWords.id,
+    ts: new Date(t0.getTime() + 3 * 3600_000).toISOString(),
+    kind: "lever",
+    lever: "sync_trim_v1",
+    outcome: "kept",
+    reason: "Reduce sync barriers in attention loop +2.1%",
+    threadId: pWords.threadId,
+    threadBy: pWords.threadBy,
+  });
+
+  // Explicit threadId stays exact.
+  const pGiven = prepareNoteThread({
+    stateDir,
+    cwd: ws,
+    entries: ledger.read(),
+    params: { kind: "finding", threadId: pIdea1.threadId, text: "Explicitly linked finding" },
+    now: new Date(t0.getTime() + 3 * 3600_000 + 60_000),
+  });
+  assert.equal(pGiven.threadBy, "given");
+  ledger.append({
+    id: pGiven.id,
+    ts: new Date(t0.getTime() + 3 * 3600_000 + 60_000).toISOString(),
+    kind: "note",
+    noteKind: "finding",
+    threadId: pGiven.threadId,
+    threadBy: pGiven.threadBy,
+    text: "Explicitly linked finding",
+  });
+
+  const threads = readThreads(stateDir);
+  assert.equal(threads.length, 1);
+  const t = threads[0];
+  assert.equal(t.jobs[0].link.how, "only-open");
+  assert.equal(t.jobs[0].link.certainty, "low");
+  assert.equal(t.conclusions[0].link.how, "words");
+  assert.equal(t.conclusions[0].link.certainty, "medium");
+  assert.equal(t.notes[0].link.how, "given");
+  assert.equal(t.notes[0].link.certainty, "exact");
+  assert.equal(t.certainty, "low", "thread certainty reflects weakest write-time guess");
+});
+
+test("T1 readGitState marks dirty working tree and readJobMetas bounds by window", () => {
+  const { ws, stateDir, commit } = mkWorkspace("ws-dirty-window");
+  assert.deepEqual(readGitState(ws), { commit });
+
+  // Modify a tracked file without committing -> dirty: true surfaces on thread.
+  fs.writeFileSync(path.join(ws, "src", "kernel.txt"), "v2-uncommitted\n");
+  assert.deepEqual(readGitState(ws), { commit, dirty: true });
+  const ledger = new Ledger(path.join(stateDir, "experiments.jsonl"));
+  const pIdea = prepareNoteThread({
+    stateDir,
+    cwd: ws,
+    entries: [],
+    params: { kind: "idea", text: "Uncommitted prototype" },
+  });
+  assert.equal(pIdea.dirty, true);
+  ledger.append({
+    id: pIdea.id,
+    kind: "note",
+    noteKind: "idea",
+    threadId: pIdea.threadId,
+    threadBy: pIdea.threadBy,
+    commit: pIdea.commit,
+    dirty: pIdea.dirty,
+    text: "Uncommitted prototype",
+  });
+  const threads = readThreads(stateDir);
+  assert.equal(threads[0].commitDirty, true);
+  assert.ok(formatThread(threads[0]).includes("(dirty)"));
+
+  // readJobMetas windowing: old meta outside sinceMs is skipped, recent meta kept, skipExit omits exitCode.
+  const jobsDir = path.join(stateDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const oldPath = path.join(jobsDir, "old-job.meta");
+  const newPath = path.join(jobsDir, "new-job.meta");
+  const baseMeta = { cmd: "true", cwd: ws, pid: 1, pgid: 1, log: path.join(jobsDir, "x.log") };
+  fs.writeFileSync(oldPath, JSON.stringify({ ...baseMeta, name: "old-job", startedAt: "2026-01-01T00:00:00.000Z" }));
+  fs.writeFileSync(newPath, JSON.stringify({ ...baseMeta, name: "new-job", startedAt: "2026-04-01T12:00:00.000Z" }));
+  fs.writeFileSync(path.join(jobsDir, "new-job.exit"), "0\n");
+  const oldTime = new Date("2026-01-01T00:00:00.000Z");
+  const newTime = new Date("2026-04-01T12:00:00.000Z");
+  fs.utimesSync(oldPath, oldTime, oldTime);
+  fs.utimesSync(newPath, newTime, newTime);
+
+  const bounded = readJobMetas(stateDir, { sinceMs: Date.parse("2026-03-30T12:00:00.000Z"), skipExit: true });
+  assert.deepEqual(bounded.map((m) => m.name), ["new-job"]);
+  assert.equal(bounded[0].exitCode, undefined);
+
+  const full = readJobMetas(stateDir);
+  assert.deepEqual(full.map((m) => m.name), ["old-job", "new-job"]);
+  assert.equal(full[1].exitCode, 0);
 });

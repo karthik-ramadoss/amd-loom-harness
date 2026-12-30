@@ -14,6 +14,7 @@ import { workspaceTag } from "./lockroot.ts";
 import { type Recipe, type StepName, envWords, fillStep, machineVars, calibrationKey } from "./recipe.ts";
 import { type FailureClass, type StepFailure, classify } from "./submitclass.ts";
 import { type SpawnFn, type StepResult, type Transport, type TransportName, getTransport } from "./transport.ts";
+import type { ThreadBy } from "./thread.ts";
 import type { StageRecord } from "./trial.ts";
 
 export interface SessionDeps {
@@ -56,7 +57,7 @@ export type RecipeSession = ReturnType<typeof recipeSession>;
  * A session for one submission (`trial` names its steps; `dir` holds their logs). `changed` are the workspace paths the
  * change touched (a preflight refusal of one of them is the change's fault).
  */
-export function recipeSession(d: SessionDeps, r: Recipe, o: { trial: string; dir: string; lever?: string; threadId?: string; champion: Arm; changed: string[]; steps?: StageRecord[] }) {
+export function recipeSession(d: SessionDeps, r: Recipe, o: { trial: string; dir: string; lever?: string; threadId?: string; threadBy?: ThreadBy; champion: Arm; changed: string[]; steps?: StageRecord[] }) {
   const { cfg, git } = d;
   const now = d.now ?? Date.now;
   const sleep = d.sleep ?? ((ms: number) => new Promise((res) => setTimeout(res, ms)));
@@ -97,7 +98,7 @@ export function recipeSession(d: SessionDeps, r: Recipe, o: { trial: string; dir
       log(`${tag}: ${cmd.slice(0, 300)}\n`);
       res = await tr(where).run(
         cfg,
-        { box: where === "local" ? "local" : r.box, ...(where !== "local" && r.device ? { device: r.device } : {}), cmd, tag, stage: step, ...(o.lever ? { lever: o.lever } : {}), ...(o.threadId ? { threadId: o.threadId } : {}), ...(arm.commit ? { commit: arm.commit } : {}), who: lane, priority: "trial", timeoutS: extra.timeoutS ?? r.timeoutS[step], localDir: path.join(o.dir, "steps", tag), changed: o.changed, ...(results?.length ? { results } : {}) },
+        { box: where === "local" ? "local" : r.box, ...(where !== "local" && r.device ? { device: r.device } : {}), cmd, tag, stage: step, ...(o.lever ? { lever: o.lever } : {}), ...(o.threadId ? { threadId: o.threadId } : {}), ...(o.threadBy ? { threadBy: o.threadBy } : {}), ...(arm.commit ? { commit: arm.commit } : {}), who: lane, priority: "trial", timeoutS: extra.timeoutS ?? r.timeoutS[step], localDir: path.join(o.dir, "steps", tag), changed: o.changed, ...(results?.length ? { results } : {}) },
         { ...(d.spawn ? { spawn: d.spawn } : {}), now, sleep, out: (x) => log(x) },
       );
     } catch (e) {

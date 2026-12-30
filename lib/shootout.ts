@@ -112,7 +112,7 @@ export async function runShootout(d: SubmitRunDeps, item: QueueItem): Promise<Sh
   const specs = (input.shootout ?? []).map((v) => ({ name: v.name, commit: v.commit ?? frozen.commit, env: { ...(champState?.env ?? {}), ...(v.env ?? {}) } }));
   const changed = [...new Set((await Promise.all([...new Set(specs.map((v) => v.commit))].map((c) => git.changedBetween(champion.commit, c).catch(() => [] as string[])))).flat())];
   const champArm: Arm = { commit: champion.commit, env: champState?.env ?? {}, champion: true };
-  const ses = recipeSession(d, r, { trial, dir, lever: input.lever, champion: champArm, changed, steps });
+  const ses = recipeSession(d, r, { trial, dir, lever: input.lever, ...(input.threadId ? { threadId: input.threadId } : {}), ...(input.threadBy ? { threadBy: input.threadBy } : {}), champion: champArm, changed, steps });
   const done = (o: Pick<ShootoutOutcome, "status" | "why"> & Partial<ShootoutOutcome>): ShootoutOutcome => {
     const w = waitNote(ses.waits, ses.measuredOn);
     return { ...base, ...o, champion, measuredOn: ses.measuredOn, retries: ses.retries, steps, ...(then ? { then } : {}), ...(w ? { waited: w } : {}) };

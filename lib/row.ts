@@ -193,7 +193,8 @@ async function finishJob(cfg: LoomConfig, job: RowJob, rc: number, tail: string,
   const now = opts.now ?? Date.now;
   if (job.machine !== "local" && Object.keys(job.files).length > 0 && rc === BOX_CHANGED_EXIT) {
     const names = [...tail.matchAll(/^(.+?): FAILED(?: open or read)?$/gm)].map((m) => m[1]);
-    return markAside(cfg, job, `changed on ${job.machine}: ${names.length ? names.join(", ") : Object.keys(job.files).join(", ")}`, opts, rc);
+    // Without a named file it is the command's own exit code.
+    if (names.length) return markAside(cfg, job, `changed on ${job.machine}: ${names.join(", ")}`, opts, rc);
   }
   const fault = await detectFault(cfg, job.machine, rc, tail, opts);
   if (fault) {

@@ -11,7 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type LoomConfig, lockDevices } from "./config.ts";
 import { findBox } from "./box.ts";
-import { QueueFullError, acquire, detachHolder, gpuStatus, release, setHeld } from "./gpulock.ts";
+import { type HolderTerm, QueueFullError, acquire, detachHolder, gpuStatus, holderTerm, inheritedLock, release, restoreHolder, setHeld } from "./gpulock.ts";
 import { lockRootFor } from "./lockroot.ts";
 import { emitEvent } from "./events.ts";
 import * as br from "./boxrun.ts";
@@ -137,6 +137,9 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
         const msg = `recovered stranded ${e.tag} on ${boxName}: ${verdict}${still ? " (lock expired)" : ` (exit ${w.code})`}`;
         say(`${msg}; saved ${rf}`);
         emitEvent({ stateDir: e.stateDir, supervise: e.stateDir === cfg.stateDir ? cfg.supervise : { ...cfg.supervise, notify: undefined } }, "result", msg, { box: boxName, tag: e.tag, rc: still ? null : w.code, verdict, resultFile: rf }, () => new Date(now()));
+      } catch (err) {
+        // Another run's leftovers never stop this one: it is tried again in a minute.
+        say(`could not recover stranded ${e.tag} on ${boxName}: ${(err as Error).message}`);
       } finally { fs.rmSync(claim, { force: true }); }
     }
   };
@@ -144,6 +147,8 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   const phases: Record<string, string> = {};
   let runOut = "";
   let lock: { id: string; release: () => boolean } | undefined;
+  /** This step runs under a lock that its caller holds: how long that one lived before, to give it back at the end. */
+  let callers: HolderTerm | undefined;
   let screenRow: { verdict: "pass" | "reject"; bestUpperPct: number; barPct: number; pairs: number } | undefined;
   let files: Array<{ name: string; text: string }> = [];
   // Into the job's meta too (where a run is: queued, acquired, ...), when job_start passed its path.
@@ -161,7 +166,7 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     writeMeta();
   };
   const span = (a: string, b: string) => (phases[a] && phases[b] ? Math.max(0, Math.round((Date.parse(phases[b]) - Date.parse(phases[a])) / 1000)) : 0);
-  const dropLock = () => { if (lock && !phases.released) { if (keepActive) setHeld(lockName, undefined); else { lock.release(); stamp("released"); } } };
+  const dropLock = () => { if (lock && !phases.released) { if (keepActive) { if (!callers) setHeld(lockName, undefined); } else { lock.release(); stamp("released"); } } };
   let ran = false;
   const done = (rc: number, extra = ""): BoxStepResult => {
     dropLock();
@@ -250,13 +255,16 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   await recoverStranded();
   stamp("queued");
   try {
+    const held = inheritedLock(cfg.stateDir, lockName);
+    if (held) callers = holderTerm(cfg.stateDir, lockName, held);
     lock = await acquire(
       cfg.stateDir,
       lockName,
       { who: req.who, purpose: req.cmd.slice(0, 120), priority: req.priority, timing: true, ...(short ? { short } : {}), ...(req.fill ? { fill: true } : {}), ...(rdna.runId ? { runId: rdna.runId } : {}) },
       { maxWaitMin: cfg.gpuLocks.maxWaitMin, maxQueuedPerLane: cfg.boxRun.maxQueuedPerLane, pollMs: test ? 50 : 5000, sleep: async (ms) => { await sleep(ms); await recoverStranded(); }, onWait: (why, pos) => say(`queued for ${lockName}: position ${pos} (${why})`) },
     );
-    setHeld(lockName, undefined);
+    // Its own lock is for this step alone, not for another one that this process starts beside it. The caller's stays.
+    if (!callers) setHeld(lockName, undefined);
   } catch (e) {
     if (!(e instanceof QueueFullError)) throw e;
     say(e.message);
@@ -275,22 +283,37 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   /** A detached run on the box, then the wait for it; a dropped connection does not lose it. */
   const runOnBox = async (r: br.BoxRunRequest, attach = false): Promise<{ rc: number; out: string; started: boolean }> => {
     const af = activeFile(r.tag);
+    /** Keep the lock until `expiresAt` whatever happens to this process; a caller's own later limit stands. */
+    const hold = (expiresAt: string) => {
+      if (callers?.detached && (!callers.expiresAt || callers.expiresAt > expiresAt)) return;
+      detachHolder(cfg.stateDir, lockName, lock!.id, expiresAt);
+    };
+    const handBack = () => { if (callers) restoreHolder(cfg.stateDir, lockName, lock!.id, callers); };
     if (!attach) {
       const stampActive = (extraMs = 0) => {
         const expiresAt = new Date(now() + lockLimitMs(r) + extraMs).toISOString();
-        detachHolder(cfg.stateDir, lockName, lock!.id, expiresAt);
+        hold(expiresAt);
         writeAtomic(af, { tag: r.tag, box: boxName, cmd: r.cmd, lockName, lockId: lock!.id, pid: process.pid, host: os.hostname(), startedAt: new Date(now()).toISOString(), expiresAt, stateDir: cfg.stateDir });
       };
       stampActive(START_MS);
       const start = await ssh(br.startScript(sr, r), { tries: 5 });
-      if (start.code !== 0) { fs.rmSync(af, { force: true }); return { rc: start.code, out: "", started: false }; }
+      if (start.code !== 0) { fs.rmSync(af, { force: true }); handBack(); return { rc: start.code, out: "", started: false }; }
       stampActive();
       say(`started ${r.tag} on ${boxName}`);
     }
-    const maxS = test ? 2 : 90;
+    const maxS = test ? 2 : 600;
     for (;;) {
-      const w = await ssh(br.waitScript(sr, r.tag, maxS), { tries: 30, quiet: true, timeoutMs: (maxS + 30) * 1000 });
-      if (w.code === 124) continue; // still running
+      const w = await ssh(br.waitScript(sr, r.tag, maxS), { tries: 30, quiet: true, timeoutMs: (maxS + 300) * 1000 });
+      if (w.code === 124) {
+        // Still running, and this runner is there to see it: the lock must not end before the next look.
+        const cur = readJson<ActiveRun>(af), until = now() + (maxS + 600) * 1000;
+        if (cur?.expiresAt && Date.parse(cur.expiresAt) < until) {
+          const expiresAt = new Date(until).toISOString();
+          hold(expiresAt);
+          writeAtomic(af, { ...cur, expiresAt });
+        }
+        continue;
+      }
       if (w.code === 255) {
         keepActive = true;
         const cur = readJson<ActiveRun>(af);
@@ -299,6 +322,7 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
         return { rc: 255, out: "", started: true };
       }
       fs.rmSync(af, { force: true });
+      handBack();
       out(w.out);
       return { rc: w.code, out: w.out, started: true };
     }

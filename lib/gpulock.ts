@@ -338,6 +338,30 @@ export function detachHolder(stateDir: string, name: string, id: string, expires
   });
 }
 
+/** How long a lock lives: with its process, or detached until `expiresAt`. */
+export type HolderTerm = Pick<GpuHolder, "detached" | "expiresAt">;
+
+/** The term of a held lock, or undefined when it is not held any more. */
+export function holderTerm(stateDir: string, name: string, id: string): HolderTerm | undefined {
+  try {
+    const h = JSON.parse(fs.readFileSync(path.join(sub(stateDir, parseLockName(name).gpu, "holders"), `${id}.json`), "utf-8")) as GpuHolder;
+    return { ...(h.detached ? { detached: true } : {}), ...(h.expiresAt ? { expiresAt: h.expiresAt } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Give a held lock back the term it had before detachHolder (a step that ran under someone else's lock has ended). */
+export function restoreHolder(stateDir: string, name: string, id: string, term: HolderTerm): void {
+  const gpu = parseLockName(name).gpu;
+  withMutex(stateDir, gpu, () => {
+    const f = path.join(sub(stateDir, gpu, "holders"), `${id}.json`);
+    if (!fs.existsSync(f)) return;
+    const { detached: _d, expiresAt: _e, ...h } = JSON.parse(fs.readFileSync(f, "utf-8"));
+    fs.writeFileSync(f, JSON.stringify({ ...h, ...term }));
+  });
+}
+
 /** Give up the lock, or the place in the queue. */
 export function release(stateDir: string, name: string, id: string): boolean {
   const gpu = parseLockName(name).gpu;

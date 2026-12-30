@@ -75,6 +75,7 @@ function synKnowCase(): KnowFindCase {
       ],
     },
     actual: { outcome: "avoided", summary: "skipped repeating LDS staging after checking prior door" },
+    expectFrom: "what-happened",
     expect: { minHits: 1, mustInclude: ["gemv"], expectClosed: true },
   };
 }
@@ -163,6 +164,7 @@ function synAssignCase(): DiscoverAssignCase {
     question: { target: 25 },
     snapshot: fx,
     actual: { outcome: "kept", summary: "ffn redesign delivered +22%" },
+    expectFrom: "what-happened",
     expect: { minSheets: 1, mustIncludeSheets: ["gemv_a"], mustSkip: [{ part: "attn_b", kind: "excluded-by-limit" }] },
   };
 }
@@ -215,6 +217,7 @@ function synPlanCase(): DiscoverPlanCase {
     question: { budget: 300, seed: 17, explore: 0.35 },
     snapshot: { experiments },
     actual: { outcome: "kept", summary: "exp-fast-win landed +0.85 ms" },
+    expectFrom: "what-happened",
     expect: { minRun: 2, mustRun: ["exp-fast-win", "exp-new-mech"], mustExplore: ["exp-new-mech"], mustWait: ["exp-below-drop"] },
   };
 }
@@ -493,4 +496,185 @@ test("CLI replay check, run (--save/--baseline), and refusal exit code", () => {
   const single = JSON.parse(singleOut);
   assert.equal(single.ok, true);
   assert.equal(single.passed, 1);
+});
+
+test("FIX_T5: late lesson is refused by checker and dropped with count on freeze", () => {
+  const base = synAssignCase();
+  const lateAssign: DiscoverAssignCase = {
+    ...base,
+    snapshot: {
+      ...base.snapshot,
+      lessons: {
+        ...base.snapshot.lessons,
+        lessons: [
+          { ...base.snapshot.lessons.lessons[0], measured_on: "dev0 (2026-06-16)" },
+        ],
+      },
+    },
+  };
+  const v = validateReplayCase(lateAssign);
+  assert.equal(v.ok, false, "late lesson must be refused");
+  assert.match(v.errors.join("\n"), /snapshot\.lessons\.lessons\[0\]\.measured_on/);
+
+  const dir = tmp();
+  const mFile = path.join(dir, "model.json");
+  const tFile = path.join(dir, "table.csv");
+  const cFile = path.join(dir, "changes.json");
+  const lFile = path.join(dir, "lessons.json");
+  fs.writeFileSync(mFile, JSON.stringify(lateAssign.snapshot.model));
+  fs.writeFileSync(tFile, lateAssign.snapshot.tableCsv);
+  fs.writeFileSync(cFile, JSON.stringify(lateAssign.snapshot.changes));
+  fs.writeFileSync(lFile, JSON.stringify(lateAssign.snapshot.lessons));
+  let stats: { lateLessons?: number; undatedFiles?: string[] } | undefined;
+  const frozen = freezeDiscoverAssignCase({
+    id: "frozen-drop-late-lesson",
+    frozenAt: "2026-06-15T12:00:00Z",
+    modelPath: mFile,
+    tablePath: tFile,
+    changesPath: cFile,
+    lessonsPaths: lFile,
+    question: { target: 25 },
+    actual: { outcome: "kept", summary: "ok" },
+    onStats: (s: { lateLessons: number; undatedFiles: string[] }) => { stats = s; },
+  } as Parameters<typeof freezeDiscoverAssignCase>[0]);
+  assert.equal(frozen.snapshot.lessons.lessons.length, 0);
+  assert.equal(stats?.lateLessons, 1);
+  assert.ok(Array.isArray((frozen as { undated?: string[] }).undated) && (frozen as { undated?: string[] }).undated!.includes("model"));
+});
+
+test("FIX_T5: late date inside arbitrary snapshot text is refused; same-day date without time is allowed", () => {
+  const base = synPlanCase();
+  const sameDayOk: DiscoverPlanCase = {
+    ...base,
+    snapshot: {
+      experiments: {
+        ...base.snapshot.experiments,
+        experiments: [
+          { ...base.snapshot.experiments.experiments[0], decision: "note from 2026-06-15 before cutoff" },
+        ],
+      },
+    },
+  };
+  assert.equal(validateReplayCase(sameDayOk).ok, true, "same-day date without time must not be treated as late");
+
+  const lateTimeSameDay: DiscoverPlanCase = {
+    ...base,
+    snapshot: {
+      experiments: {
+        ...base.snapshot.experiments,
+        experiments: [
+          { ...base.snapshot.experiments.experiments[0], decision: "confirmed 2026-06-15 14:00Z after cutoff" },
+        ],
+      },
+    },
+  };
+  const v1 = validateReplayCase(lateTimeSameDay);
+  assert.equal(v1.ok, false, "later timestamp on same day must be refused");
+  assert.match(v1.errors.join("\n"), /snapshot\.experiments\.experiments\[0\]\.decision/);
+
+  const lateShortMd: DiscoverPlanCase = {
+    ...base,
+    snapshot: {
+      experiments: {
+        ...base.snapshot.experiments,
+        experiments: [
+          { ...base.snapshot.experiments.experiments[0], decision: "rechecked on 06-16" },
+        ],
+      },
+    },
+  };
+  const v2 = validateReplayCase(lateShortMd);
+  assert.equal(v2.ok, false, "later MM-DD date in text must be refused");
+  assert.match(v2.errors.join("\n"), /snapshot\.experiments\.experiments\[0\]\.decision/);
+});
+
+test("FIX_T5: planned future date requires explicit allowLater with where and why", () => {
+  const base = synPlanCase();
+  const withLease: DiscoverPlanCase = {
+    ...base,
+    frozenAt: "2026-12-30T09:00:00Z",
+    snapshot: {
+      experiments: {
+        ...base.snapshot.experiments,
+        experiments: [
+          { ...base.snapshot.experiments.experiments[0], decision: "run before lease ends 01-05" },
+        ],
+      },
+    },
+  };
+  const vBlocked = validateReplayCase(withLease);
+  assert.equal(vBlocked.ok, false, "unmarked future plan date must be refused");
+  assert.match(vBlocked.errors.join("\n"), /snapshot\.experiments\.experiments\[0\]\.decision/);
+
+  const withAllow = {
+    ...withLease,
+    allowLater: [{ where: "snapshot.experiments.experiments[0].decision", why: "lease end date, not a post-cutoff fact" }],
+  };
+  const vOk = validateReplayCase(withAllow);
+  assert.equal(vOk.ok, true, `expected allowed later date to pass, got: ${vOk.errors.join("; ")}`);
+});
+
+test("FIX_T5: undated know_find row is refused by checker and dropped with count on freeze", () => {
+  const base = synKnowCase();
+  const undated: KnowFindCase = {
+    ...base,
+    snapshot: {
+      workspaces: [
+        {
+          name: "proj-alpha",
+          experiments: [
+            { kind: "lever", lever: "no_ts_lever", outcome: "rejected", reason: "missing ts field" },
+          ],
+        },
+      ],
+    },
+  };
+  const v = validateReplayCase(undated);
+  assert.equal(v.ok, false, "row without ts must be refused");
+  assert.match(v.errors.join("\n"), /missing ts/i);
+
+  const dir = tmp();
+  const ws = path.join(dir, "ws-syn");
+  fs.mkdirSync(path.join(ws, ".loom-distro"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".loom-distro", "experiments.jsonl"),
+    [
+      JSON.stringify({ kind: "lever", ts: "2026-06-01T10:00:00Z", lever: "good_row", outcome: "rejected", reason: "dated" }),
+      JSON.stringify({ kind: "lever", lever: "undated_row", outcome: "rejected", reason: "no ts" }),
+      JSON.stringify({ kind: "lever", ts: "2026-06-20T10:00:00Z", lever: "late_row", outcome: "kept", reason: "late" }),
+    ].join("\n") + "\n",
+  );
+  let stats: { undatedRows?: number; lateRows?: number } | undefined;
+  const frozen = freezeKnowFindCase({
+    id: "frozen-undated-drop",
+    frozenAt: "2026-06-10T00:00:00Z",
+    roots: [dir],
+    question: { text: "good_row" },
+    actual: { outcome: "avoided", summary: "ok" },
+    onStats: (s: { undatedRows: number; lateRows: number }) => { stats = s; },
+  } as Parameters<typeof freezeKnowFindCase>[0]);
+  assert.equal(frozen.snapshot.workspaces[0].experiments?.length, 1);
+  assert.equal(stats?.undatedRows, 1);
+  assert.equal(stats?.lateRows, 1);
+});
+
+test("FIX_T5: expectFrom separates what-happened vs tool-answer in suite counts and formatted output", () => {
+  const c1 = { ...synKnowCase(), expectFrom: "what-happened" as const };
+  const c2 = { ...synPlanCase(), expectFrom: "tool-answer" as const };
+  const res = runReplaySuite([c1, c2], { repeat: 1 }) as ReturnType<typeof runReplaySuite> & {
+    byExpectFrom?: {
+      whatHappened: { total: number; passed: number; failed: number };
+      toolAnswer: { total: number; passed: number; failed: number };
+    };
+  };
+  assert.deepEqual(res.byExpectFrom?.whatHappened, { total: 1, passed: 1, failed: 0 });
+  assert.deepEqual(res.byExpectFrom?.toolAnswer, { total: 1, passed: 1, failed: 0 });
+  const text = formatReplaySuite(res);
+  assert.match(text, /1 of 1 against what happened/);
+  assert.match(text, /1 of 1 unchanged/);
+
+  // A case with expect but missing expectFrom must be refused.
+  const noTag = { ...synPlanCase() };
+  delete (noTag as { expectFrom?: string }).expectFrom;
+  assert.equal(validateReplayCase(noTag).ok, false, "expect without expectFrom must be refused");
 });

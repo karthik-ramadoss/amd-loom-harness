@@ -20,12 +20,29 @@ import { type LessonsStore, checkLessons, loadLessons } from "./discover/lessons
 import { type ExecutionModel, checkModel, loadModel, parseTable } from "./discover/model.ts";
 import { type ExperimentsFile, type PlanReport, loadExperiments, planExperiments } from "./discover/plan.ts";
 import { type FindHit, type FindQuery, discoverFiles, findCards, formatFind, loadKnowledge } from "./knowledge/index.ts";
+import { type AllowLaterRule, filterLessonsBefore, hasAnyDate, scanSnapshotDates } from "./replay-dates.ts";
 import { redact } from "./trace.ts";
 
+export { type AllowLaterRule };
 export const REPLAY_CASE_FORMAT = "loom.replay.case.v1" as const;
 export const REPLAY_RESULTS_FORMAT = "loom.replay.results.v1" as const;
 
 export type ReplayKind = "know_find" | "discover_assign" | "discover_plan";
+export type ExpectFrom = "what-happened" | "tool-answer";
+
+export interface FreezeStats {
+  lateRows: number;
+  undatedRows: number;
+  lateLessons: number;
+  lateClosedDoors: number;
+  undatedFiles: string[];
+}
+
+export interface ExpectFromBucket {
+  total: number;
+  passed: number;
+  failed: number;
+}
 
 export interface ReplayActual {
   outcome: string;
@@ -112,6 +129,9 @@ interface ReplayCaseBase {
   id: string;
   frozenAt: string;
   actual: ReplayActual;
+  expectFrom?: ExpectFrom;
+  allowLater?: AllowLaterRule[];
+  undated?: string[];
   note?: string;
 }
 
@@ -150,6 +170,7 @@ export interface KnowFindHitSummary {
   bestOutcome: string | null;
   bestEffect: string | null;
   bestSource: string | null;
+  sources: string[];
 }
 
 export interface KnowFindAnswer {
@@ -188,6 +209,8 @@ export interface ReplayCaseResult {
   status: "pass" | "fail" | "refused" | "nondeterministic";
   deterministic: boolean;
   repeats: number;
+  expectFrom?: ExpectFrom;
+  undated?: string[];
   answerHash?: string;
   summary?: string;
   answer?: ReplayAnswer;
@@ -215,6 +238,11 @@ export interface ReplaySuiteResult {
   refused: number;
   nondeterministic: number;
   repeats: number;
+  byExpectFrom: {
+    whatHappened: ExpectFromBucket;
+    toolAnswer: ExpectFromBucket;
+    none: ExpectFromBucket;
+  };
   cases: ReplayCaseResult[];
   diff?: ReplayDiffEntry[];
 }
@@ -269,15 +297,17 @@ function checkTimestampsBeforeCutoff(rows: unknown[], label: string, frozenAt: s
       errors.push(`${label}[${i}]: entry must be a JSON object`);
       continue;
     }
-    if (r.ts !== undefined && r.ts !== "") {
-      if (typeof r.ts !== "string") {
-        errors.push(`${label}[${i}]: ts must be an ISO string`);
-      } else {
-        const ms = Date.parse(r.ts);
-        if (!Number.isFinite(ms)) errors.push(`${label}[${i}]: invalid ts "${r.ts}"`);
-        else if (ms >= frozenMs || r.ts >= frozenAt) {
-          errors.push(`${label}[${i}]: ts "${r.ts}" is at or after frozenAt "${frozenAt}" (post-cutoff leak)`);
-        }
+    if (r.ts === undefined || r.ts === null || r.ts === "") {
+      errors.push(`${label}[${i}]: missing ts (cannot prove record predates frozenAt "${frozenAt}")`);
+      continue;
+    }
+    if (typeof r.ts !== "string") {
+      errors.push(`${label}[${i}]: ts must be an ISO string`);
+    } else {
+      const ms = Date.parse(r.ts);
+      if (!Number.isFinite(ms)) errors.push(`${label}[${i}]: invalid ts "${r.ts}"`);
+      else if (ms >= frozenMs || r.ts >= frozenAt) {
+        errors.push(`${label}[${i}]: ts "${r.ts}" is at or after frozenAt "${frozenAt}" (post-cutoff leak)`);
       }
     }
   }
@@ -310,6 +340,32 @@ export function validateReplayCase(raw: unknown): ValidationResult {
     }
   }
   if (!isObj(raw.question)) errors.push("missing question object");
+  if (raw.expectFrom !== undefined && raw.expectFrom !== "what-happened" && raw.expectFrom !== "tool-answer") {
+    errors.push(`expectFrom must be "what-happened" or "tool-answer", got "${String(raw.expectFrom)}"`);
+  }
+  if (raw.expect !== undefined && raw.expectFrom === undefined) {
+    errors.push(`expect requires expectFrom ("what-happened" or "tool-answer")`);
+  }
+  const allowedWhere = new Set<string>();
+  if (raw.allowLater !== undefined) {
+    if (!Array.isArray(raw.allowLater)) {
+      errors.push("allowLater must be an array of { where, why }");
+    } else {
+      for (let i = 0; i < raw.allowLater.length; i++) {
+        const r = raw.allowLater[i];
+        if (!isObj(r) || !nonEmpty(r.where) || !nonEmpty(r.why)) {
+          errors.push(`allowLater[${i}]: must have non-empty where and why`);
+        } else {
+          allowedWhere.add(r.where);
+        }
+      }
+    }
+  }
+  if (raw.undated !== undefined) {
+    if (!Array.isArray(raw.undated) || !raw.undated.every(nonEmpty)) {
+      errors.push("undated must be an array of non-empty strings");
+    }
+  }
   if (!isObj(raw.snapshot)) {
     errors.push("missing snapshot object");
   } else {
@@ -470,6 +526,7 @@ export function validateReplayCase(raw: unknown): ValidationResult {
     }
   }
 
+  scanSnapshotDates(snap, "snapshot", frozenAt as string, frozenMs, allowedWhere, errors);
   return { ok: errors.length === 0, errors };
 }
 
@@ -524,6 +581,7 @@ function execKnowFind(c: KnowFindCase): KnowFindAnswer {
         bestOutcome: h.bestObs?.outcome ?? null,
         bestEffect: h.bestObs?.effect ?? null,
         bestSource: h.bestObs?.source ?? null,
+        sources: [...new Set(h.card.observations.map((o) => o.source))].sort(),
       })),
       formatted,
     };
@@ -578,7 +636,7 @@ function evaluateChecks(c: ReplayCase, ans: ReplayAnswer): CheckOutcome[] {
   const out: CheckOutcome[] = [];
   if (c.kind === "know_find" && ans.kind === "know_find" && c.expect) {
     const ex = c.expect;
-    const hitHay = ans.hits.map((h) => `${h.id} ${h.bestSource ?? ""}`.toLowerCase());
+    const hitHay = ans.hits.map((h) => `${h.id} ${h.bestSource ?? ""} ${h.sources.join(" ")}`.toLowerCase());
     if (ex.minHits !== undefined) {
       out.push({ name: "minHits", ok: ans.hits.length >= ex.minHits, detail: `${ans.hits.length} >= ${ex.minHits}` });
     }
@@ -725,6 +783,8 @@ export function runReplayCase(raw: unknown, opts: { repeat?: number; file?: stri
     status,
     deterministic,
     repeats,
+    ...(c.expectFrom ? { expectFrom: c.expectFrom } : {}),
+    ...(c.undated?.length ? { undated: c.undated } : {}),
     answerHash: sha256Hex(firstCanon),
     summary: summarizeAnswer(firstAns),
     answer: firstAns,
@@ -830,6 +890,12 @@ export function runReplaySuite(
         isObj(item.raw) && (item.raw.kind === "know_find" || item.raw.kind === "discover_assign" || item.raw.kind === "discover_plan")
           ? item.raw.kind
           : "unknown";
+      const expFrom = isObj(item.raw) && (item.raw.expectFrom === "what-happened" || item.raw.expectFrom === "tool-answer")
+        ? item.raw.expectFrom
+        : undefined;
+      const undated = isObj(item.raw) && Array.isArray(item.raw.undated) && item.raw.undated.every(nonEmpty)
+        ? (item.raw.undated as string[])
+        : undefined;
       cases.push({
         id: id ?? (item.file ? path.basename(item.file, ".json") : "(unknown)"),
         kind,
@@ -837,6 +903,8 @@ export function runReplaySuite(
         status: v.ok ? "pass" : "refused",
         deterministic: v.ok,
         repeats: 0,
+        ...(expFrom ? { expectFrom: expFrom } : {}),
+        ...(undated?.length ? { undated } : {}),
         checks: [],
         errors: v.errors,
       });
@@ -849,6 +917,19 @@ export function runReplaySuite(
   const failed = cases.filter((c) => c.status === "fail").length;
   const refused = cases.filter((c) => c.status === "refused").length;
   const nondeterministic = cases.filter((c) => c.status === "nondeterministic").length;
+  const bucket = (pred: (c: ReplayCaseResult) => boolean): ExpectFromBucket => {
+    const xs = cases.filter(pred);
+    return {
+      total: xs.length,
+      passed: xs.filter((c) => c.status === "pass").length,
+      failed: xs.filter((c) => c.status !== "pass").length,
+    };
+  };
+  const byExpectFrom = {
+    whatHappened: bucket((c) => c.expectFrom === "what-happened"),
+    toolAnswer: bucket((c) => c.expectFrom === "tool-answer"),
+    none: bucket((c) => !c.expectFrom),
+  };
   const result: ReplaySuiteResult = {
     format: REPLAY_RESULTS_FORMAT,
     ok: cases.length > 0 && failed === 0 && refused === 0 && nondeterministic === 0,
@@ -858,6 +939,7 @@ export function runReplaySuite(
     refused,
     nondeterministic,
     repeats,
+    byExpectFrom,
     cases,
   };
   if (opts.baseline) result.diff = diffReplayResults(result, opts.baseline);
@@ -865,13 +947,27 @@ export function runReplaySuite(
 }
 
 export function formatReplaySuite(res: ReplaySuiteResult): string {
+  const parts: string[] = [];
+  if (res.byExpectFrom.whatHappened.total > 0) {
+    parts.push(`${res.byExpectFrom.whatHappened.passed} of ${res.byExpectFrom.whatHappened.total} against what happened`);
+  }
+  if (res.byExpectFrom.toolAnswer.total > 0) {
+    parts.push(`${res.byExpectFrom.toolAnswer.passed} of ${res.byExpectFrom.toolAnswer.total} unchanged`);
+  }
+  if (res.byExpectFrom.none.total > 0) {
+    parts.push(`${res.byExpectFrom.none.passed} of ${res.byExpectFrom.none.total} unchecked`);
+  }
   const lines = [
-    `replay: ${res.total} case(s) — ${res.passed} pass, ${res.failed} fail, ${res.refused} refused, ${res.nondeterministic} nondeterministic (repeat=${res.repeats})`,
+    `replay: ${res.total} case(s) — ${res.passed} pass, ${res.failed} fail, ${res.refused} refused, ${res.nondeterministic} nondeterministic (repeat=${res.repeats})${parts.length ? ` (${parts.join(", ")})` : ""}`,
   ];
   for (const c of res.cases) {
+    const tag = c.expectFrom ? ` [${c.expectFrom}]` : "";
     const hash = c.answerHash ? ` [${c.answerHash.slice(0, 10)}]` : "";
     const sum = c.summary ? ` — ${c.summary}` : "";
-    lines.push(`  ${c.status.toUpperCase().padEnd(16)} ${c.id} (${c.kind})${hash}${sum}`);
+    lines.push(`  ${c.status.toUpperCase().padEnd(16)} ${c.id} (${c.kind})${tag}${hash}${sum}`);
+    if (c.undated?.length) {
+      lines.push(`    undated: ${c.undated.join(", ")}`);
+    }
     if (c.actual) {
       lines.push(`    actual (${c.actual.outcome}): ${c.actual.summary}`);
     }
@@ -906,14 +1002,31 @@ function redactValue(v: unknown): unknown {
   return v;
 }
 
-function readJsonlBefore(file: string, frozenAt: string, frozenMs: number): Array<Record<string, unknown>> {
+export function formatFreezeStats(s: FreezeStats): string {
+  const parts = [
+    `dropped ${s.lateRows} late row(s)`,
+    `${s.undatedRows} undated row(s)`,
+    `${s.lateLessons} late lesson(s)`,
+    `${s.lateClosedDoors} late closed door(s)`,
+  ];
+  if (s.undatedFiles.length) parts.push(`undated: ${s.undatedFiles.join(", ")}`);
+  return parts.join(", ");
+}
+
+function readJsonlBefore(
+  file: string,
+  frozenAt: string,
+  frozenMs: number,
+): { rows: Array<Record<string, unknown>>; lateRows: number; undatedRows: number } {
   let raw: string;
   try {
     raw = fs.readFileSync(file, "utf-8");
   } catch {
-    return [];
+    return { rows: [], lateRows: 0, undatedRows: 0 };
   }
-  const out: Array<Record<string, unknown>> = [];
+  const rows: Array<Record<string, unknown>> = [];
+  let lateRows = 0;
+  let undatedRows = 0;
   for (const line of raw.split("\n")) {
     const s = line.trim();
     if (!s || s[0] !== "{" || s[s.length - 1] !== "}") continue;
@@ -924,13 +1037,22 @@ function readJsonlBefore(file: string, frozenAt: string, frozenMs: number): Arra
       continue;
     }
     if (!isObj(o)) continue;
-    if (typeof o.ts === "string" && o.ts) {
-      const ms = Date.parse(o.ts);
-      if (!Number.isFinite(ms) || ms >= frozenMs || o.ts >= frozenAt) continue;
+    if (typeof o.ts !== "string" || !o.ts.trim()) {
+      undatedRows++;
+      continue;
     }
-    out.push(redactValue(o) as Record<string, unknown>);
+    const ms = Date.parse(o.ts);
+    if (!Number.isFinite(ms)) {
+      undatedRows++;
+      continue;
+    }
+    if (ms >= frozenMs || o.ts >= frozenAt) {
+      lateRows++;
+      continue;
+    }
+    rows.push(redactValue(o) as Record<string, unknown>);
   }
-  return out;
+  return { rows, lateRows, undatedRows };
 }
 
 function sanitizeWsName(raw: string, used: Set<string>): string {
@@ -949,11 +1071,15 @@ export function freezeKnowFindCase(args: {
   recipesFile?: string;
   question: FindQuery;
   actual: ReplayActual;
+  expectFrom?: ExpectFrom;
   expect?: KnowFindExpect;
+  allowLater?: AllowLaterRule[];
   note?: string;
+  onStats?: (stats: FreezeStats) => void;
 }): KnowFindCase {
   const frozenMs = Date.parse(args.frozenAt);
   if (!Number.isFinite(frozenMs)) throw new Error(`invalid frozenAt: ${args.frozenAt}`);
+  const stats: FreezeStats = { lateRows: 0, undatedRows: 0, lateLessons: 0, lateClosedDoors: 0, undatedFiles: [] };
   const disc = discoverFiles(args.roots);
   const byWs = new Map<string, { exp?: string; doors?: string; lessons?: string }>();
   const wsKey = (file: string) => {
@@ -969,30 +1095,45 @@ export function freezeKnowFindCase(args: {
   const usedNames = new Set<string>();
   const workspaces: KnowFindWorkspaceSnap[] = [];
   for (const [k, files] of [...byWs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const experiments = files.exp ? readJsonlBefore(files.exp, args.frozenAt, frozenMs) : [];
-    const closedDoors = files.doors ? readJsonlBefore(files.doors, args.frozenAt, frozenMs) : [];
+    const expRes = files.exp ? readJsonlBefore(files.exp, args.frozenAt, frozenMs) : { rows: [], lateRows: 0, undatedRows: 0 };
+    const doorRes = files.doors ? readJsonlBefore(files.doors, args.frozenAt, frozenMs) : { rows: [], lateRows: 0, undatedRows: 0 };
+    stats.lateRows += expRes.lateRows + doorRes.lateRows;
+    stats.undatedRows += expRes.undatedRows + doorRes.undatedRows;
     let lessons: LessonsStore | undefined;
+    let lessonsUndated = false;
     if (files.lessons) {
       try {
         const parsed = JSON.parse(fs.readFileSync(files.lessons, "utf-8")) as LessonsStore;
-        if (checkLessons(parsed).ok) lessons = redactValue(parsed) as LessonsStore;
+        if (checkLessons(parsed).ok) {
+          const fl = filterLessonsBefore(redactValue(parsed) as LessonsStore, frozenMs);
+          stats.lateLessons += fl.lateLessons;
+          stats.lateClosedDoors += fl.lateClosedDoors;
+          lessons = fl.store;
+          if (!fl.hasDates) lessonsUndated = true;
+        }
       } catch {
         // skip invalid lessons file
       }
     }
-    if (!experiments.length && !closedDoors.length && !lessons) continue;
+    if (!expRes.rows.length && !doorRes.rows.length && !lessons) continue;
     const name = sanitizeWsName(path.basename(k) || "ws", usedNames);
+    if (lessonsUndated) stats.undatedFiles.push(`workspaces[${name}].lessons`);
     workspaces.push({
       name,
-      ...(experiments.length ? { experiments } : {}),
-      ...(closedDoors.length ? { closedDoors } : {}),
+      ...(expRes.rows.length ? { experiments: expRes.rows } : {}),
+      ...(doorRes.rows.length ? { closedDoors: doorRes.rows } : {}),
       ...(lessons ? { lessons } : {}),
     });
   }
   const recFiles = new Set(disc.recipes);
   if (args.recipesFile && fs.existsSync(args.recipesFile)) recFiles.add(path.resolve(args.recipesFile));
   const recipes: Array<Record<string, unknown>> = [];
-  for (const f of [...recFiles].sort()) recipes.push(...readJsonlBefore(f, args.frozenAt, frozenMs));
+  for (const f of [...recFiles].sort()) {
+    const rr = readJsonlBefore(f, args.frozenAt, frozenMs);
+    stats.lateRows += rr.lateRows;
+    stats.undatedRows += rr.undatedRows;
+    recipes.push(...rr.rows);
+  }
 
   const c: KnowFindCase = {
     format: REPLAY_CASE_FORMAT,
@@ -1002,9 +1143,13 @@ export function freezeKnowFindCase(args: {
     question: args.question,
     snapshot: { workspaces, ...(recipes.length ? { recipes } : {}) },
     actual: args.actual,
+    ...(args.expectFrom ? { expectFrom: args.expectFrom } : {}),
     ...(args.expect ? { expect: args.expect } : {}),
+    ...(args.allowLater?.length ? { allowLater: args.allowLater } : {}),
+    ...(stats.undatedFiles.length ? { undated: [...stats.undatedFiles] } : {}),
     ...(args.note ? { note: args.note } : {}),
   };
+  args.onStats?.(stats);
   const v = validateReplayCase(c);
   if (!v.ok) throw new Error(`frozen know_find case "${args.id}" is incomplete: ${v.errors.join("; ")}`);
   return c;
@@ -1020,9 +1165,30 @@ export function freezeDiscoverAssignCase(args: {
   lessonsPaths: string | string[];
   question: DiscoverAssignQuestion;
   actual: ReplayActual;
+  expectFrom?: ExpectFrom;
   expect?: DiscoverAssignExpect;
+  allowLater?: AllowLaterRule[];
   note?: string;
+  onStats?: (stats: FreezeStats) => void;
 }): DiscoverAssignCase {
+  const frozenMs = Date.parse(args.frozenAt);
+  if (!Number.isFinite(frozenMs)) throw new Error(`invalid frozenAt: ${args.frozenAt}`);
+  const model = loadModel(args.modelPath);
+  const tableCsv = fs.readFileSync(args.tablePath, "utf-8");
+  const changes = loadChanges(args.changesPath);
+  const fl = filterLessonsBefore(loadLessons(args.lessonsPaths), frozenMs);
+  const undatedFiles: string[] = [];
+  if (!hasAnyDate(model, frozenMs)) undatedFiles.push("model");
+  if (!hasAnyDate(tableCsv, frozenMs)) undatedFiles.push("tableCsv");
+  if (!hasAnyDate(changes, frozenMs)) undatedFiles.push("changes");
+  if (!fl.hasDates) undatedFiles.push("lessons");
+  const stats: FreezeStats = {
+    lateRows: 0,
+    undatedRows: 0,
+    lateLessons: fl.lateLessons,
+    lateClosedDoors: fl.lateClosedDoors,
+    undatedFiles,
+  };
   const c: DiscoverAssignCase = {
     format: REPLAY_CASE_FORMAT,
     id: args.id,
@@ -1030,16 +1196,20 @@ export function freezeDiscoverAssignCase(args: {
     frozenAt: args.frozenAt,
     question: args.question,
     snapshot: {
-      model: loadModel(args.modelPath),
-      tableCsv: fs.readFileSync(args.tablePath, "utf-8"),
+      model,
+      tableCsv,
       ...(args.tableLeftOut !== undefined ? { tableLeftOut: args.tableLeftOut } : {}),
-      changes: loadChanges(args.changesPath),
-      lessons: loadLessons(args.lessonsPaths),
+      changes,
+      lessons: fl.store,
     },
     actual: args.actual,
+    ...(args.expectFrom ? { expectFrom: args.expectFrom } : {}),
     ...(args.expect ? { expect: args.expect } : {}),
+    ...(args.allowLater?.length ? { allowLater: args.allowLater } : {}),
+    ...(undatedFiles.length ? { undated: undatedFiles } : {}),
     ...(args.note ? { note: args.note } : {}),
   };
+  args.onStats?.(stats);
   const v = validateReplayCase(c);
   if (!v.ok) throw new Error(`frozen discover_assign case "${args.id}" is incomplete: ${v.errors.join("; ")}`);
   return c;
@@ -1052,9 +1222,26 @@ export function freezeDiscoverPlanCase(args: {
   lessonsPaths?: string | string[];
   question: DiscoverPlanQuestion;
   actual: ReplayActual;
+  expectFrom?: ExpectFrom;
   expect?: DiscoverPlanExpect;
+  allowLater?: AllowLaterRule[];
   note?: string;
+  onStats?: (stats: FreezeStats) => void;
 }): DiscoverPlanCase {
+  const frozenMs = Date.parse(args.frozenAt);
+  if (!Number.isFinite(frozenMs)) throw new Error(`invalid frozenAt: ${args.frozenAt}`);
+  const experiments = loadExperiments(args.experimentsPath);
+  const fl = args.lessonsPaths ? filterLessonsBefore(loadLessons(args.lessonsPaths), frozenMs) : undefined;
+  const undatedFiles: string[] = [];
+  if (!hasAnyDate(experiments, frozenMs)) undatedFiles.push("experiments");
+  if (fl && !fl.hasDates) undatedFiles.push("lessons");
+  const stats: FreezeStats = {
+    lateRows: 0,
+    undatedRows: 0,
+    lateLessons: fl?.lateLessons ?? 0,
+    lateClosedDoors: fl?.lateClosedDoors ?? 0,
+    undatedFiles,
+  };
   const c: DiscoverPlanCase = {
     format: REPLAY_CASE_FORMAT,
     id: args.id,
@@ -1062,13 +1249,17 @@ export function freezeDiscoverPlanCase(args: {
     frozenAt: args.frozenAt,
     question: args.question,
     snapshot: {
-      experiments: loadExperiments(args.experimentsPath),
-      ...(args.lessonsPaths ? { lessons: loadLessons(args.lessonsPaths) } : {}),
+      experiments,
+      ...(fl ? { lessons: fl.store } : {}),
     },
     actual: args.actual,
+    ...(args.expectFrom ? { expectFrom: args.expectFrom } : {}),
     ...(args.expect ? { expect: args.expect } : {}),
+    ...(args.allowLater?.length ? { allowLater: args.allowLater } : {}),
+    ...(undatedFiles.length ? { undated: undatedFiles } : {}),
     ...(args.note ? { note: args.note } : {}),
   };
+  args.onStats?.(stats);
   const v = validateReplayCase(c);
   if (!v.ok) throw new Error(`frozen discover_plan case "${args.id}" is incomplete: ${v.errors.join("; ")}`);
   return c;

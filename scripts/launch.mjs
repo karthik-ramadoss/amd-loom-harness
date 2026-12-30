@@ -1728,13 +1728,16 @@ export async function main(argv) {
       const kind = rest[0];
       const o = options(
         rest.slice(1),
-        ["--id", "--frozen-at", "--out", "--outcome", "--summary", "--note", "--roots", "--recipes", "--text", "--kernel", "--gpu", "--format", "--limit", "--model", "--table", "--left-out", "--changes", "--lessons", "--target", "--experiments", "--budget", "--seed", "--explore", "--loss-rate"],
+        ["--id", "--frozen-at", "--out", "--outcome", "--summary", "--note", "--expect-from", "--roots", "--recipes", "--text", "--kernel", "--gpu", "--format", "--limit", "--model", "--table", "--left-out", "--changes", "--lessons", "--target", "--experiments", "--budget", "--seed", "--explore", "--loss-rate"],
         ["--json"],
       );
       const req = (k) => { const v = o[k]?.at(-1); if (!v) throw new Error(`${k} is required`); return v; };
       const id = req("--id"), frozenAt = req("--frozen-at"), outFile = path.resolve(cwd, req("--out"));
       const actual = { outcome: req("--outcome"), summary: req("--summary") };
       const note = o["--note"]?.at(-1);
+      const expectFrom = o["--expect-from"]?.at(-1);
+      let freezeStats;
+      const onStats = (s) => { freezeStats = s; };
       let frozen;
       if (kind === "know") {
         const roots = (o["--roots"] ?? []).flatMap((s) => s.split(",")).filter(Boolean).map((p) => path.resolve(cwd, p));
@@ -1749,7 +1752,7 @@ export async function main(argv) {
             ...(o["--format"] ? { format: o["--format"].at(-1) } : {}),
             ...(o["--limit"] ? { limit: Number(o["--limit"].at(-1)) } : {}),
           },
-          actual, note,
+          actual, ...(expectFrom ? { expectFrom } : {}), note, onStats,
         });
       } else if (kind === "assign") {
         const lessons = (o["--lessons"] ?? []).flatMap((s) => s.split(",")).filter(Boolean).map((p) => path.resolve(cwd, p));
@@ -1762,7 +1765,7 @@ export async function main(argv) {
           changesPath: path.resolve(cwd, req("--changes")),
           lessonsPaths: lessons,
           question: { target: Number(req("--target")) },
-          actual, note,
+          actual, ...(expectFrom ? { expectFrom } : {}), note, onStats,
         });
       } else if (kind === "plan") {
         const lessons = (o["--lessons"] ?? []).flatMap((s) => s.split(",")).filter(Boolean).map((p) => path.resolve(cwd, p));
@@ -1778,14 +1781,18 @@ export async function main(argv) {
             ...(o["--explore"] ? { explore: Number(o["--explore"].at(-1)) } : {}),
             ...(o["--loss-rate"] ? { lossRate: Number(o["--loss-rate"].at(-1)) } : {}),
           },
-          actual, note,
+          actual, ...(expectFrom ? { expectFrom } : {}), note, onStats,
         });
       } else {
         throw new Error(usage);
       }
       fs.mkdirSync(path.dirname(outFile), { recursive: true });
       fs.writeFileSync(outFile, `${JSON.stringify(frozen, null, 2)}\n`);
-      console.log(o["--json"] ? JSON.stringify({ file: outFile, id: frozen.id, kind: frozen.kind }, null, 2) : `froze ${frozen.kind} case "${frozen.id}" -> ${outFile}`);
+      console.log(
+        o["--json"]
+          ? JSON.stringify({ file: outFile, id: frozen.id, kind: frozen.kind, stats: freezeStats }, null, 2)
+          : `froze ${frozen.kind} case "${frozen.id}" -> ${outFile} (${R.formatFreezeStats(freezeStats)})`,
+      );
       return;
     }
     throw new Error(usage);

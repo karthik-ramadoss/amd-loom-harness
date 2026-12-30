@@ -18,6 +18,7 @@ import * as br from "./boxrun.ts";
 import { STAGES, type Stage, appendBoxRun, boxDurationS, phaseMarkers } from "./boxruns.ts";
 import { type SpawnFn, type StepRequest, type StepResult, type Transport, registerTransport, spawnCollect, tailOf } from "./transport.ts";
 import { rdnaStep } from "./rdna/events.ts";
+import { MIN_DECIDE_TIMEOUT_S, rdnaDecideJob } from "./rdna/decide.ts";
 
 interface ActiveRun { tag: string; box: string; cmd: string; lockName: string; lockId: string; pid: number; host: string; startedAt: string; expiresAt?: string; lastProbeAt?: number; stateDir: string; }
 /** How long the lock outlives a silent runner: the job's own limit on the box plus a margin; a day without one. */
@@ -238,7 +239,9 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   // 2. The box's queue: the harness GPU lock for this box (or its device), by priority (loom-pi gpu status BOX shows it).
   // A short run (boxRun.shortS) goes ahead of longer ones of its priority; a lane's queued runs are capped per device.
   const short = !!req.timeoutS && req.timeoutS <= cfg.boxRun.shortS;
-  rdna.propose();
+  if (rdna.propose() && rdna.runId && typeof req.timeoutS === "number" && req.timeoutS >= MIN_DECIDE_TIMEOUT_S) {
+    rdnaDecideJob(cfg, cfg.stateDir, { runId: rdna.runId, cmd: req.cmd, cwd: cfg.workspace, timeoutS: req.timeoutS, lever: req.lever, box: boxName, device: req.device });
+  }
   await recoverStranded();
   stamp("queued");
   try {

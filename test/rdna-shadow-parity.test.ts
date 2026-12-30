@@ -79,8 +79,9 @@ echo "$! $J/$tag.log"
   };
 
   try {
-    await runJob({ name: "j-one", cmd: `bash ${remote}/s1.sh`, box: "dualbox", device: "igpu", stage: "screen", lever: "lev-1" });
-    await runJob({ name: "j-two", cmd: `bash ${remote}/s2.sh`, box: "dualbox", device: "both", stage: "gate", lever: "lev-2" });
+    await runJob({ name: "j-one", cmd: `bash ${remote}/s1.sh`, box: "dualbox", device: "igpu", stage: "screen", lever: "lev-1", timeoutS: 60 });
+    await runJob({ name: "j-two", cmd: `bash ${remote}/s2.sh`, box: "dualbox", device: "both", stage: "gate", lever: "lev-2", timeoutS: 600 });
+    await runJob({ name: "j-two-rep", cmd: `bash ${remote}/s2.sh`, box: "dualbox", device: "both", stage: "gate", lever: "lev-2", timeoutS: 600 });
     await runJob({ name: "j-miss", cmd: `bash ${remote}/does-not-exist.sh`, box: "dualbox", device: "dgpu", stage: "gate" });
     await runJob({ name: "j-ssh", cmd: `${rawbin}/ssh fakehost 'echo hi'` });
     const noteRes = await tools.loom_note.execute("n1", { kind: "lever", lever: "lev-2", outcome: "kept", gainPct: 2.1, stage: "gate", text: "+2.1% dec_tps", evidence: "jobs/j-two.log" }, undefined, undefined, { cwd: ws });
@@ -97,12 +98,12 @@ echo "$! $J/$tag.log"
         .replace(/^\d+ (?=<REM>\/locks\/jobs\/)/gm, "<RPID> ")
         .replace(/\b\d+s\)/g, "<S>s)")
         .replace(/\b[a-z0-9]{6,10}-[a-f0-9]{6}\b/g, "<LOCKID>")
-        .replace(new RegExp(`${path.basename(ws)}-(j-(?:one|two|miss))-[a-z0-9]+`, "g"), "<WS>-$1-<TAG>")
+        .replace(new RegExp(`${path.basename(ws)}-(j-(?:one|two-rep|two|miss))-[a-z0-9]+`, "g"), "<WS>-$1-<TAG>")
         .replace(new RegExp(`"who":"${path.basename(ws)}"`, "g"), '"who":"<WS>"')
         .replace(/"(waitedS|heldS|waitS|gpuS)":\d+/g, '"$1":0')
         .replace(/"id":"[en][0-9a-z-]+"/g, '"id":"<NID>"')
         .replace(/\brecorded [en][0-9a-z-]+\b/g, "recorded <NID>")
-        .replace(/\bjob-j-[a-z]+\.[a-z0-9]+\b/g, "<PTAG>");
+        .replace(/\bjob-j-[a-z-]+\.[a-z0-9]+\b/g, "<PTAG>");
 
     const readNorm = (p: string) => (fs.existsSync(p) ? norm(fs.readFileSync(p, "utf-8")) : "<MISSING>");
     const boxRunFiles = fs.existsSync(path.join(sd, "box-run"))
@@ -153,11 +154,14 @@ test("rdnaAdmission off vs shadow: identical order, commands, exits, existing fi
   assert.deepEqual(shadow.boxRunFiles, off.boxRunFiles);
   assert.deepEqual(shadow.jobFiles, off.jobFiles);
 
-  // Shadow stream captured all four runs plus the concluded note.
+  // Shadow stream captured all five runs, the concluded note, and decided events ONLY for >=300s jobs (repeat counted, never suppressed).
   const { events, degraded } = readRdnaEvents(shadow.sd);
   assert.equal(degraded, undefined);
-  assert.equal(events.filter((e) => e.type === "proposed").length, 4);
-  assert.equal(events.filter((e) => e.type === "leased").length, 2);
-  assert.equal(events.filter((e) => e.type === "released").length, 2);
+  assert.equal(events.filter((e) => e.type === "proposed").length, 5);
+  assert.equal(events.filter((e) => e.type === "leased").length, 3);
+  assert.equal(events.filter((e) => e.type === "released").length, 3);
   assert.equal(events.filter((e) => e.type === "concluded").length, 1);
+  const decided = events.filter((e) => e.type === "decided");
+  assert.equal(decided.length, 2, "only the two timeoutS >= 300 jobs get decided events");
+  assert.equal(decided[1].decision, "repeat_command", "repeat is counted in shadow while still running identically");
 });

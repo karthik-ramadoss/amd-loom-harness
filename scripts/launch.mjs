@@ -34,7 +34,7 @@ usage:
   loom-pi leads [add [--update] FILE | link LEAD-ID TRIAL... | reject LEAD-ID --reason TEXT | credits]
                               list leads and their status; add cards from a JSON array or JSONL file (prose
                               ideas with credits; code is refused); print CREDITS.md
-  loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... [--before ISO]
+  loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... [--before ISO] [--judge]
               | card ID [--roots DIR]... | list [--state S] [--by-headroom] [--roots DIR]... | stats [--roots DIR]...
                               read-only cross-project knowledge store (lib/knowledge/): computed mechanism cards,
                               six closure states, <=6 cards / <=1800 chars, every number tied to its source line
@@ -1674,14 +1674,28 @@ export async function main(argv) {
   if (opts.cmd === "know") {
     const { loadConfig } = await import("../lib/config.ts");
     const K = await import("../lib/knowledge/index.ts");
-    const o = options(opts.rest, ["--kernel", "--gpu", "--format", "--state", "--roots", "--before", "--limit"], ["--by-headroom", "--no-recipes", "--json"]);
+    const o = options(opts.rest, ["--kernel", "--gpu", "--format", "--state", "--roots", "--before", "--limit"], ["--by-headroom", "--no-recipes", "--judge", "--json"]);
     const sub = o._[0];
     const cfg = loadConfig(findWorkspace(cwd));
     const store = K.loadKnowledgeForConfig(cfg, { roots: o["--roots"], cwd, beforeTs: o["--before"]?.[0], includeRecipes: !o["--no-recipes"] });
     if (sub === "find") {
       const q = { text: o._.slice(1).join(" "), kernel: o["--kernel"]?.[0], gpu: o["--gpu"]?.[0], format: o["--format"]?.[0], limit: o["--limit"] ? Number(o["--limit"][0]) : undefined };
-      const hits = K.findCards(store.cards, q);
-      return void console.log(o["--json"] ? JSON.stringify(hits.map((h) => ({ id: h.card.id, state: h.state, isOpen: h.isOpen, stateGpu: h.stateGpu, partScope: Boolean(h.card.partScope), score: Number(h.score.toFixed(2)), crossGpu: h.crossGpu, source: h.bestObs?.source })), null, 2) : K.formatFind(hits, q));
+      let hits, note = "";
+      if (o["--judge"]) {
+        const { judgeFind } = await import("../lib/knowledge/judge.ts");
+        const { defaultRunner } = await import("../lib/exec.ts");
+        try {
+          const j = await judgeFind({ cfg, run: defaultRunner }, store.cards, q);
+          hits = j.hits;
+          note = `${cfg.knowledge.judge.model} picked ${j.hits.length} of ${j.read} records${j.stored ? " (stored answer)" : ""}`;
+        } catch (e) {
+          if (!cfg.knowledge.judge.model) throw e;
+          note = `no pick by the model (${e.message}); this is the plain search`;
+        }
+      }
+      hits ??= K.findCards(store.cards, q);
+      if (note) console.error(note);
+      return void console.log(o["--json"] ? JSON.stringify(hits.map((h) => ({ id: h.card.id, state: h.state, isOpen: h.isOpen, stateGpu: h.stateGpu, partScope: Boolean(h.card.partScope), score: Number(h.score.toFixed(2)), crossGpu: h.crossGpu, source: h.bestObs?.source, ...(h.note ? { note: h.note } : {}) })), null, 2) : K.formatFind(hits, q));
     }
     if (sub === "card") {
       const c = store.byId.get(o._[1] ?? "");
@@ -1695,7 +1709,7 @@ export async function main(argv) {
       return void console.log(K.formatList(store.cards, lo));
     }
     if (sub === "stats") return void console.log(o["--json"] ? JSON.stringify({ ...store.loaded.byOrigin, filesRead: store.loaded.filesRead, tornLines: store.loaded.tornLines, elapsedMs: store.loaded.elapsedMs, cards: store.cards.length }, null, 2) : K.formatStats(store.loaded, store.cards));
-    throw new Error("usage: loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... | card ID | list [--state S] [--by-headroom] | stats");
+    throw new Error("usage: loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... [--judge] | card ID | list [--state S] [--by-headroom] | stats");
   }
   if (opts.cmd === "replay") {
     const R = await import("../lib/replay-cases.ts");

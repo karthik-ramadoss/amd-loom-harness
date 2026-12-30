@@ -9,6 +9,8 @@ export interface FindQuery { text: string; kernel?: string; gpu?: string; format
 export interface FindHit {
   card: Card; score: number; state: CardState; isOpen: boolean; stateGpu?: string; otherGpuNote?: string;
   crossGpu: boolean; reopenNow?: string; bestObs?: Observation;
+  /** Why this card is here, when a model picked it (judge.ts). */
+  note?: string;
 }
 
 const fmtFamily = (f: string) => f.replace(/_[a-z0-9]+$/, "");
@@ -29,8 +31,21 @@ const kernelName = (k?: string) => { const n = (k ?? "").trim().replace(/^@/, ""
 /** The record is about this very kernel: its title is the name, or holds it as a whole word. */
 const isAbout = (o: Observation, kernel: string) => o.lever.toLowerCase().split(/[^a-z0-9_.$-]+/).includes(kernel);
 
+/** The GPU a question is about: the one given, else the one its text names. */
+export const queryGpu = (q: FindQuery): string | undefined => (q.gpu ? (normGpu(q.gpu) ?? q.gpu.toLowerCase()) : extractFeatures({ lever: q.text, text: q.text }).gpu);
+/** A card as a hit without a score, for one that no word of the question matched. */
+export const plainHit = (c: Card, gpu?: string): FindHit => ({ card: c, score: 0, ...stateForGpu(c, gpu), bestObs: c.observations[c.observations.length - 1] });
+
 export function findCards(cards: Card[], q: FindQuery): FindHit[] {
   const limit = Math.min(6, Math.max(1, q.limit ?? 6));
+  const { mech, part } = rankCards(cards, q);
+  const topPart = part.slice(0, Math.min(2, limit));
+  const topMech = mech.slice(0, Math.max(0, limit - topPart.length));
+  return [...topMech, ...topPart].slice(0, limit);
+}
+
+/** Every card that matches, best first: mechanism cards, and doors, lessons and ceilings about a whole part. */
+export function rankCards(cards: Card[], q: FindQuery): { mech: FindHit[]; part: FindHit[] } {
   const qf = extractFeatures({ lever: q.text, text: q.text, gpu: q.gpu, format: q.format, kernel: q.kernel });
   const qGpu = q.gpu ? (normGpu(q.gpu) ?? q.gpu.toLowerCase()) : qf.gpu;
   const qTokens = new Set(qf.tokens), qConcerns = new Set(qf.concerns);
@@ -111,10 +126,7 @@ export function findCards(cards: Card[], q: FindQuery): FindHit[] {
   }
 
   const byScore = (a: FindHit, b: FindHit) => b.score - a.score || b.card.observations.length - a.card.observations.length || (b.card.latestTs > a.card.latestTs ? 1 : b.card.latestTs < a.card.latestTs ? -1 : 0);
-  mechHits.sort(byScore); partHits.sort(byScore);
-  const topPart = partHits.slice(0, Math.min(2, limit));
-  const topMech = mechHits.slice(0, Math.max(0, limit - topPart.length));
-  return [...topMech, ...topPart].slice(0, limit);
+  return { mech: mechHits.sort(byScore), part: partHits.sort(byScore) };
 }
 
 export function formatFind(hits: FindHit[], q: FindQuery): string {
@@ -145,6 +157,7 @@ export function formatFind(hits: FindHit[], q: FindQuery): string {
       `[${c.id}]${tag} ${stateTxt} | ${scope} | ${roof}`,
       `  ${rep ? `${rep.outcome}${rep.effect ? ` ${rep.effect}` : ""}: ${rep.summary.slice(0, sw)} [${rep.source}]` : ""}`,
       `  reopen: ${reo.slice(0, rw)}${held && hw > 0 ? ` | held: ${held.slice(0, hw)}` : ""}`,
+      ...(h.note ? [`  ${h.note}`] : []),
     ].join("\n");
     const rem = maxChars - used - (blocks.length ? 1 : 0);
     const lim = Math.min(rem, cap);

@@ -255,7 +255,7 @@ test("findCards matches synonyms, suppresses noise, gates cross-GPU wins, and ca
 
 test("knowledge.roots is empty by default and loom-pi know CLI serves stats, list, find, card", () => {
   const cfg = resolveConfig({}, { cwd: "/tmp", home: "/tmp" });
-  assert.deepEqual(cfg.knowledge, { roots: [] });
+  assert.deepEqual([cfg.knowledge.roots, cfg.knowledge.judge.model], [[], ""], "no other folder is read and no model is asked");
 
   const dir = mkTmp();
   try {

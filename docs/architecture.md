@@ -771,6 +771,14 @@ limit, won here. Only "lost here" and "at the limit" count as closed, and a chan
 is a search, not a memory to rely on: of 33 ideas known to have come up twice it finds 16. With `--kernel` and a kernel's own
 name, the records titled with it come first. Nothing is shown to an agent unless it asks.
 
+`loom-pi know find TEXT --judge` (lib/knowledge/judge.ts; `knowledge.judge` {model, thinking, timeoutS, cards}, off while
+`model` is empty): a cheap model reads the question, the 40 nearest cards and all general lessons and closed doors, and picks
+at most six records, each with a reason. It only picks: states, numbers and sources stay computed, a number that was not in
+its list is dropped, and the same question on the same records gets the stored answer. Without an answer the plain search is
+shown, with a note. Measured with DeepSeek V4.1 Flash, thinking low: 25 of those 33 repeats instead of 16; on 30 other ideas
+about 6 of 10 picks were to the point (two blind readers), so it is something to look through, not something to follow. About
+1.6 cents and 30 s per question; without thinking 0.3 cents, but only 4 of 10 to the point.
+
 `node tools/rdna-launch-check.mjs FILE.loom` (lib/rdna/launch.ts): checks each launch of a `check.case` against what the
 kernel assumes about its sizes and buffers, with the compiler and without a GPU.
 

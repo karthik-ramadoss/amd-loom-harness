@@ -94,7 +94,9 @@ test("the trial runner with gpuLocks.enabled waits for the local GPU's holder, t
   assert.ok(tryAcquire(cfg.stateDir, "local", { who: "fable", purpose: "q36 diag", priority: "other", timing: true, pid: other }).ok);
   const r = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(HARNESS_ROOT, "scripts", "trial-run.mjs"), ws], { encoding: "utf-8", timeout: 60_000, env: { ...process.env, LOOM_DISTRO_TEST: "1", LOOM_DISTRO_FAKE_PROBE: "quiet" } });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /waiting for GPU local: held by fable \(other, timing: q36 diag\)[\s\S]*running t1 baseline[\s\S]*t1: baseline/);
+  // The GPU lock is taken once the CPU stages (build, checks) have passed, so the runner starts the trial before it waits
+  // (scripts/trial-run.mjs: runFrozen's beforeGpu); the holder must outlast those stages.
+  assert.match(r.stdout, /running t1 baseline[\s\S]*waiting for GPU local: held by fable \(other, timing: q36 diag\)[\s\S]*t1: baseline/);
   assert.deepEqual(logOf(cfg.stateDir).map((l) => [l.event, l.who]), [["acquire", "fable"], ["clear", "fable"], ["acquire", "runner"], ["release", "runner"]]);
   assert.equal(readState(cfg.stateDir).champion?.label, "t1");
   assert.deepEqual(gpuStatus(cfg.stateDir, "local"), { holders: [], waiters: [] });

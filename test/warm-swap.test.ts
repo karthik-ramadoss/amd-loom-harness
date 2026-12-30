@@ -146,7 +146,8 @@ fs.writeFileSync(path.join(pkg, "m.txt"), JSON.stringify(m));
 }
 
 test("python unit tests: scripts/loom/variantswap.py", () => {
-  execFileSync("python3", ["-W", "default", "-m", "unittest", "test/variantswap_test.py"], { cwd: REPO, stdio: "pipe" });
+  // By file: `-m unittest test/...` would look in Python's own package "test" where that is installed.
+  execFileSync("python3", ["-W", "default", "test/variantswap_test.py"], { cwd: REPO, stdio: "pipe" });
 });
 
 test("off-mode parity: swap absent and false match today's cold path exactly", async () => {

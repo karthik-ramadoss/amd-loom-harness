@@ -63,6 +63,7 @@ def _parse_status(j):
             return "failed", (e.get("code"), e.get("message")), unk
         regs.append(reg)
         if reg != "ready" and reg not in _WAIT_STATES: unk.append(reg)
+    if not any(regs) and '"ready"' in json.dumps(j): return "ready", None, unk  # a server that reports no registration states
     return ("ready" if all(r == "ready" for r in regs) else "waiting"), None, unk
 
 def wait_ready(url, *, pid=None, proc=None, timeout=900.0, log_path=None, poll_s=1.0, clock=time.monotonic, sleep=time.sleep):

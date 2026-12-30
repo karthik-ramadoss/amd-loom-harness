@@ -179,3 +179,14 @@ what matters:
 
 Leases on lab machines are kept by `loom-pi lease keep` on a systemd timer (docs/architecture.md), from the lab tool
 commands in the workspace's `leases` config, so no overseer turn is spent extending them.
+
+## Row of reviewed jobs (`loom-pi row`)
+
+`loom-pi row` runs reviewed jobs sequentially via the harness's transports and locks (`add FILE | list | move NAME POS |
+drop NAME | pause | resume | run [--once]`). Append-only `<stateDir>/row.jsonl` is re-read before each start so live
+edits apply; nothing starts unless `row run` is run. Each job JSON sets command, folder, machine (`local` or box), time
+limit, files with SHA-256, rule file (hashed at `row add`), reviewer/owner, and optional `after` and `judge` (`0` pass,
+`1` fail, else no verdict). Pre-start checks enforce no pause, `after` passed, machine free, and matching rule/file
+hashes (box jobs run `sha256sum -c` on the box first; mismatches set `aside`), freezing a rule copy under
+`<stateDir>/row/rules/`. Machine faults (halt, timeout, latch, GPU hang, exit 137 w/ fault) or an unknown dead runner
+pause the row until `resume`; starts and ends emit events and owner mail.

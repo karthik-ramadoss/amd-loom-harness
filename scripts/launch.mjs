@@ -34,6 +34,10 @@ usage:
   loom-pi leads [add [--update] FILE | link LEAD-ID TRIAL... | reject LEAD-ID --reason TEXT | credits]
                               list leads and their status; add cards from a JSON array or JSONL file (prose
                               ideas with credits; code is refused); print CREDITS.md
+  loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... [--before ISO]
+              | card ID [--roots DIR]... | list [--state S] [--by-headroom] [--roots DIR]... | stats [--roots DIR]...
+                              read-only cross-project knowledge store (lib/knowledge/): computed mechanism cards,
+                              six closure states, <=6 cards / <=1800 chars, every number tied to its source line
   loom-pi digest [--changed | --wait [--heartbeat MIN] [--every S]] [--project NAME] [--memo NAME|FILE] [WORKSPACE...]
                               one line per workspace (session, champion, item, trials, jobs with its tracks', inbox,
                               block, and stall flags once a threshold is crossed: OVERDUE job, STALE-BLOCK, idle /
@@ -95,6 +99,8 @@ usage:
                               lanes again with --continue; install prints the systemd commands (runs nothing)
   loom-pi queue [add TITLE [--detail TEXT] [--goal TEXT] [--metric M --target T] [--constraints TEXT] [--bound TEXT] [--at N] | move ID N | drop ID | reopen ID]
                               the work queue the agent follows, in order (no arguments: list it)
+  loom-pi row [add FILE | list | move NAME POSITION | drop NAME | pause [REASON] | resume | run [--once]]
+                              ordered row of reviewed jobs; nothing starts unless row run is invoked
   loom-pi events [--wait] [--from N] [--type T]... [--timeout MIN] [--json]
                               what happened (questions, stalls, kept changes, ...); --wait sleeps until the next one
   loom-pi status [--watch [SECONDS]]
@@ -157,6 +163,8 @@ usage:
   loom-pi discover limits MODEL TABLE [--target 5,10,20] [--limits FILE] [--json]
                               per-family gain at zero time and at hardware limits, required budgets, contradictions,
                               and conditional certificates (lib/discover/limits.ts)
+  loom-pi discover verify MODEL TABLE [--target 5,10,20] [--limits FILE] [--checker PATH] [--json]
+                              check each discover limits exclusion with the proved Lean check_cert (exit 0/1/3)
   loom-pi discover search MODEL TABLE CHANGES [--target 5,10,20] [--without ID]... [--max-nodes N] [--limits FILE] [--json]
                               backwards branch-and-bound search over changes, minimal sets, enablers, and missing.v1
   loom-pi thread [ID] [--gaps] [--dirs DIR,...] [--json]
@@ -167,6 +175,17 @@ usage:
   loom-pi decisions [ID] [--dirs DIR,...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--sort recent|tokens|gpu|wall] [--limit N] [--json]
                               per-thread decision context (ideas on table, reason, knowledge shown) and cost
                               (GPU s, wait, wall, turns, tokens across pi, Claude Code, and agy)
+  loom-pi compare BASE CAND [CAND...] [--starts 6] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json]
+              | compare judge FILE [--allow-words-differ] [--json]
+                              the standard comparison of package folders (a base and one to three candidates) in one
+                              running server (lib/compare.ts): several server starts, each staging every arm, in a
+                              rotating order, through the variants API and running them in a palindrome; the verdict
+                              (faster, slower, no difference, per arm pair and primary metric) is the mean of the
+                              per-start differences with its 95% margin, no verdict under 4 starts. It stops, saying
+                              why, when the packages cannot be swapped in one server. The GPU lock is held for one
+                              start at a time; --budget-s covers everything; the result file (--out, default under the
+                              state directory) is written after every attempt and a second call with it goes on
+                              where it stopped; judge reads one
   loom-pi scout [--max N] [--query TERM]...
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
@@ -198,7 +217,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -785,6 +804,28 @@ async function doQueue(opts, cwd) {
   console.log(list.length ? list.join("\n") : "the queue is empty");
 }
 
+async function doRow(opts, cwd) {
+  const { loadConfig } = await import("../lib/config.ts");
+  const row = await import("../lib/row.ts");
+  const cfg = loadConfig(findWorkspace(cwd)), o = options(opts.rest, [], ["--once"]), [sub, ...args] = o._;
+  if (sub === "add") {
+    if (!args[0]) throw new Error("usage: loom-pi row add FILE");
+    console.log(`added ${row.addRowJob(cfg.stateDir, row.loadJobFile(path.resolve(cwd, args[0]))).name}`);
+  } else if (sub === "move") {
+    const pos = Number(args[1]);
+    if (!args[0] || !Number.isInteger(pos) || pos < 1) throw new Error("usage: loom-pi row move NAME POSITION");
+    row.moveRowJob(cfg.stateDir, args[0], pos - 1);
+  } else if (sub === "drop") row.dropRowJob(cfg.stateDir, args[0] ?? "");
+  else if (sub === "pause") row.pauseRow(cfg.stateDir, args.join(" ") || undefined);
+  else if (sub === "resume") row.resumeRow(cfg.stateDir);
+  else if (sub === "run") {
+    const r = await row.runRow(cfg, { once: !!o["--once"], out: (s) => process.stdout.write(s) });
+    if (r.last.action === "faulted" || (r.last.action === "paused" && row.readRow(cfg.stateDir).pauseFault)) process.exitCode = 2;
+  } else if (sub && sub !== "list") throw new Error("usage: loom-pi row [add FILE | list | move NAME POSITION | drop NAME | pause [REASON] | resume | run [--once]]");
+  const lines = row.formatRow(row.readRow(cfg.stateDir));
+  console.log(lines.length ? lines.join("\n") : "the row is empty");
+}
+
 async function doEvents(opts, cwd) {
   const { loadConfig } = await import("../lib/config.ts");
   const ev = await import("../lib/events.ts");
@@ -1086,6 +1127,7 @@ export async function main(argv) {
   if (opts.cmd === "tell") return doTell(opts, cwd);
   if (opts.cmd === "pane") return doPane(opts, cwd);
   if (opts.cmd === "queue") return doQueue(opts, cwd);
+  if (opts.cmd === "row") return doRow(opts, cwd);
   if (opts.cmd === "events") return doEvents(opts, cwd);
   if (opts.cmd === "release") return doRelease(opts, cwd);
   if (opts.cmd === "pause" || opts.cmd === "resume") return doPauseResume(opts, cwd);
@@ -1513,7 +1555,7 @@ export async function main(argv) {
     return void console.log(lines.join("\n"));
   }
   if (opts.cmd === "discover") {
-    const o = options(opts.rest, ["--target", "--limits", "--without", "--max-nodes", "--lessons", "--anchor-ms", "--proposals", "--gpu-budget", "--offline-test", "--out", "--unit", "--model", "--table", "--source", "--measured-on", "--effect", "--budget", "--explore", "--seed", "--loss-rate", "--plan", "--actual-seconds"], ["--json", "--from-mandatory"]);
+    const o = options(opts.rest, ["--target", "--limits", "--checker", "--without", "--max-nodes", "--lessons", "--anchor-ms", "--proposals", "--gpu-budget", "--offline-test", "--out", "--unit", "--model", "--table", "--source", "--measured-on", "--effect", "--budget", "--explore", "--seed", "--loss-rate", "--plan", "--actual-seconds"], ["--json", "--from-mandatory"]);
     const [sub, a1, a2, a3] = o._;
     const crypto = await import("node:crypto");
     const { loadModel, loadTable } = await import("../lib/discover/model.ts");
@@ -1529,6 +1571,15 @@ export async function main(argv) {
       const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
       const rep = analyzeLimits(loadModel(mPath), loadTable(tPath), { targets, groupLimits, recordingPath: tPath, recordingSha256: sha256 });
       return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatLimitsReport(rep));
+    }
+    if (sub === "verify" && a1 && a2) {
+      const { verifyLimits, formatVerifyReport } = await import("../lib/discover/verify.ts");
+      const mPath = path.resolve(cwd, a1), tPath = path.resolve(cwd, a2);
+      const sha256 = crypto.createHash("sha256").update(fs.readFileSync(tPath)).digest("hex");
+      const checker = o["--checker"]?.[0] ? path.resolve(cwd, o["--checker"][0]) : undefined;
+      const rep = verifyLimits(loadModel(mPath), loadTable(tPath), { targets, groupLimits, checker, recordingPath: tPath, recordingSha256: sha256 });
+      console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatVerifyReport(rep));
+      return void (process.exitCode = rep.exitCode);
     }
     if (sub === "search" && a1 && a2 && a3) {
       const { loadChanges } = await import("../lib/discover/changes.ts");
@@ -1586,7 +1637,61 @@ export async function main(argv) {
       const d = draftLesson(loadChanges(path.resolve(cwd, a1)), a2, Number(a3), { unit: o["--unit"]?.[0], target: o["--effect"]?.[0], model, table, source: o["--source"]?.[0], measuredOn: o["--measured-on"]?.[0] });
       return void console.log(JSON.stringify(d, null, 2));
     }
-    throw new Error("usage: loom-pi discover limits|search|assign|plan|lessons-check|draft-lesson ...");
+    throw new Error("usage: loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson ...");
+  }
+  if (opts.cmd === "compare") {
+    const C = await import("../lib/compare.ts");
+    const o = options(opts.rest, ["--starts", "--budget-s", "--focus", "--out"], ["--json", "--allow-words-differ"]);
+    const usage = "usage: loom-pi compare BASE CAND [CAND...] [--starts N] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json] | compare judge FILE [--allow-words-differ] [--json]";
+    const allowWordsDiffer = !!o["--allow-words-differ"];
+    if (o._[0] === "judge") {
+      if (o._.length !== 2) throw new Error(usage);
+      const j = C.judge(JSON.parse(fs.readFileSync(path.resolve(cwd, o._[1]), "utf-8")), { allowWordsDiffer });
+      return void console.log(o["--json"] ? JSON.stringify(j, null, 2) : C.formatJudged(j));
+    }
+    if (o._.length < 2) throw new Error(usage);
+    const { loadConfig } = await import("../lib/config.ts");
+    const { defaultRunner } = await import("../lib/exec.ts");
+    const { systemProbe } = await import("../lib/gpu.ts");
+    const cfg = loadConfig(findWorkspace(cwd));
+    const num = (k) => (o[k] ? Number(o[k].at(-1)) : undefined);
+    const file = path.resolve(cwd, o["--out"]?.at(-1) ?? path.join(cfg.stateDir, "compare", `compare-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}.json`));
+    const log = (line) => console.error(line);
+    const r = await C.runCompare(
+      { cfg, run: defaultRunner, probe: systemProbe(cfg, defaultRunner), sleep: (ms) => new Promise((res) => setTimeout(res, ms)), gpu: C.compareLock(cfg, { log }), log },
+      { base: path.resolve(cwd, o._[0]), candidates: o._.slice(1).map((p) => path.resolve(cwd, p)), file, starts: num("--starts"), budgetS: num("--budget-s"), focus: o["--focus"]?.at(-1), allowWordsDiffer },
+    );
+    const j = C.judge(r.file);
+    if (o["--json"]) console.log(JSON.stringify({ file, stopped: r.stopped, ...(r.detail ? { detail: r.detail } : {}), ...j }, null, 2));
+    else console.log(`${C.formatJudged(j)}\nresult file: ${file}${r.stopped === "done" ? "" : `\nstopped: ${r.stopped}: ${r.detail ?? ""}`}`);
+    process.exitCode = r.stopped === "done" || r.stopped === "budget" ? 0 : 1;
+    return;
+  }
+  if (opts.cmd === "know") {
+    const { loadConfig } = await import("../lib/config.ts");
+    const K = await import("../lib/knowledge/index.ts");
+    const o = options(opts.rest, ["--kernel", "--gpu", "--format", "--state", "--roots", "--before", "--limit"], ["--by-headroom", "--no-recipes", "--json"]);
+    const sub = o._[0];
+    const cfg = loadConfig(findWorkspace(cwd));
+    const store = K.loadKnowledgeForConfig(cfg, { roots: o["--roots"], cwd, beforeTs: o["--before"]?.[0], includeRecipes: !o["--no-recipes"] });
+    if (sub === "find") {
+      const q = { text: o._.slice(1).join(" "), kernel: o["--kernel"]?.[0], gpu: o["--gpu"]?.[0], format: o["--format"]?.[0], limit: o["--limit"] ? Number(o["--limit"][0]) : undefined };
+      const hits = K.findCards(store.cards, q);
+      return void console.log(o["--json"] ? JSON.stringify(hits.map((h) => ({ id: h.card.id, state: h.state, isOpen: h.isOpen, stateGpu: h.stateGpu, partScope: Boolean(h.card.partScope), score: Number(h.score.toFixed(2)), crossGpu: h.crossGpu, source: h.bestObs?.source })), null, 2) : K.formatFind(hits, q));
+    }
+    if (sub === "card") {
+      const c = store.byId.get(o._[1] ?? "");
+      if (!c) throw new Error(`unknown card ${JSON.stringify(o._[1] ?? "")} (run loom-pi know list)`);
+      return void console.log(o["--json"] ? JSON.stringify(c, (_k, v) => (v instanceof Set ? [...v] : v), 2) : K.formatCard(c));
+    }
+    if (sub === "list") {
+      const st = o["--state"]?.[0], lo = { state: st, byHeadroom: Boolean(o["--by-headroom"]), limit: o["--limit"] ? Number(o["--limit"][0]) : undefined };
+      if (st && !K.CARD_STATES.includes(st)) throw new Error(`--state must be one of ${K.CARD_STATES.join(", ")}`);
+      if (o["--json"]) return void console.log(JSON.stringify(K.listCards(store.cards, lo).map((c) => ({ id: c.id, state: c.state, isOpen: c.isOpen, headroomPct: c.headroomPct, obs: c.observations.length })), null, 2));
+      return void console.log(K.formatList(store.cards, lo));
+    }
+    if (sub === "stats") return void console.log(o["--json"] ? JSON.stringify({ ...store.loaded.byOrigin, filesRead: store.loaded.filesRead, tornLines: store.loaded.tornLines, elapsedMs: store.loaded.elapsedMs, cards: store.cards.length }, null, 2) : K.formatStats(store.loaded, store.cards));
+    throw new Error("usage: loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... | card ID | list [--state S] [--by-headroom] | stats");
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

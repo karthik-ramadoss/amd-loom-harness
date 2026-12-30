@@ -66,7 +66,7 @@ export const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const SSH_OPTS: ReadonlyArray<[string, string]> = [["ControlMaster", "no"], ["ControlPath", "none"], ["ServerAliveInterval", "15"], ["ServerAliveCountMax", "3"]];
 /** The ssh argv for a remote shell command; real ssh gets its own connection and keepalives. */
 export const sshArgv = (box: Pick<BoxConfig, "sshBin" | "sshArgs" | "host">, remote: string): [string, string[]] => [
-  box.sshBin, [...(/(?:^|\/)ssh$/.test(box.sshBin) ? SSH_OPTS.filter(([k]) => !box.sshArgs.some((a) => new RegExp(`(?:^|-o)${k}=`, "i").test(a))).flatMap(([k, v]) => ["-o", `${k}=${v}`]) : []), ...box.sshArgs, box.host, remote],
+  box.sshBin, [...(/(?:^|\/)ssh$/.test(box.sshBin) ? SSH_OPTS.filter(([k]) => !box.sshArgs.some((a) => new RegExp(`^(?:-o)?\\s*${k}\\s*[= ]`, "i").test(a))).flatMap(([k, v]) => ["-o", `${k}=${v}`]) : []), ...box.sshArgs, box.host, remote],
 ];
 
 /** A run tag safe for the box runner's job files: the workspace tag, the job name and a short nonce. */

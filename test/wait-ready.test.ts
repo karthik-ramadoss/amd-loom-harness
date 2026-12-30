@@ -178,6 +178,13 @@ test("wait-ready: a counter named 'failed' in /v1/status JSON must not look like
   });
 });
 
+test("wait-ready: a server that names no registration states is ready when it says so", async () => {
+  await withFakeServer({ FAKE_SERVE_MODE: "no-states" }, ({ url, pid }) => {
+    const r = waitCli([url, "--pid", String(pid), "--timeout", "10"]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  });
+});
+
 test("wait-ready: unknown registration states keep waiting and are reported at the end", async () => {
   await withFakeServer({ FAKE_SERVE_MODE: "unknown-state", FAKE_SERVE_AFTER: "0" }, ({ url, pid }) => {
     const r = waitCli([url, "--pid", String(pid), "--timeout", "3"]);

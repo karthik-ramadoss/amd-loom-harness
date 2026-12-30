@@ -14,6 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { registerLockRoot } from "./lockroot.ts";
 import { type GpuRefusal, registerGpuRefusals } from "./gpulock.ts";
+import { type RdnaAdmissionConfig, parseRdnaAdmission, registerRdnaConfig } from "./rdna/config.ts";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_EXACT_KERNELS } from "./lint.ts";
 import { type LaneCfg, laneCfg } from "./laneisolation.ts";
@@ -462,6 +463,9 @@ export interface LoomConfig {
      * with it on before trusting the floor.
      */
     warm: boolean;
+    // Single-server kernel swap (off by default). Known limit: the server keeps its cache of earlier prompts across
+    // a swap; if a change alters how kernels lay out that cache without changing its size, use the restart path.
+    swap: boolean;
     /** Scoped warm A/B for specific focuses only (e.g. ["long32k"]); never applies to perf_longproxy.py or short/c4 focuses. */
     warmFocus?: string[];
     /** Scoped warm A/B for specific guard names only (e.g. ["long"] for pure 32k/64k); short/c4/heldout/d0 guards stay cold. */
@@ -1135,6 +1139,7 @@ export interface LoomConfig {
    * supervise.dialogAfterS, so an answered dialog never raises a question), rules: pi-distro's memory capture -> "No".
    */
   dismissDialogs: DismissCfg;
+  rdnaAdmission: RdnaAdmissionConfig;
   compaction: {
     enabled: boolean;
     softTokens: number;
@@ -1167,6 +1172,9 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
   const locksRoot = raw.locks?.root ? ex(raw.locks.root, stateDir) : stateDir;
   registerLockRoot(stateDir, locksRoot);
   registerGpuRefusals(stateDir, Array.isArray(raw.gpuLocks?.refuse) ? raw.gpuLocks.refuse : []);
+  const rdnaAdmission = parseRdnaAdmission(raw.rdnaAdmission);
+  const rdnaDevs = Object.fromEntries((Array.isArray(raw.boxes) ? raw.boxes : []).filter((b: any) => b?.name && Array.isArray(b.devices) && b.devices.length).map((b: any) => [b.name, [...new Set(b.devices as string[])].sort()]));
+  registerRdnaConfig(stateDir, rdnaAdmission, { project: String(raw.model ?? path.basename(workspace)), boxDevices: rdnaDevs });
   const sdEnabled = Boolean(raw.selfDiscovery?.enabled);
   const selfDiscovery = {
     enabled: sdEnabled,
@@ -1178,6 +1186,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
   };
   return {
     locks: { root: locksRoot },
+    rdnaAdmission,
     gpuShare: Number(raw.gpuShare ?? 1) > 0 ? Number(raw.gpuShare ?? 1) : 1,
     workspace,
     model: String(raw.model ?? path.basename(workspace)),
@@ -1221,6 +1230,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
       guardExtendPairs: 0,
       perfMaxPairs: 10,
       warm: false,
+      swap: false,
       primary: [],
       focusPrimary: {},
       varySeed: "off",

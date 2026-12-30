@@ -1,0 +1,96 @@
+// Minimal public RDNA compile-report probe kernels (hrx-loom 0.3.0).
+//
+// - @probe_lds_dyn: target-neutral LDS + global load/store kernel with dynamic
+//   grid (%groups: index), so workload.workgroup_count is absent in the report.
+// - @probe_wmma_gfx1151 / @probe_wmma_gfx1201: static-grid [4,1,1] LDS + 16x16
+//   f16 wave32 WMMA kernels exercising each target's native fragment width
+//   (16 elements/lane on gfx1151, 8 elements/lane on gfx1201) and LDS bank
+//   service coverage (modeled on gfx1151, unmodeled on gfx1201).
+
+kernel.def export("probe_lds_dyn") @probe_lds_dyn(%groups: index) {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%a: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %lds_bytes = index.constant 512 : offset
+  %lane = kernel.workitem.id<x> : index
+  %shared = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %sv = buffer.view %shared[%zero] : buffer -> view<32x4xf32>
+  %av = buffer.view %a[%zero] : buffer -> view<32x4xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<32x4xf32>
+  %v = vector.load %av[%lane, %c0] : view<32x4xf32> -> vector<4xf32>
+  vector.store %v, %sv[%lane, %c0] : vector<4xf32>, view<32x4xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %s = vector.load %sv[%lane, %c0] : view<32x4xf32> -> vector<4xf32>
+  %sum = vector.addf %s, %v : vector<4xf32>
+  vector.store %sum, %ov[%lane, %c0] : vector<4xf32>, view<32x4xf32>
+  kernel.return
+}
+
+kernel.def export("probe_wmma_gfx1151") @probe_wmma_gfx1151() {
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c4, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%a: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %lds_bytes = index.constant 512 : offset
+  %lane = kernel.workitem.id<x> : index
+  %shared = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %sa = buffer.view %shared[%zero] : buffer -> view<32x8xf16>
+  %sa16 = buffer.view %shared[%zero] : buffer -> view<16x16xf16>
+  %av = buffer.view %a[%zero] : buffer -> view<32x8xf16>
+  %ov = buffer.view %out[%zero] : buffer -> view<32xf32>
+  %va = vector.load %av[%lane, %c0] : view<32x8xf16> -> vector<8xf16>
+  vector.store %va, %sa[%lane, %c0] : vector<8xf16>, view<32x8xf16>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %lv = vector.fragment.load<lhs> %sa16[%c0, %c0] shape [%c16, %c16] : view<16x16xf16> -> vector<16xf16>
+  %lhs = vector.fragment<lhs> %lv shape [%c16, %c16] : vector<16xf16>
+  %one = scalar.constant 1.0 : f16
+  %rv = vector.splat %one : vector<16xf16>
+  %rhs = vector.fragment<rhs> %rv shape [%c16, %c16] : vector<16xf16>
+  %z0 = scalar.constant 0.0 : f32
+  %av0 = vector.splat %z0 : vector<8xf32>
+  %acc = vector.fragment<init> %av0 shape [%c16, %c16] : vector<8xf32>
+  %res = vector.mma %lhs, %rhs, %acc : vector<16xf16>, vector<16xf16>, vector<8xf32>
+  %r0 = vector.extract %res[%c0] : vector<8xf32> -> f32
+  view.store %r0, %ov[%lane] : f32, view<32xf32>
+  kernel.return
+}
+
+kernel.def export("probe_wmma_gfx1201") @probe_wmma_gfx1201() {
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c4, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%a: buffer, %out: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %lds_bytes = index.constant 512 : offset
+  %lane = kernel.workitem.id<x> : index
+  %shared = buffer.alloca<workgroup> align(16) %lds_bytes : buffer
+  %sa = buffer.view %shared[%zero] : buffer -> view<32x8xf16>
+  %sa16 = buffer.view %shared[%zero] : buffer -> view<16x16xf16>
+  %av = buffer.view %a[%zero] : buffer -> view<32x8xf16>
+  %ov = buffer.view %out[%zero] : buffer -> view<32xf32>
+  %va = vector.load %av[%lane, %c0] : view<32x8xf16> -> vector<8xf16>
+  vector.store %va, %sa[%lane, %c0] : vector<8xf16>, view<32x8xf16>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %lv = vector.fragment.load<lhs> %sa16[%c0, %c0] shape [%c16, %c16] : view<16x16xf16> -> vector<8xf16>
+  %lhs = vector.fragment<lhs> %lv shape [%c16, %c16] : vector<8xf16>
+  %one = scalar.constant 1.0 : f16
+  %rv = vector.splat %one : vector<8xf16>
+  %rhs = vector.fragment<rhs> %rv shape [%c16, %c16] : vector<8xf16>
+  %z0 = scalar.constant 0.0 : f32
+  %av0 = vector.splat %z0 : vector<8xf32>
+  %acc = vector.fragment<init> %av0 shape [%c16, %c16] : vector<8xf32>
+  %res = vector.mma %lhs, %rhs, %acc : vector<8xf16>, vector<8xf16>, vector<8xf32>
+  %r0 = vector.extract %res[%c0] : vector<8xf32> -> f32
+  view.store %r0, %ov[%lane] : f32, view<32xf32>
+  kernel.return
+}

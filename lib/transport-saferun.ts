@@ -17,6 +17,7 @@ import { emitEvent } from "./events.ts";
 import * as br from "./boxrun.ts";
 import { STAGES, type Stage, appendBoxRun, boxDurationS, phaseMarkers } from "./boxruns.ts";
 import { type SpawnFn, type StepRequest, type StepResult, type Transport, registerTransport, spawnCollect, tailOf } from "./transport.ts";
+import { rdnaStep } from "./rdna/events.ts";
 
 interface ActiveRun { tag: string; box: string; cmd: string; lockName: string; lockId: string; pid: number; host: string; startedAt: string; expiresAt?: string; lastProbeAt?: number; stateDir: string; }
 /** How long the lock outlives a silent runner: the job's own limit on the box plus a margin; a day without one. */
@@ -84,6 +85,7 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     return empty(2);
   }
   const lockName = devices ? `${boxName}:${devices.join("+")}` : boxName;
+  const rdna = rdnaStep(cfg.stateDir, boxName, req, devices);
 
   let hadGap = false, keepActive = false;
   const activeDir = path.join(lockRootFor(cfg.stateDir), "gpu", boxName, "active");
@@ -176,6 +178,7 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     } catch (e) {
       say(`could not record the run in box-runs.jsonl: ${(e as Error).message}`);
     }
+    rdna.measure(rc, br.describeExit(rc, ran), ran, span("queued", "acquired"), gpuS);
     say(`${req.tag}: ${br.describeExit(rc, ran)}${extra}`);
     return { rc, out: runOut, log, phases, waitS: span("queued", "acquired"), gpuS, ...(gpuSUpperBound ? { gpuSUpperBound } : {}), ...(devices ? { devices } : {}), ...(ran ? { ran } : {}), files };
   };
@@ -235,13 +238,14 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
   // 2. The box's queue: the harness GPU lock for this box (or its device), by priority (loom-pi gpu status BOX shows it).
   // A short run (boxRun.shortS) goes ahead of longer ones of its priority; a lane's queued runs are capped per device.
   const short = !!req.timeoutS && req.timeoutS <= cfg.boxRun.shortS;
+  rdna.propose();
   await recoverStranded();
   stamp("queued");
   try {
     lock = await acquire(
       cfg.stateDir,
       lockName,
-      { who: req.who, purpose: req.cmd.slice(0, 120), priority: req.priority, timing: true, ...(short ? { short } : {}), ...(req.fill ? { fill: true } : {}) },
+      { who: req.who, purpose: req.cmd.slice(0, 120), priority: req.priority, timing: true, ...(short ? { short } : {}), ...(req.fill ? { fill: true } : {}), ...(rdna.runId ? { runId: rdna.runId } : {}) },
       { maxWaitMin: cfg.gpuLocks.maxWaitMin, maxQueuedPerLane: cfg.boxRun.maxQueuedPerLane, pollMs: test ? 50 : 5000, sleep: async (ms) => { await sleep(ms); await recoverStranded(); }, onWait: (why, pos) => say(`queued for ${lockName}: position ${pos} (${why})`) },
     );
     setHeld(lockName, undefined);

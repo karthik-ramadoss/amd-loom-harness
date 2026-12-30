@@ -127,7 +127,7 @@ usage:
                               --once runs one round now; otherwise starts the scheduled loop (job supervise-research)
   loom-pi gpu status [GPU] | lock GPU --purpose TEXT [--priority P] [--timing] [--eta MIN] [--who NAME] [--pid PID] [--wait S]
               [--hold-min N] | acquire GPU --purpose TEXT [lock options] | unlock|release GPU ID | run GPU [lock options] -- CMD...
-              | halt-clear BOX --reason TEXT | usage [--hours N] [WS...]
+              | halt-clear BOX --reason TEXT | usage [--hours N] [WS...] | report [--locks [PROJ=]DIR]... [--runs FILE]... [--improvements FILE] [--json]
                               one lock per GPU (lib/gpulock.ts; GPU:DEV for a box's device): waiters by priority
                               (trial, quality, replay, other) then first come; lock follows --pid (default: the calling
                               shell), or with --hold-min outlives it for N minutes; acquire waits for its turn and then
@@ -1287,6 +1287,18 @@ export async function main(argv) {
       const rows = [...new Set(dirs)].flatMap((d) => B.readBoxRuns(d));
       const to = Date.now();
       return void console.log(B.formatBoxUsage(B.boxUsage(rows, to - hours * 3_600_000, to), hours).join("\n"));
+    }
+    if (sub === "report") {
+      const U = await import("../lib/rdna/gpu-use.ts");
+      const o = options(opts.rest.slice(1), ["--locks", "--runs", "--improvements", "--since", "--until"], ["--json"]);
+      const locks = (o["--locks"] ?? (o["--runs"]?.length ? [] : [cfg.stateDir])).map((s) => {
+        const i = s.indexOf("=");
+        return i > 0 ? { project: s.slice(0, i), stateDir: path.resolve(cwd, s.slice(i + 1)) } : { stateDir: path.resolve(cwd, s) };
+      });
+      const runFiles = (o["--runs"] ?? []).map((p) => path.resolve(cwd, p));
+      const imp = o["--improvements"]?.[0] ? path.resolve(cwd, o["--improvements"][0]) : undefined;
+      const rep = U.readGpuUse({ locks, runFiles, improvementsFile: imp, since: o["--since"]?.[0], until: o["--until"]?.[0] });
+      return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : U.formatGpuUseReport(rep));
     }
     if (sub === "halt-clear") {
       // A person's call (lib/boxrun.ts): show the halt, check the box's health, then move HALT aside with who and why.

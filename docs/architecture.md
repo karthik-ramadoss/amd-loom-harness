@@ -779,6 +779,16 @@ Lean and a checker for their numbers. `discover verify` has that checker decide 
 `proofs/build.sh`; without it the answer is "not checked"), and says for each one it can't decide what is missing. Runs only
 when called.
 
+One thread per experiment (lib/thread.ts): an idea's id travels by itself from the note to the job, the box run, the result
+files, the package's identity and the conclusion (`threadId`), with how it was found (`threadBy`: given, the same lever or
+name, or only a guess from the words or because nothing else was open). `loom-pi thread ID` shows the whole way from any point
+of it, `--gaps` what is missing. Older records are tied together when read, each link with its certainty, and never
+rewritten. The commit is the folder's HEAD, with `dirty` when there were changes on top. An error in it never stops a job.
+
+Forecasts (lib/forecast.ts): an idea's `expectedGainPct`, or a range with `expectedGainRange`, plus what it rests on (`basis`:
+kernel_test, model, roofline, reference, guess). The result is added at the conclusion; `loom-pi forecasts` says per basis how
+often the result was inside the range, the median error and in which direction.
+
 Recipe memory (`recipes` {enabled, file}; on by default, file `~/.cache/loom-kb/recipes.jsonl`, never written under LOOM_DISTRO_TEST unless set; lib/recipes.ts): 8+ overseer interventions only pointed a lane at a sibling project's win. A kept lever note appends one line shared by every project: what (the note's first sentence), where (kernel stems), gain (`gainPct`, else the first "+X%"), conditions (its HELD-FIXED line), workspace, `$LOOM_MAIL_PROJECT`, model and model family (`qwen4`, `qwen3.8`). `loom_status` lists up to three recipes from other workspaces among its next ideas: the same kernel family as the lane's recent levers, ideas or hot spots first, then the same model family, newest first.
 
 Exploit, diversify, escalate (`rules.diversify`, `rules.escalate`; both 0, off, by default; lib/diversify.ts): every

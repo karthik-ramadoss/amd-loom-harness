@@ -38,6 +38,8 @@ import { typicalTrialMinutes } from "../lib/submit.ts";
 import { withFeature } from "../lib/features.ts";
 import { emitConcluded } from "../lib/rdna/events.ts";
 import { guardFailedPart, noticeOnNegativeVerdict } from "../lib/rdna/failed-part.ts";
+import { FORECAST_BASES } from "../lib/forecast.ts";
+import { guardThread, prepareNoteThread } from "../lib/thread.ts";
 
 const asList = (v: unknown): string[] => (v instanceof Set ? [...v] : Array.isArray(v) ? v : []).map(String);
 
@@ -150,7 +152,11 @@ export default function (piBase: ExtensionAPI) {
       target: Type.Optional(Type.String({ description: "kind idea: the kernel or family it targets (e.g. g_ink_moe_gu); kind ceiling: the kernel or family measured" })),
       ceilingPct: Type.Optional(Type.Number({ description: "kind ceiling: measured percent of its bandwidth or compute ceiling (from a microbenchmark or roofline, with the numbers in evidence). At 95% or more the kernel is closed in the ranking" })),
       expectedGainPct: Type.Optional(Type.Number({ description: "kind idea: the end-to-end gain you expect, percent (for levers with no single hot spot, e.g. draft acceptance)" })),
+      expectedGainRange: Type.Optional(Type.Tuple([Type.Number(), Type.Number()], { description: "Optional [low, high] forecast range in unit (default %)" })),
       metric: Type.Optional(Type.String({ description: "kind idea: the metric of expectedGainPct (default dec_tps)" })),
+      unit: Type.Optional(Type.String({ description: "Optional forecast unit (default %)" })),
+      basis: Type.Optional(StringEnum(FORECAST_BASES, { description: "Optional forecast basis: kernel_test, model, roofline, reference, or guess (inferred when omitted)" })),
+      threadId: Type.Optional(Type.String({ description: "Optional thread id (attached automatically for the common case)" })),
       text: Type.Optional(Type.String({ description: "The note, or the measured reason for a lever outcome" })),
       lever: Type.Optional(Type.String({ description: "Lever name (kind lever)" })),
       outcome: Type.Optional(StringEnum(["kept", "rejected", "inconclusive", "open"] as const)),
@@ -183,10 +189,19 @@ export default function (piBase: ExtensionAPI) {
       const { track: _track, ...note } = params as any;
       // Lever and idea notes are the lanes' trial record (lib/levernotes.ts): family, doors, roof, rules. Soft advice.
       const lev = note.kind === "lever" || note.kind === "idea" ? leverNote(c, into, note) : undefined;
-      const e = recordNote(into, { ...note, artifact, ...(lev?.fields ?? {}) });
+      const th = guardThread(c.stateDir, () =>
+        prepareNoteThread({
+          stateDir: c.stateDir,
+          cwd: c.workspace,
+          entries: into.read(),
+          params: { ...note, ...(lev?.fields ?? {}), artifact },
+          ...(t ? { extraStateDirs: [main.stateDir] } : {}),
+        }),
+      );
+      const e = recordNote(into, { ...note, artifact, ...(lev?.fields ?? {}), ...(th ?? {}) });
       const advice = lev ? lev.after(e) : [];
       if (note.kind === "lever" && note.outcome && note.outcome !== "open")
-        emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, workload: note.workload, withParts: note.withParts, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}`, ...(t ? { extraStateDirs: [main.stateDir], track: t.name } : {}) });
+        emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, workload: note.workload, withParts: note.withParts, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}`, ...(e.threadId ? { threadId: e.threadId } : {}), ...(t ? { extraStateDirs: [main.stateDir], track: t.name } : {}) });
       if (c.failedPartNotices && note.kind === "lever" && note.outcome === "rejected" && note.lever)
         guardFailedPart(c.stateDir, "verdict", () => {
           const fp = noticeOnNegativeVerdict(c.stateDir, String(note.lever), t ? { extraStateDirs: [main.stateDir] } : {});

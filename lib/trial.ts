@@ -28,6 +28,7 @@ import { readFaultLatch, stageTimeoutMs } from "./gpuhang.ts";
 import { protectedPackageNames } from "./pkgpin.ts";
 import { classifyReworkOutcome, fmtGainPct, fmtRegressedPct, openRework, type MetricOutcome } from "./rework.ts";
 import { bisectProvisionalBatch, promotionBatchDue, selectTrialGuards, shouldDeferGate, type ProvisionalKeep } from "./promotion.ts";
+import type { ThreadBy } from "./thread.ts";
 import { type Ledger, type LedgerEntry, UNMEASURED, comparable } from "./ledger.ts";
 import { type Decided, type PerfResult, type Round, confirmCheck, decide, fmtPct, focusMeasureCfg, largestGainPct, meanMetrics, outlierRounds, progressTracker, runRounds } from "./measure.ts";
 import { higherIsBetter, type PairedComparison } from "./stats.ts";
@@ -179,6 +180,10 @@ export interface TryInput {
   primary?: string[];
   /** loom_shootout (lib/shootout.ts): the variants measured against the champion; no commit = the frozen one. */
   shootout?: Array<{ name: string; commit?: string; env?: Record<string, string> }>;
+  /** Thread tracking (T1): carried automatically from active idea/lever through recipe steps to conclusion. */
+  threadId?: string;
+  /** How `threadId` was matched at submit time so readers never mistake a guess for an exact link. */
+  threadBy?: ThreadBy;
 }
 
 export interface StageRecord {

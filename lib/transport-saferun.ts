@@ -171,11 +171,16 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     const wallGpuS = span("acquired", "released"), boxS = boxDurationS(runOut, phases), gpuS = boxS ?? wallGpuS;
     const gpuSUpperBound = boxS === undefined && hadGap && wallGpuS > 0 ? true : undefined;
     try {
-      appendBoxRun(cfg.stateDir, {
+      const row = {
         ts: new Date(now()).toISOString(), tag: req.tag, box: boxName, ...(devices ? { devices } : {}), who: req.who, ...(req.lever ? { lever: req.lever } : {}),
         stage: (STAGES as readonly string[]).includes(req.stage ?? "") ? (req.stage as Stage) : "other", priority: req.priority, exit: rc, verdict: br.describeExit(rc, ran), phases, ...(own.marked.length ? { marked: own.marked } : {}),
         waitS: span("queued", "acquired"), gpuS, ...(gpuSUpperBound ? { gpuSUpperBound } : {}), ...(req.results?.length ? { results: req.results } : {}), ...(req.log ? { log: req.log } : {}), ...(screenRow ? { screen: screenRow } : {}),
-      });
+        ...(req.threadId ? { threadId: req.threadId } : {}), ...(req.threadBy ? { threadBy: req.threadBy } : {}), ...(req.jobName ? { jobName: req.jobName } : {}), ...(req.commit ? { commit: req.commit } : {}), ...(req.dirty ? { dirty: true } : {}), ...(req.identity ? { identity: req.identity } : {}),
+      };
+      appendBoxRun(cfg.stateDir, row);
+      if (req.trackStateDir && path.resolve(req.trackStateDir) !== path.resolve(cfg.stateDir)) {
+        try { appendBoxRun(req.trackStateDir, row); } catch { /* mirror is best-effort */ }
+      }
     } catch (e) {
       say(`could not record the run in box-runs.jsonl: ${(e as Error).message}`);
     }
@@ -385,7 +390,7 @@ export const saferun: Transport = {
     const r = await runBoxStep(
       cfg,
       req.box,
-      { tag: req.tag, cmd: req.cmd, priority: req.priority ?? "trial", device: req.device, timeoutS: req.timeoutS, who: req.who, lever: req.lever, stage: req.stage, results: req.results },
+      { tag: req.tag, cmd: req.cmd, priority: req.priority ?? "trial", device: req.device, timeoutS: req.timeoutS, who: req.who, lever: req.lever, stage: req.stage, results: req.results, ...(req.threadId ? { threadId: req.threadId } : {}), ...(req.threadBy ? { threadBy: req.threadBy } : {}), ...(req.commit ? { commit: req.commit } : {}), ...(req.dirty ? { dirty: true } : {}), ...(req.identity ? { identity: req.identity } : {}) },
       { spawn: deps.spawn, now: deps.now, sleep: deps.sleep, out: deps.out, err: deps.out },
     );
     const dir = stepDir(cfg, req);

@@ -20,6 +20,7 @@ export interface RdnaEventBase {
   version: typeof RDNA_EVENT_VERSION;
   eventId: string;
   runId?: string;
+  threadId?: string;
   ts: string;
   project: string;
   unknown?: string[];
@@ -222,7 +223,7 @@ const mentionsAny = (hayNorm: string, names: string[]) =>
   names.some((n) => new RegExp(`(?<![a-z0-9-])${esc(n)}(?![a-z0-9-])`).test(hayNorm));
 
 /** Record a concluded lever outcome, tied only by exact lever name or specific named job/tag in the note's text. */
-export function emitConcluded(stateDir: string, n: { noteId: string; lever: string; outcome: string; gainPct?: number; stage?: string; workload?: string; withParts?: string[]; text: string; extraStateDirs?: string[]; track?: string }): boolean | undefined {
+export function emitConcluded(stateDir: string, n: { noteId: string; lever: string; outcome: string; gainPct?: number; stage?: string; workload?: string; withParts?: string[]; text: string; extraStateDirs?: string[]; track?: string; threadId?: string }): boolean | undefined {
   return guardRdna(stateDir, () => {
     if (!isRdnaShadow(stateDir)) return false;
     const norm = n.lever.trim().toLowerCase();
@@ -240,24 +241,25 @@ export function emitConcluded(stateDir: string, n: { noteId: string; lever: stri
         else if (mentionsAny(hayNorm, runNames(e, wsTag))) runs.push({ runId: e.runId, how: "named" });
       }
     }
-    return emitRdnaEvent<RdnaConcludedEvent>(stateDir, { type: "concluded", noteId: n.noteId, lever: n.lever, outcome: n.outcome, gainPct: typeof n.gainPct === "number" ? n.gainPct : undefined, stage: n.stage, workload: n.workload, withParts: n.withParts, runs }) ?? false;
+    return emitRdnaEvent<RdnaConcludedEvent>(stateDir, { type: "concluded", noteId: n.noteId, lever: n.lever, outcome: n.outcome, gainPct: typeof n.gainPct === "number" ? n.gainPct : undefined, stage: n.stage, workload: n.workload, withParts: n.withParts, runs, ...(n.threadId ? { threadId: n.threadId } : {}) }) ?? false;
   });
 }
 
 /** Step tracker for runBoxStep (pre-lock propose when direct, plus measured in done). */
-export function rdnaStep(stateDir: string, box: string, req: { tag: string; who?: string; stage?: string; lever?: string; priority?: string; timeoutS?: number }, devices?: string[]) {
+export function rdnaStep(stateDir: string, box: string, req: { tag: string; who?: string; stage?: string; lever?: string; priority?: string; timeoutS?: number; threadId?: string }, devices?: string[]) {
   const runId = guardRdna(stateDir, () => (isRdnaShadow(stateDir) ? (process.env.LOOM_RDNA_RUN_ID || newRunId()) : undefined));
+  const threadId = req.threadId ?? (process.env.LOOM_THREAD_ID?.trim() || undefined);
   let proposed = !!process.env.LOOM_RDNA_RUN_ID;
   const propose = () => guardRdna(stateDir, () => {
     if (!runId || proposed) return false;
     proposed = true;
-    emitProposed(stateDir, { runId, route: "safeRun", source: "runBoxStep", tag: req.tag, who: req.who, box, targetSet: devices ? devices.map((d) => `${box}:${d}`) : [box], leaseExpected: true, stage: req.stage, lever: req.lever, priority: req.priority, timeoutS: req.timeoutS });
+    emitProposed(stateDir, { runId, ...(threadId ? { threadId } : {}), route: "safeRun", source: "runBoxStep", tag: req.tag, who: req.who, box, targetSet: devices ? devices.map((d) => `${box}:${d}`) : [box], leaseExpected: true, stage: req.stage, lever: req.lever, priority: req.priority, timeoutS: req.timeoutS });
     return true;
   });
   const measure = (exitCode: number, verdict: string, ran: boolean, waitS: number, gpuS: number) => guardRdna(stateDir, () => {
     if (!runId) return;
     propose();
-    emitMeasured(stateDir, { runId, route: "safeRun", tag: req.tag, box, devices, stage: req.stage, lever: req.lever, exitCode, verdict, ran, waitS, gpuS });
+    emitMeasured(stateDir, { runId, ...(threadId ? { threadId } : {}), route: "safeRun", tag: req.tag, box, devices, stage: req.stage, lever: req.lever, exitCode, verdict, ran, waitS, gpuS });
   });
   return { runId, propose, measure };
 }
@@ -275,13 +277,13 @@ export const resolveTargetSet = (stateDir: string, box?: string, device?: string
   return want.every((d) => devs.includes(d)) ? want.map((d) => `${box}:${d}`) : [box];
 };
 
-export function rdnaOnJobStart(stateDir: string, p: { name: string; cmd: string; box?: string; device?: string; safeRun?: boolean; locked?: boolean; tag?: string; track?: string; stage?: string; lever?: string; priority?: string; timeoutS?: number; roofPctBefore?: number; pkg?: string; parts?: string[]; workload?: string }): string | undefined {
+export function rdnaOnJobStart(stateDir: string, p: { name: string; cmd: string; box?: string; device?: string; safeRun?: boolean; locked?: boolean; tag?: string; track?: string; stage?: string; lever?: string; priority?: string; timeoutS?: number; roofPctBefore?: number; pkg?: string; parts?: string[]; workload?: string; threadId?: string }): string | undefined {
   return guardRdna(stateDir, () => {
     if (!isRdnaShadow(stateDir)) return undefined;
     const runId = newRunId();
     const route: RdnaRoute = p.box ? (p.safeRun ? "safeRun" : "boxJob") : p.locked ? "localGpu" : isRawSshCommand(p.cmd) ? "ssh" : "local";
     const targetSet = resolveTargetSet(stateDir, p.box, p.device, p.locked);
-    emitProposed(stateDir, { runId, route, source: "job_start", jobName: p.name, tag: p.tag, track: p.track, box: p.box, targetSet, leaseExpected: route !== "ssh" && route !== "local", stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: p.roofPctBefore, pkg: p.pkg, parts: p.parts, workload: p.workload });
+    emitProposed(stateDir, { runId, ...(p.threadId ? { threadId: p.threadId } : {}), route, source: "job_start", jobName: p.name, tag: p.tag, track: p.track, box: p.box, targetSet, leaseExpected: route !== "ssh" && route !== "local", stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: p.roofPctBefore, pkg: p.pkg, parts: p.parts, workload: p.workload });
     activeJobs.set(jobKey(stateDir, p.name), { runId, route, tag: p.tag, box: p.box, lever: p.lever, stage: p.stage });
     return runId;
   });

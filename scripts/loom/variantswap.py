@@ -173,6 +173,7 @@ class SwapSession:
     def __init__(self, url, model, ids, current, stage_s=0.0, clock=time.monotonic, timeout=600):
         self.url, self.model, self.ids, self.current = url.rstrip("/"), model, dict(ids), current
         self.stage_s, self.clock, self.timeout = stage_s, clock, timeout
+        self.compilation = None  # what the server says it compiled for B: {"kernels": n, "reused_kernels": m, ...}
 
     def _http(self, path, body=None, headers=None, timeout=None):
         req = urllib.request.Request(self.url + path, data=None if body is None else json.dumps(body).encode(),
@@ -221,6 +222,7 @@ def prepare_session(url, pkg_a, pkg_b, *, preset=None, tmp_dir=None, import_cxx=
         err = (var.get("error") if isinstance(var, dict) else None) or (sd.get("error") if isinstance(sd, dict) else None)
         raise RuntimeError(f"stage B failed ({sc}): {err.get('message') if isinstance(err, dict) and err.get('message') else sd}")
     sess.ids["B"], sess.stage_s = var["id"], round(clock() - t0, 3)
+    sess.compilation = var.get("compilation") if isinstance(var.get("compilation"), dict) else None
     return sess
 
 def main(argv=None):
@@ -236,7 +238,7 @@ def main(argv=None):
             s = prepare_session(ns.url, ns.a, ns.b, preset=ns.preset, tmp_dir=ns.tmp_dir, import_cxx=ns.import_cxx)
             st = {"url": s.url, "model": s.model, "ids": s.ids, "current": s.current, "stage_s": s.stage_s}
             Path(ns.state).write_text(json.dumps(st), encoding="utf-8")
-            res = {"ok": True, **st}
+            res = {"ok": True, **st, **({"compilation": s.compilation} if s.compilation else {})}
         else:
             st = json.loads(Path(ns.state).read_text(encoding="utf-8"))
             s = SwapSession(st["url"], st["model"], st["ids"], st["current"])

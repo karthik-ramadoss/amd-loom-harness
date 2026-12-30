@@ -34,6 +34,10 @@ usage:
   loom-pi leads [add [--update] FILE | link LEAD-ID TRIAL... | reject LEAD-ID --reason TEXT | credits]
                               list leads and their status; add cards from a JSON array or JSONL file (prose
                               ideas with credits; code is refused); print CREDITS.md
+  loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... [--before ISO]
+              | card ID [--roots DIR]... | list [--state S] [--by-headroom] [--roots DIR]... | stats [--roots DIR]...
+                              read-only cross-project knowledge store (lib/knowledge/): computed mechanism cards,
+                              six closure states, <=6 cards / <=1800 chars, every number tied to its source line
   loom-pi digest [--changed | --wait [--heartbeat MIN] [--every S]] [--project NAME] [--memo NAME|FILE] [WORKSPACE...]
                               one line per workspace (session, champion, item, trials, jobs with its tracks', inbox,
                               block, and stall flags once a threshold is crossed: OVERDUE job, STALE-BLOCK, idle /
@@ -166,6 +170,17 @@ usage:
                               package identity, or result file); --gaps lists missing steps
   loom-pi forecasts [--by basis|metric] [--dirs DIR,...] [--json]
                               forecast calibration per basis (or metric): in-range hit rate, median error, bias
+  loom-pi compare BASE CAND [CAND...] [--starts 6] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json]
+              | compare judge FILE [--allow-words-differ] [--json]
+                              the standard comparison of package folders (a base and one to three candidates) in one
+                              running server (lib/compare.ts): several server starts, each staging every arm, in a
+                              rotating order, through the variants API and running them in a palindrome; the verdict
+                              (faster, slower, no difference, per arm pair and primary metric) is the mean of the
+                              per-start differences with its 95% margin, no verdict under 4 starts. It stops, saying
+                              why, when the packages cannot be swapped in one server. The GPU lock is held for one
+                              start at a time; --budget-s covers everything; the result file (--out, default under the
+                              state directory) is written after every attempt and a second call with it goes on
+                              where it stopped; judge reads one
   loom-pi scout [--max N] [--query TERM]...
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
@@ -197,7 +212,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "compare", "know"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1571,6 +1586,60 @@ export async function main(argv) {
       return void console.log(JSON.stringify(d, null, 2));
     }
     throw new Error("usage: loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson ...");
+  }
+  if (opts.cmd === "compare") {
+    const C = await import("../lib/compare.ts");
+    const o = options(opts.rest, ["--starts", "--budget-s", "--focus", "--out"], ["--json", "--allow-words-differ"]);
+    const usage = "usage: loom-pi compare BASE CAND [CAND...] [--starts N] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json] | compare judge FILE [--allow-words-differ] [--json]";
+    const allowWordsDiffer = !!o["--allow-words-differ"];
+    if (o._[0] === "judge") {
+      if (o._.length !== 2) throw new Error(usage);
+      const j = C.judge(JSON.parse(fs.readFileSync(path.resolve(cwd, o._[1]), "utf-8")), { allowWordsDiffer });
+      return void console.log(o["--json"] ? JSON.stringify(j, null, 2) : C.formatJudged(j));
+    }
+    if (o._.length < 2) throw new Error(usage);
+    const { loadConfig } = await import("../lib/config.ts");
+    const { defaultRunner } = await import("../lib/exec.ts");
+    const { systemProbe } = await import("../lib/gpu.ts");
+    const cfg = loadConfig(findWorkspace(cwd));
+    const num = (k) => (o[k] ? Number(o[k].at(-1)) : undefined);
+    const file = path.resolve(cwd, o["--out"]?.at(-1) ?? path.join(cfg.stateDir, "compare", `compare-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}.json`));
+    const log = (line) => console.error(line);
+    const r = await C.runCompare(
+      { cfg, run: defaultRunner, probe: systemProbe(cfg, defaultRunner), sleep: (ms) => new Promise((res) => setTimeout(res, ms)), gpu: C.compareLock(cfg, { log }), log },
+      { base: path.resolve(cwd, o._[0]), candidates: o._.slice(1).map((p) => path.resolve(cwd, p)), file, starts: num("--starts"), budgetS: num("--budget-s"), focus: o["--focus"]?.at(-1), allowWordsDiffer },
+    );
+    const j = C.judge(r.file);
+    if (o["--json"]) console.log(JSON.stringify({ file, stopped: r.stopped, ...(r.detail ? { detail: r.detail } : {}), ...j }, null, 2));
+    else console.log(`${C.formatJudged(j)}\nresult file: ${file}${r.stopped === "done" ? "" : `\nstopped: ${r.stopped}: ${r.detail ?? ""}`}`);
+    process.exitCode = r.stopped === "done" || r.stopped === "budget" ? 0 : 1;
+    return;
+  }
+  if (opts.cmd === "know") {
+    const { loadConfig } = await import("../lib/config.ts");
+    const K = await import("../lib/knowledge/index.ts");
+    const o = options(opts.rest, ["--kernel", "--gpu", "--format", "--state", "--roots", "--before", "--limit"], ["--by-headroom", "--no-recipes", "--json"]);
+    const sub = o._[0];
+    const cfg = loadConfig(findWorkspace(cwd));
+    const store = K.loadKnowledgeForConfig(cfg, { roots: o["--roots"], cwd, beforeTs: o["--before"]?.[0], includeRecipes: !o["--no-recipes"] });
+    if (sub === "find") {
+      const q = { text: o._.slice(1).join(" "), kernel: o["--kernel"]?.[0], gpu: o["--gpu"]?.[0], format: o["--format"]?.[0], limit: o["--limit"] ? Number(o["--limit"][0]) : undefined };
+      const hits = K.findCards(store.cards, q);
+      return void console.log(o["--json"] ? JSON.stringify(hits.map((h) => ({ id: h.card.id, state: h.state, isOpen: h.isOpen, stateGpu: h.stateGpu, partScope: Boolean(h.card.partScope), score: Number(h.score.toFixed(2)), crossGpu: h.crossGpu, source: h.bestObs?.source })), null, 2) : K.formatFind(hits, q));
+    }
+    if (sub === "card") {
+      const c = store.byId.get(o._[1] ?? "");
+      if (!c) throw new Error(`unknown card ${JSON.stringify(o._[1] ?? "")} (run loom-pi know list)`);
+      return void console.log(o["--json"] ? JSON.stringify(c, (_k, v) => (v instanceof Set ? [...v] : v), 2) : K.formatCard(c));
+    }
+    if (sub === "list") {
+      const st = o["--state"]?.[0], lo = { state: st, byHeadroom: Boolean(o["--by-headroom"]), limit: o["--limit"] ? Number(o["--limit"][0]) : undefined };
+      if (st && !K.CARD_STATES.includes(st)) throw new Error(`--state must be one of ${K.CARD_STATES.join(", ")}`);
+      if (o["--json"]) return void console.log(JSON.stringify(K.listCards(store.cards, lo).map((c) => ({ id: c.id, state: c.state, isOpen: c.isOpen, headroomPct: c.headroomPct, obs: c.observations.length })), null, 2));
+      return void console.log(K.formatList(store.cards, lo));
+    }
+    if (sub === "stats") return void console.log(o["--json"] ? JSON.stringify({ ...store.loaded.byOrigin, filesRead: store.loaded.filesRead, tornLines: store.loaded.tornLines, elapsedMs: store.loaded.elapsedMs, cards: store.cards.length }, null, 2) : K.formatStats(store.loaded, store.cards));
+    throw new Error("usage: loom-pi know find TEXT [--kernel K] [--gpu G] [--format F] [--roots DIR]... | card ID | list [--state S] [--by-headroom] | stats");
   }
   if (opts.cmd === "lint") {
     const { loadConfig } = await import("../lib/config.ts");

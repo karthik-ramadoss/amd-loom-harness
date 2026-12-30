@@ -108,7 +108,11 @@ echo "$! $J/$tag.log"
     const boxRunFiles = fs.existsSync(path.join(sd, "box-run"))
       ? fs.readdirSync(path.join(sd, "box-run")).sort().map((f) => readNorm(path.join(sd, "box-run", f)))
       : [];
-    const jobFiles = fs.readdirSync(path.join(sd, "jobs")).sort().map((f) => [f, readNorm(path.join(sd, "jobs", f))]);
+    // The extension's timer announces finished jobs in batches: wait until it has seen all of them, and compare them as a set.
+    const announced = () => (fs.existsSync(path.join(sd, "jobs", ".announced")) ? (JSON.parse(fs.readFileSync(path.join(sd, "jobs", ".announced"), "utf-8")) as string[]).sort() : []);
+    for (let i = 0; i < 1200 && announced().length < startAnswers.length; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(announced().length, startAnswers.length, "every finished job is announced");
+    const jobFiles = fs.readdirSync(path.join(sd, "jobs")).sort().map((f) => [f, f === ".announced" ? announced().map(norm).sort().join() : readNorm(path.join(sd, "jobs", f))]);
 
     return {
       sd,

@@ -156,7 +156,8 @@ export async function runBoxStep(cfg: LoomConfig, boxName: string, req: br.BoxRu
     if (!req.jobMeta) return;
     try {
       const m = JSON.parse(fs.readFileSync(req.jobMeta, "utf-8"));
-      fs.writeFileSync(req.jobMeta, JSON.stringify({ ...m, phases: { ...m.phases, ...phases } }));
+      // In one step: job_status reads it at any moment, and half a file means a job that does not exist.
+      writeAtomic(req.jobMeta, { ...m, phases: { ...m.phases, ...phases } });
     } catch {
       // no meta (run by hand)
     }

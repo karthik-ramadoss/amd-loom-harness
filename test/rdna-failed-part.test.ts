@@ -12,9 +12,9 @@ import { setTrace } from "../lib/shared.ts";
 import { Trace } from "../lib/trace.ts";
 import { tmp } from "./helpers.ts";
 
-function makeWorkspace(mode: "off" | "shadow" = "shadow") {
+function makeWorkspace(mode: "off" | "shadow" = "shadow", notices = true) {
   const ws = tmp(`rdna-fp-${mode}-`);
-  fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: ".", model: "test-model", rdnaAdmission: { mode } }));
+  fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: ".", model: "test-model", rdnaAdmission: { mode }, failedPartNotices: notices }));
   const sd = path.join(ws, ".loom-distro");
   fs.mkdirSync(sd, { recursive: true });
   return { ws, sd };
@@ -287,4 +287,23 @@ test("only the latest verdict per part counts (r1 rejected -> r2 kept gives no n
   const qTwice = noticeOnPackageQueued(sd2, { pkg: "p3", parts: ["p-twice"] });
   assert.equal(qTwice.failedParts.length, 1);
   assert.equal(qTwice.failedParts[0].test, "new-stage");
+});
+
+test("failedPartNotices is off by default: the same steps give no notice and no event", async () => {
+  const { ws, sd } = makeWorkspace("shadow", false);
+  const { tools, shutdown } = await loadTools(ws);
+  const store = new JobStore(path.join(sd, "jobs"));
+  try {
+    recordPackageParts(sd, "bundle-7", ["attn-v2", "multi-chat-rule"], "2026-01-15T08:00:00Z");
+    await tools.job_start.execute("j1", { name: "b7-gate-1", cmd: "sleep 30", pkg: "bundle-7" }, undefined, undefined, { cwd: ws });
+    const note = await tools.loom_note.execute("n1", { kind: "lever", lever: "multi-chat-rule", outcome: "rejected", stage: "mc-screen-r2", text: "8 chats -1.8%/-2.2% vs +1.0% bar" }, undefined, undefined, { cwd: ws });
+    const known = await tools.job_start.execute("j2", { name: "b7-gate-2", cmd: "echo ok", pkg: "bundle-7" }, undefined, undefined, { cwd: ws });
+    const unknown = await tools.job_start.execute("j3", { name: "other-gate", cmd: "echo pkgs/some-package" }, undefined, undefined, { cwd: ws });
+    for (const r of [note, known, unknown]) assert.doesNotMatch(r.content[0].text, /Notice \(advisory\)/);
+    const events = path.join(sd, "events.jsonl");
+    assert.doesNotMatch(fs.existsSync(events) ? fs.readFileSync(events, "utf-8") : "", /failed-part/);
+    await store.stop("b7-gate-1");
+  } finally {
+    await shutdown();
+  }
 });

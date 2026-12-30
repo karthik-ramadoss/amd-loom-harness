@@ -187,7 +187,7 @@ export default function (piBase: ExtensionAPI) {
       const advice = lev ? lev.after(e) : [];
       if (note.kind === "lever" && note.outcome && note.outcome !== "open")
         emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, workload: note.workload, withParts: note.withParts, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}`, ...(t ? { extraStateDirs: [main.stateDir], track: t.name } : {}) });
-      if (note.kind === "lever" && note.outcome === "rejected" && note.lever)
+      if (c.failedPartNotices && note.kind === "lever" && note.outcome === "rejected" && note.lever)
         guardFailedPart(c.stateDir, "verdict", () => {
           const fp = noticeOnNegativeVerdict(c.stateDir, String(note.lever), t ? { extraStateDirs: [main.stateDir] } : {});
           if (fp.text) { advice.push(fp.text); emitEvent(c, "failed-part", fp.text, { part: note.lever, packages: fp.packages, waitingJobs: fp.waitingJobs }); }

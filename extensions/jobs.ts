@@ -214,7 +214,7 @@ export default function (piBase: ExtensionAPI) {
       const evCfg = p.box ? cfg : w.cfg;
       const rdnaRunId = evCfg && isRdnaShadow(evCfg.stateDir) ? rdnaOnJobStart(evCfg.stateDir, { name: p.name, cmd: p.cmd, box: p.box, device: p.device, safeRun, locked, tag, track: w.track, stage: p.stage, lever: p.lever, priority: p.priority, timeoutS: p.timeoutS, roofPctBefore: roofBefore(w.cfg, p.lever), pkg: p.pkg, parts: p.parts, workload: p.workload }) : undefined;
       if (rdnaRunId && typeof p.timeoutS === "number" && p.timeoutS >= MIN_DECIDE_TIMEOUT_S) rdnaDecideJob(w.cfg, evCfg.stateDir, { runId: rdnaRunId, cmd: p.cmd, cwd: w.cwd ?? ctx.cwd, timeoutS: p.timeoutS, lever: p.lever, box: p.box, device: p.device, locked });
-      const fpNotice = evCfg ? guardFailedPart(evCfg.stateDir, "queued", () => {
+      const fpNotice = evCfg?.failedPartNotices ? guardFailedPart(evCfg.stateDir, "queued", () => {
         const n = noticeOnPackageQueued(evCfg.stateDir, { pkg: p.pkg, parts: p.parts, cmd: p.cmd }, w.track && cfg ? { extraStateDirs: [w.cfg.stateDir, cfg.stateDir] } : {});
         if (n.text) emitEvent(evCfg, "failed-part", n.text, { job: p.name, pkg: p.pkg, status: n.status });
         return n;

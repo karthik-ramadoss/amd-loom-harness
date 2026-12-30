@@ -29,8 +29,8 @@ import {
   type SessionRoots,
   type UsageTurn,
 } from "./session-usage.ts";
-import { mentionsIdent, normId } from "./thread.ts";
-import { readThreadsWithMeta, type ThreadCertainty, type ThreadRecord } from "./thread-view.ts";
+import { mentionsIdent, normId, type ThreadCertainty } from "./thread.ts";
+import { readThreadsWithMeta, type ThreadRecord } from "./thread-view.ts";
 import { redact } from "./trace.ts";
 
 export interface TokenRates {

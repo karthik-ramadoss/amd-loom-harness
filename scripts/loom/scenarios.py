@@ -36,6 +36,7 @@ import threading
 import time
 
 import requests
+import urllib3
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from loomserve import Server, model_id, skills_scripts  # noqa: E402
@@ -115,8 +116,9 @@ def request(url, prompt, cancel_after=None):
                     finish = ch.get("finish_reason") or finish
                 if cancel_after and chunks >= cancel_after:
                     return {"status": 200, "cancelled": True, "text": text, "chunks": chunks}
-    except requests.exceptions.RequestException as e:
-        # A read timeout mid-stream surfaces as a ConnectionError wrapping urllib3's ReadTimeoutError.
+    except (requests.exceptions.RequestException, urllib3.exceptions.HTTPError) as e:
+        # A read timeout mid-stream is urllib3's own ReadTimeoutError: iter_sse_lines reads below requests, which
+        # would have wrapped it.
         if isinstance(e, requests.exceptions.ReadTimeout) or "Read timed out" in str(e):
             return {"status": None, "error": f"stalled: no bytes for {a.stall_s:.0f}s after {chunks} chunks (a hang)", "text": text}
         return {"status": None, "error": f"{type(e).__name__}: {str(e)[:200]}", "text": text}

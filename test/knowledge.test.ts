@@ -253,9 +253,9 @@ test("findCards matches synonyms, suppresses noise, gates cross-GPU wins, and ca
   }
 });
 
-test("config defaults knowledge.hints to false and loom-pi know CLI serves stats, list, find, card", () => {
+test("knowledge.roots is empty by default and loom-pi know CLI serves stats, list, find, card", () => {
   const cfg = resolveConfig({}, { cwd: "/tmp", home: "/tmp" });
-  assert.deepEqual(cfg.knowledge, { roots: [], hints: false });
+  assert.deepEqual(cfg.knowledge, { roots: [] });
 
   const dir = mkTmp();
   try {

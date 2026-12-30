@@ -734,6 +734,38 @@ GPU locks are re-entrant for the holder's children: acquire() records the lock i
 Closed doors from lever notes (`closedDoors.notes`, on by default and independent of `enabled`; lib/levernotes.ts): since 11-30 lanes conclude levers with `loom_note kind:"lever"`, not loom_try, so the log above stayed empty and REJECTED.md was kept by hand while 19% of rejects were re-tried. A lever note with outcome rejected now appends a door to the same log (`closedDoors.file`, so a project's lanes can point at one shared file, or read each other through `share`): its family keys, the stage it died at (`stage`, else "killed/closed/rejected at ..." or the deepest rung the text names), the first signed effect with its CI, the target's %-of-roof, its HELD-FIXED / NEGATIVES / DISPROOF lines, and with `conditions` what was held fixed. Family: each kernel the note cites as `@name` reduced to a stem (its first three tokens that are not shape or variant parameters such as le16, m16, 8w, q4k, f16, v2: `@hc_fused_cdu_le16` and `@q6_hc_fused_cdu_le4` are both `hc_fused_cdu`; with fewer than two such tokens the leading raw tokens, `q4_s4_gate`), plus the lever name's first two non-parameter tokens (`hc_down_ss_m16_g4_8w` -> `hc_down`). Two levers are one family when they have the same name, share a stem (equal stems only: a two-token stem such as `flash_next` would absorb every longer kernel), or name no kernel and share the prefix. A lever note with outcome open, an idea, or a non-keep whose family matches a door gets the door back ("what differs this time?"); the `mechanism` parameter answers it and is kept on the row. Advice, never a refusal (user decision 2026-11-30). `scripts/seed-closed-doors.mjs [--rejected REJECTED.md] WS` also imports past rejected lever notes and a REJECTED.md (one door per `##`/`###` section), idempotently.
 Roof check (`leverRules.roofHeadroomPct`, default 15, 0 off; lib/levernotes.ts roofFor): 47 rejects were no-ops at the ceiling, and kernels at 91.8-101.5% of their roof were rebuilt before anyone looked. A lever or idea on a kernel takes its current %-of-roof from `roofPct` when the note cites it, else the newest `loom_note kind ceiling` of the same kernel family, else the champion's latest profile family that holds the kernel; the figure is recorded on the row (`roofPct`) and on its closed door. A proposal (lever outcome open, an idea, a `loom_implement` brief, before the build) with less headroom than the bar gets a warning (say what the roof does not bound, or pick a target with headroom); a lever or idea with no figure is asked for one (not the implementer brief). Advice, never a block.
 Streak and family rules for lever notes (`leverRules.streak` default 4, `familyRejects` default 3 within `familyWindowH` 24 h; 0 turns each off; lib/levernotes.ts ruleState): `rules.streak` (lib/streak.ts, same cause repeated) and `rules.diversify` (lib/diversify.ts) read loom_try trial rows only, so with lanes on loom_note they never fired, and lanes ran 12-15 non-keeps over 35-37 h. Here the lane's own lever conclusions count (newest row per lever name; open levers neither extend nor end a run; a keep ends it), and families count across the shared door log. A non-keep that puts a rule in force says so in its result; then a proposal (open lever, idea, loom_implement brief) of the same source class on a family the streak already hit, or in a family with `familyRejects` rejects in the window, is asked to come from another family or source class (spec-decode, reference port, algorithmic vs kernel micro-opt; from the lever name when it names a kernel, else its text; `source` overrides) or to carry a one-paragraph `mechanism`, which the row keeps. Soft and overridable (the paragraph is the reason); never a refusal. `loom-pi status` shows the lane's lever health under PROGRESS: kept of concluded, the current non-keep streak, and the champion-curve AUC over `leverRules.aucWindowH` (48 h): the cumulative kept gain (`gainPct` on the keep's note, else the first "+X%" in its reason, a rough figure) integrated over the window and divided by it, so early gains that stay count more and a lane with no keep in the window reads 0.
+Box runs after a lost connection (lib/transport-saferun.ts): the box's lock lasts until the box says the job has ended or
+its `timeoutS` plus two minutes has passed (a day without one), not until the local process ends. The next box run there
+asks about stranded jobs (at most once a minute each), saves their result under `.loom-distro/box-run/TAG.result.json` and
+frees the lock; the same tag with the same command picks the job up. `job_stop` ends our side only: the lock stays while
+the job may still be running on the box.
+
+`loom-pi wait-ready URL [--pid PID] [--timeout S] [--log FILE]` (scripts/loom/loomserve.py): waits for loom-serve and ends as
+soon as the outcome is known: 0 ready, 3 loading failed, 4 process gone, 5 timeout. For scripts that start a server.
+
+`measure.swap` (default false; lib/warm.ts, scripts/loom/variantswap.py): the perf and confirm stages compare both versions
+inside one running server, when nothing but bodies of `kernel.def` and `command.def` differs. Anything else, and prefill
+measurements, go the normal way with the reason in the stage's detail. A failed switch makes the trial unmeasured. The
+server swaps on its first device only.
+
+`rdnaAdmission` ({mode: "off" | "shadow"}; default off; lib/rdna/): in shadow mode the harness records per run who held
+which lock and how it ended (`.loom-distro/rdna-admission/v1/events.jsonl`), and for jobs of five minutes or more whether a
+rule would have questioned them. It never stops, delays or reorders a job. `loom-pi gpu report` adds up GPU time over
+projects from locks and run logs, with or without that record.
+
+`failedPartNotices` (default false; lib/rdna/failed-part.ts): when a part is rejected, the answer names the built packages and
+waiting jobs that contain it; when a package is queued, its parts that were rejected before. Advice only. Packages say what
+they contain with job_start's `pkg` and `parts`.
+
+`node tools/rdna-launch-check.mjs FILE.loom` (lib/rdna/launch.ts): checks each launch of a `check.case` against what the
+kernel assumes about its sizes and buffers, with the compiler and without a GPU.
+
+`loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson` (lib/discover/, proofs/): works backwards from a
+target over a model of one step. Exclusions name the assumptions they rest on; `proofs/discover` holds the rules proved in
+Lean and a checker for their numbers. `discover verify` has that checker decide every exclusion again (build it once with
+`proofs/build.sh`; without it the answer is "not checked"), and says for each one it can't decide what is missing. Runs only
+when called.
+
 Recipe memory (`recipes` {enabled, file}; on by default, file `~/.cache/loom-kb/recipes.jsonl`, never written under LOOM_DISTRO_TEST unless set; lib/recipes.ts): 8+ overseer interventions only pointed a lane at a sibling project's win. A kept lever note appends one line shared by every project: what (the note's first sentence), where (kernel stems), gain (`gainPct`, else the first "+X%"), conditions (its HELD-FIXED line), workspace, `$LOOM_MAIL_PROJECT`, model and model family (`qwen4`, `qwen3.8`). `loom_status` lists up to three recipes from other workspaces among its next ideas: the same kernel family as the lane's recent levers, ideas or hot spots first, then the same model family, newest first.
 
 Exploit, diversify, escalate (`rules.diversify`, `rules.escalate`; both 0, off, by default; lib/diversify.ts): every

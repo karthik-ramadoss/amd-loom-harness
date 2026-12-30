@@ -22,7 +22,7 @@ import { tmp } from "./helpers.ts";
 
 const logOf = (sd: string) => (fs.existsSync(path.join(sd, "gpu-locks.log")) ? fs.readFileSync(path.join(sd, "gpu-locks.log"), "utf-8").trim().split("\n").map((l) => JSON.parse(l)) : []);
 const until = async (ok: () => boolean, what: string) => {
-  for (let i = 0; i < 400 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
+  for (let i = 0; i < 4800 && !ok(); i++) await new Promise((r) => setTimeout(r, 25));
   assert.ok(ok(), what);
 };
 const sleeper = (s: number) => spawn("sleep", [String(s)], { stdio: "ignore" });

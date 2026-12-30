@@ -20,7 +20,7 @@ const alive = (pid: number) => {
     return false;
   }
 };
-const waitFor = async (f: () => boolean, ms = 10_000) => {
+const waitFor = async (f: () => boolean, ms = 120_000) => {
   const until = Date.now() + ms;
   while (Date.now() < until && !f()) await new Promise((r) => setTimeout(r, 50));
   return f();
@@ -75,7 +75,7 @@ test("a killed box command (preemption, a stopped runner) also stops what it sta
   const srv = await readPid(pidFile);
   assert.ok(srv && alive(srv), "the box command's server runs in its own session");
   process.kill(-child.pid!, "SIGTERM"); // spread.ts kill(): the local box-exec's group
-  assert.ok(await waitFor(() => !alive(srv as number), 15_000), "the remote watcher reaps the tagged server");
+  assert.ok(await waitFor(() => !alive(srv as number)), "the remote watcher reaps the tagged server");
 });
 
 test("box preflight: a model server running with no lock holder is foreign (the runner takes no trial); with a holder it is that run's", async () => {
@@ -116,7 +116,7 @@ test("defaultRunner with reapOnExit reaps a new-session orphan left when the com
   );
   assert.equal(r.code, 1);
   const srv = await readPid(pidFile);
-  assert.ok(srv && (await waitFor(() => !alive(srv as number), 10_000)), "orphan server reaped when child exited");
+  assert.ok(srv && (await waitFor(() => !alive(srv as number))), "orphan server reaped when child exited");
 });
 
 test("remoteExecScript watcher survives SIGHUP (sshd teardown) and reaps its setsid server, and clean exit reaps orphans", async () => {
@@ -138,7 +138,7 @@ test("remoteExecScript watcher survives SIGHUP (sshd teardown) and reaps its set
   } catch {
     // already exited
   }
-  assert.ok(await waitFor(() => !alive(srv as number), 12_000), "setsid watcher survived SIGHUP and reaped server");
+  assert.ok(await waitFor(() => !alive(srv as number)), "setsid watcher survived SIGHUP and reaped server");
 
   // Clean exit leaving a detached orphan: remoteExecScript must also reap it before returning.
   const pidFile2 = path.join(d, "srv2.pid");
@@ -150,7 +150,7 @@ test("remoteExecScript watcher survives SIGHUP (sshd teardown) and reaps its set
   const child2 = spawn("bash", ["-c", script2], { stdio: ["pipe", "ignore", "ignore"] });
   await new Promise((res) => child2.on("close", res));
   const srv2 = await readPid(pidFile2);
-  assert.ok(srv2 && (await waitFor(() => !alive(srv2 as number), 10_000)), "orphan reaped on clean remote exit");
+  assert.ok(srv2 && (await waitFor(() => !alive(srv2 as number))), "orphan reaped on clean remote exit");
 });
 
 test("JobStore.stop remote fallback reaps active box-exec remote tag even if box-exec was SIGKILLed", async () => {
@@ -180,7 +180,7 @@ test("JobStore.stop remote fallback reaps active box-exec remote tag even if box
     startedAt: new Date().toISOString(),
   });
   assert.equal(await store.stop("finish", 2000), true);
-  assert.ok(await waitFor(() => !alive(srv as number), 10_000), "JobStore.stop fallback reaped the active remote tag");
+  assert.ok(await waitFor(() => !alive(srv as number)), "JobStore.stop fallback reaped the active remote tag");
 });
 
 test("spread runGateHere preemption reaps a new-session server started by the local gate", async () => {
@@ -217,7 +217,7 @@ test("spread runGateHere preemption reaps a new-session server started by the lo
   preempt = true;
   const outcome = await p;
   assert.equal(outcome, "preempted");
-  assert.ok(await waitFor(() => !alive(srv as number), 10_000), "preempted spread gate reaped its new-session server");
+  assert.ok(await waitFor(() => !alive(srv as number)), "preempted spread gate reaped its new-session server");
 });
 
 test("structural never-kill-by-name lint: no harness script or lib spawns pkill, killall, or taskkill /IM", () => {

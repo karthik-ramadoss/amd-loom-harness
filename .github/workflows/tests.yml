@@ -1,0 +1,43 @@
+# The whole test suite on every pull request, and on dev and main after a merge. No GPU, no model, no download beyond
+# the packages below: the tests use fakes and made-up records. Four parts, so that one run stays short.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.21.0
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: pip install requests==2.34.2 numpy==2.6.0
+      # Some tests make commits in folders of their own.
+      - run: git config --global user.name tests && git config --global user.email tests@example.invalid
+      - name: tests, part ${{ matrix.part }} of 4
+        env:
+          LOOM_DISTRO_TEST: "1"
+        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=2 --test-shard=${{ matrix.part }}/4 test/*.test.ts

@@ -37,7 +37,8 @@ jobs:
       - run: pip install requests==2.34.2 numpy==2.6.0
       # Some tests make commits in folders of their own.
       - run: git config --global user.name tests && git config --global user.email tests@example.invalid
+      # A test that hangs is named after four minutes instead of using up the job's half hour.
       - name: tests, part ${{ matrix.part }} of 4
         env:
           LOOM_DISTRO_TEST: "1"
-        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=2 --test-shard=${{ matrix.part }}/4 test/*.test.ts
+        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=2 --test-timeout=240000 --test-shard=${{ matrix.part }}/4 test/*.test.ts

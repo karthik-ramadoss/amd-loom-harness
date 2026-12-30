@@ -164,7 +164,7 @@ usage:
                               package identity, or result file); --gaps lists missing steps
   loom-pi forecasts [--by basis|metric] [--dirs DIR,...] [--json]
                               forecast calibration per basis (or metric): in-range hit rate, median error, bias
-  loom-pi decisions [ID] [--dirs DIR,...] [--sort recent|tokens|gpu|wall] [--limit N] [--json]
+  loom-pi decisions [ID] [--dirs DIR,...] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--sort recent|tokens|gpu|wall] [--limit N] [--json]
                               per-thread decision context (ideas on table, reason, knowledge shown) and cost
                               (GPU s, wait, wall, turns, tokens across pi, Claude Code, and agy)
   loom-pi scout [--max N] [--query TERM]...
@@ -1432,7 +1432,7 @@ export async function main(argv) {
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
   }
   if (opts.cmd === "thread" || opts.cmd === "forecasts" || opts.cmd === "decisions") {
-    const o = options(opts.rest, ["--dirs", "--by", "--limit", "--sort"], ["--gaps", "--json"]);
+    const o = options(opts.rest, ["--dirs", "--by", "--limit", "--sort", "--since", "--until"], ["--gaps", "--json"]);
     const resolveDirs = async () => {
       if (o["--dirs"]?.length) {
         return o["--dirs"]
@@ -1462,7 +1462,10 @@ export async function main(argv) {
       const sortRaw = o["--sort"]?.[0] ?? "recent";
       if (!["recent", "tokens", "gpu", "wall"].includes(sortRaw)) throw new Error("--sort must be recent, tokens, gpu, or wall");
       const limit = o["--limit"]?.[0] ? Math.max(1, Number(o["--limit"][0])) : 25;
-      const rep = await buildDecisionsReport(dirs);
+      const rep = await buildDecisionsReport(dirs, {
+        ...(o["--since"]?.[0] ? { since: o["--since"][0] } : {}),
+        ...(o["--until"]?.[0] ? { until: o["--until"][0] } : {}),
+      });
       const query = o._[0];
       if (query) {
         const q = query.toLowerCase();

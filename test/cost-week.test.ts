@@ -79,3 +79,53 @@ test("cost-week counts a track's implementer toward its main, and estimates Clau
   assert.equal(j.claude["model claude-opus-5-5"].requests, 1, "streamed lines of one message are one request");
   assert.ok(Math.abs(j.claude["dir /w/ds41dual"].c - (10 * 4 + 500_000 * 0.2 + 1000 * 5 + 200 * 20) / 1e6) < 1e-9);
 });
+
+test("cost-week reads config/claude-prices.json: 1h cache writes, exact match, haiku-5-5 100k tier, unpriced models named", () => {
+  const root = tmp("cw-");
+  const ws = path.join(root, "ws");
+  fs.mkdirSync(ws, { recursive: true });
+  const models = path.join(root, "models.json");
+  fs.writeFileSync(models, JSON.stringify({ providers: { gw: { models: [{ id: "neon", cost: { input: 3, cacheRead: 0.15, cacheWrite: 0, output: 15 } }] } } }));
+  session(path.join(root, "sessions", "main.jsonl"), ws, [{ at: 20, input: 1000, cacheRead: 0, output: 100 }]);
+  const claude = path.join(root, "claude", "-proj");
+  fs.mkdirSync(claude, { recursive: true });
+  const row = (id: string, model: string, usage: Record<string, unknown>) =>
+    JSON.stringify({ type: "assistant", timestamp: "2026-12-03T01:00:00Z", cwd: "/w/demo", message: { id, model, usage } });
+  fs.writeFileSync(
+    path.join(claude, "s.jsonl"),
+    [
+      // 1h + 5m cache writes on opus-5-6
+      row("m1", "claude-opus-5-6", {
+        input_tokens: 1000,
+        cache_read_input_tokens: 100_000,
+        cache_creation_input_tokens: 12_000,
+        cache_creation: { ephemeral_5m_input_tokens: 2_000, ephemeral_1h_input_tokens: 10_000 },
+        output_tokens: 500,
+      }),
+      // Exact match: opus-4-6 ($5/25) must NOT match opus-4 ($15/75)
+      row("m2", "claude-opus-4-6-20260201", { input_tokens: 1_000_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 }),
+      row("m3", "claude-opus-4-20250514", { input_tokens: 1_000_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 }),
+      // haiku-5-5 <= 100k prompt (reads+writes count; output does not) vs > 100k prompt
+      row("m4", "claude-haiku-5-5", { input_tokens: 10_000, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 10_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 10_000 }, output_tokens: 50_000 }),
+      row("m5", "claude-haiku-5-5", { input_tokens: 10_001, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 10_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 10_000 }, output_tokens: 1_000 }),
+      // Unlisted model stays unpriced and is named with token count
+      row("m6", "claude-opus-4-9", { input_tokens: 5_000, cache_read_input_tokens: 10_000, cache_creation_input_tokens: 0, output_tokens: 500 }),
+    ].join("\n") + "\n",
+  );
+  const run = (extra: string[]) =>
+    spawnSync("python3", ["-I", SCRIPT, "--since", "2026-12-02", "--until", "2026-12-04", "--root", path.join(root, "sessions"), "--models", models, "--claude-root", path.join(root, "claude"), ...extra], { encoding: "utf-8" });
+  const rText = run([]);
+  assert.equal(rText.status, 0, rText.stderr);
+  assert.match(rText.stdout, /unpriced Claude models.*claude-opus-4-9/);
+  const j = JSON.parse(run(["--json"]).stdout);
+  assert.equal(j.claude_price_date, "2026-12-30");
+  const expOpus56 = (1000 * 4 + 100_000 * 0.2 + 2_000 * 5 + 10_000 * 8 + 500 * 20) / 1e6;
+  assert.ok(Math.abs(j.claude["model claude-opus-5-6"].c - expOpus56) < 1e-9);
+  assert.ok(Math.abs(j.claude["model claude-opus-4-6-20260201"].c - 5.0) < 1e-9, "opus-4-6 must be $5/M, not opus-4's $15/M");
+  assert.ok(Math.abs(j.claude["model claude-opus-4-20250514"].c - 15.0) < 1e-9);
+  const expHaikuLo = (10_000 * 0.1 + 80_000 * 0.01 + 10_000 * 0.2 + 50_000 * 0.5) / 1e6;
+  const expHaikuHi = (10_001 * 0.5 + 80_000 * 0.05 + 10_000 * 1.0 + 1_000 * 2.5) / 1e6;
+  assert.ok(Math.abs(j.claude["model claude-haiku-5-5"].c - (expHaikuLo + expHaikuHi)) < 1e-9);
+  assert.equal(j.claude["model claude-opus-4-9"].c, 0);
+  assert.deepEqual(j.claude_unpriced, { "claude-opus-4-9": 15_500 });
+});

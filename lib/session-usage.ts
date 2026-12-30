@@ -35,6 +35,10 @@ export interface UsageTurn {
   cacheRead: number;
   /** Cache creation tokens (0 for CLIs/providers that do not separate cache-write tokens, e.g. agy). */
   cacheWrite: number;
+  /** 5-minute cache creation tokens when separated (defaults to cacheWrite - cacheWrite1h). */
+  cacheWrite5m?: number;
+  /** 1-hour cache creation tokens (e.g. Claude Code `usage.cache_creation.ephemeral_1h_input_tokens`). */
+  cacheWrite1h?: number;
   /** Output tokens (includes thinking tokens where the CLI combines them, e.g. agy). */
   output: number;
   /** Turn duration in ms when recorded by the CLI. */
@@ -146,9 +150,8 @@ function readJsonlLines(filePath: string, filter: (line: string) => boolean, onR
 
 function loadHarnessTrace(
   stateDir: string,
-  turns: UsageTurn[],
+  traceTurns: UsageTurn[],
   knowledge: KnowledgeEvent[],
-  traceTurnKeys: Set<string>,
   warnings: string[],
 ): number {
   const traceDir = path.join(stateDir, "trace");
@@ -169,11 +172,14 @@ function loadHarnessTrace(
           const u = r.usage ?? {};
           const input = Number(u.input) || 0;
           const cacheRead = Number(u.cacheRead) || 0;
-          const cacheWrite = Number(u.cacheWrite) || 0;
+          const cacheWrite1h = Number(u.cacheWrite1h) || 0;
+          const cacheWriteRaw = Number(u.cacheWrite) || 0;
+          const cacheWrite5m = u.cacheWrite5m !== undefined ? Number(u.cacheWrite5m) || 0 : Math.max(0, cacheWriteRaw - cacheWrite1h);
+          const cacheWrite = Math.max(cacheWriteRaw, cacheWrite5m + cacheWrite1h);
           const output = Number(u.output) || 0;
           // Hosted agy / Claude Code emit empty usage:{} here; skip so native readers supply their turns.
           if (input + cacheRead + cacheWrite + output <= 0) return;
-          const turn: UsageTurn = {
+          traceTurns.push({
             tsMs,
             ts: r.ts,
             cli: "pi",
@@ -182,12 +188,10 @@ function loadHarnessTrace(
             input,
             cacheRead,
             cacheWrite,
+            ...(cacheWrite > 0 ? { cacheWrite5m, cacheWrite1h } : {}),
             output,
             ...(typeof r.ms === "number" && r.ms >= 0 ? { durationMs: r.ms } : {}),
-          };
-          turns.push(turn);
-          const bucket = Math.round(tsMs / 2000);
-          traceTurnKeys.add(`${bucket}|${input}|${cacheRead}|${output}`);
+          });
         } else if (r.type === "tool_call") {
           const hit = classifyToolKnowledge(String(r.name ?? ""), String(r.preview ?? ""));
           if (hit) knowledge.push({ tsMs, ts: r.ts, ...hit, source: "trace" });
@@ -205,61 +209,94 @@ function loadHarnessTrace(
 /* 2. Native pi session JSONL (`~/.pi/agent/sessions/<encoded>/*.jsonl`)                       */
 
 function loadPiSessions(
+  stateDir: string,
   wsVariants: string[],
-  piDir: string,
+  piDir: string | null,
   turns: UsageTurn[],
   knowledge: KnowledgeEvent[],
-  traceTurnKeys: Set<string>,
+  nativePiSessionIds: Set<string>,
+  nativePiByUsage: Map<string, number[]>,
   hasTraceKnowledge: boolean,
   warnings: string[],
 ): number {
-  const dirs = new Set<string>();
-  for (const w of wsVariants) {
-    const d = path.join(piDir, encodePiSessionDir(w));
-    if (fs.existsSync(d)) dirs.add(d);
+  const entries: Array<{ file: string; subagent: boolean }> = [];
+  if (piDir) {
+    const dirs = new Set<string>();
+    for (const w of wsVariants) {
+      const d = path.join(piDir, encodePiSessionDir(w));
+      if (fs.existsSync(d)) dirs.add(d);
+    }
+    for (const d of dirs) {
+      try {
+        for (const f of fs.readdirSync(d)) if (f.endsWith(".jsonl")) entries.push({ file: path.join(d, f), subagent: false });
+      } catch {
+        // ignore
+      }
+    }
+    // Fallback: if piDir directly contains session JSONL files (e.g. unit test fixture), inspect them by header cwd.
+    if (!entries.length) {
+      try {
+        for (const f of fs.readdirSync(piDir)) {
+          if (!f.endsWith(".jsonl")) continue;
+          const full = path.join(piDir, f);
+          try {
+            const fd = fs.openSync(full, "r");
+            const buf = Buffer.alloc(1024);
+            const n = fs.readSync(fd, buf, 0, buf.length, 0);
+            fs.closeSync(fd);
+            const first = buf.toString("utf-8", 0, n).split("\n", 1)[0];
+            const hdr = JSON.parse(first);
+            if (hdr?.type === "session" && typeof hdr.cwd === "string" && wsVariants.includes(path.resolve(hdr.cwd))) {
+              entries.push({ file: full, subagent: false });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore missing piDir
+      }
+    }
   }
-  // Fallback: if piDir directly contains session JSONL files (e.g. unit test fixture), inspect them by header cwd.
-  const files: string[] = [];
-  for (const d of dirs) {
+  // Companion implementer sessions stored inside `<stateDir>/companion/sessions/*/*.jsonl`.
+  const compDir = path.join(stateDir, "companion", "sessions");
+  if (fs.existsSync(compDir)) {
     try {
-      for (const f of fs.readdirSync(d)) if (f.endsWith(".jsonl")) files.push(path.join(d, f));
+      for (const ent of fs.readdirSync(compDir, { withFileTypes: true })) {
+        if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+          entries.push({ file: path.join(compDir, ent.name), subagent: true });
+        } else if (ent.isDirectory()) {
+          const sub = path.join(compDir, ent.name);
+          try {
+            for (const f of fs.readdirSync(sub)) if (f.endsWith(".jsonl")) entries.push({ file: path.join(sub, f), subagent: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
     } catch {
       // ignore
     }
   }
-  if (!files.length) {
-    try {
-      for (const f of fs.readdirSync(piDir)) {
-        if (!f.endsWith(".jsonl")) continue;
-        const full = path.join(piDir, f);
-        try {
-          const fd = fs.openSync(full, "r");
-          const buf = Buffer.alloc(1024);
-          const n = fs.readSync(fd, buf, 0, buf.length, 0);
-          fs.closeSync(fd);
-          const first = buf.toString("utf-8", 0, n).split("\n", 1)[0];
-          const hdr = JSON.parse(first);
-          if (hdr?.type === "session" && typeof hdr.cwd === "string" && wsVariants.includes(path.resolve(hdr.cwd))) {
-            files.push(full);
-          }
-        } catch {
-          // ignore
-        }
-      }
-    } catch {
-      return 0;
-    }
-  }
+  if (!entries.length) return 0;
 
   const seenResp = new Set<string>();
   let matched = 0;
-  for (const file of files.sort()) {
+  for (const { file, subagent } of entries.sort((a, b) => a.file.localeCompare(b.file))) {
     matched++;
     const sessionName = path.basename(file, ".jsonl");
+    let sessionId = sessionName;
     readJsonlLines(
       file,
-      (l) => l.includes('"assistant"') && (l.includes('"usage"') || (!hasTraceKnowledge && l.includes('"toolCall"'))),
+      (l) =>
+        l.includes('"type":"session"') ||
+        (l.includes('"assistant"') && (l.includes('"usage"') || (!hasTraceKnowledge && l.includes('"toolCall"')))),
       (r) => {
+        if (r.type === "session" && typeof r.id === "string" && r.id) {
+          sessionId = r.id;
+          nativePiSessionIds.add(r.id);
+          return;
+        }
         const m = r.message;
         if (!m || m.role !== "assistant") return;
         const tsMs = parseMs(r.timestamp);
@@ -277,33 +314,33 @@ function loadPiSessions(
         if (!u) return;
         const input = Number(u.input) || 0;
         const cacheRead = Number(u.cacheRead) || 0;
-        const cacheWrite = Number(u.cacheWrite) || 0;
+        const cacheWrite1h = Number(u.cacheWrite1h) || 0;
+        const cacheWriteRaw = Number(u.cacheWrite) || 0;
+        const cacheWrite5m = u.cacheWrite5m !== undefined ? Number(u.cacheWrite5m) || 0 : Math.max(0, cacheWriteRaw - cacheWrite1h);
+        const cacheWrite = Math.max(cacheWriteRaw, cacheWrite5m + cacheWrite1h);
         const output = Number(u.output) || 0;
         if (input + cacheRead + cacheWrite + output <= 0) return;
         const respKey = m.responseId ? String(m.responseId) : `${file}|${r.timestamp}|${output}`;
         if (seenResp.has(respKey)) return;
         seenResp.add(respKey);
-        // Dedupe against turns already loaded from `.loom-distro/trace`.
-        const b = Math.round(tsMs / 2000);
-        if (
-          traceTurnKeys.has(`${b}|${input}|${cacheRead}|${output}`) ||
-          traceTurnKeys.has(`${b - 1}|${input}|${cacheRead}|${output}`) ||
-          traceTurnKeys.has(`${b + 1}|${input}|${cacheRead}|${output}`)
-        ) {
-          return;
-        }
+        const sig = `${input}|${cacheRead}|${cacheWrite}|${output}`;
+        const list = nativePiByUsage.get(sig);
+        if (list) list.push(tsMs);
+        else nativePiByUsage.set(sig, [tsMs]);
         const model = m.model ? (m.provider ? `${m.provider}/${m.model}` : String(m.model)) : undefined;
         turns.push({
           tsMs,
           ts: r.timestamp,
           cli: "pi",
-          session: sessionName,
+          session: sessionId,
           ...(model ? { model } : {}),
           input,
           cacheRead,
           cacheWrite,
+          ...(cacheWrite > 0 ? { cacheWrite5m, cacheWrite1h } : {}),
           output,
           ...(typeof m.durationMs === "number" && m.durationMs >= 0 ? { durationMs: m.durationMs } : {}),
+          ...(subagent ? { subagent: true } : {}),
         });
       },
       warnings,
@@ -370,7 +407,13 @@ function loadClaudeSessions(
         if (!u) return;
         const input = Number(u.input_tokens) || 0;
         const cacheRead = Number(u.cache_read_input_tokens) || 0;
-        const cacheWrite = Number(u.cache_creation_input_tokens) || 0;
+        const cc = u.cache_creation && typeof u.cache_creation === "object" ? u.cache_creation : undefined;
+        const cacheWrite1h = Number(cc?.ephemeral_1h_input_tokens) || 0;
+        const cwRaw = Number(u.cache_creation_input_tokens) || 0;
+        const cw5mRaw =
+          cc && cc.ephemeral_5m_input_tokens !== undefined ? Number(cc.ephemeral_5m_input_tokens) || 0 : Math.max(0, cwRaw - cacheWrite1h);
+        const cacheWrite = Math.max(cwRaw, cw5mRaw + cacheWrite1h);
+        const cacheWrite5m = Math.max(cw5mRaw, cacheWrite - cacheWrite1h);
         const output = Number(u.output_tokens) || 0;
         if (input + cacheRead + cacheWrite + output <= 0) return;
         const key = m.id ? String(m.id) : `${file}|${r.timestamp}`;
@@ -385,6 +428,7 @@ function loadClaudeSessions(
             input,
             cacheRead,
             cacheWrite,
+            ...(cacheWrite > 0 ? { cacheWrite5m, cacheWrite1h } : {}),
             output,
             ...(subagent ? { subagent: true } : {}),
           });
@@ -558,13 +602,39 @@ export async function loadSessionActivity(
   const turns: UsageTurn[] = [];
   const knowledge: KnowledgeEvent[] = [];
   const warnings: string[] = [];
-  const traceTurnKeys = new Set<string>();
+  const traceTurns: UsageTurn[] = [];
+  const nativePiSessionIds = new Set<string>();
+  const nativePiByUsage = new Map<string, number[]>();
 
-  const traceFiles = loadHarnessTrace(resolvedState, turns, knowledge, traceTurnKeys, warnings);
+  const traceFiles = loadHarnessTrace(resolvedState, traceTurns, knowledge, warnings);
   const hasTraceKnowledge = knowledge.length > 0;
 
-  const piSessions =
-    roots.piSessionsDir ? loadPiSessions(wsVariants, roots.piSessionsDir, turns, knowledge, traceTurnKeys, hasTraceKnowledge, warnings) : 0;
+  const piSessions = loadPiSessions(
+    resolvedState,
+    wsVariants,
+    roots.piSessionsDir ?? null,
+    turns,
+    knowledge,
+    nativePiSessionIds,
+    nativePiByUsage,
+    hasTraceKnowledge,
+    warnings,
+  );
+  // Keep trace `turn` rows only when their session wasn't already loaded from native pi JSONL
+  // (trace writes `turn` at turn_end, after tool calls finish, which can lag native pi by minutes).
+  for (const tt of traceTurns) {
+    if (nativePiSessionIds.has(tt.session)) continue;
+    const sig = `${tt.input}|${tt.cacheRead}|${tt.cacheWrite}|${tt.output}`;
+    const times = nativePiByUsage.get(sig);
+    if (times) {
+      const idx = times.findIndex((nt) => tt.tsMs >= nt - 5_000 && tt.tsMs <= nt + 3_600_000);
+      if (idx >= 0) {
+        times.splice(idx, 1);
+        continue;
+      }
+    }
+    turns.push(tt);
+  }
   const claude =
     roots.claudeProjectsDir
       ? loadClaudeSessions(wsVariants, roots.claudeProjectsDir, turns, knowledge, hasTraceKnowledge, warnings)

@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { appendBoxRun } from "../lib/boxruns.ts";
-import { buildDecisionsReport, formatDecisionsReport } from "../lib/decisions.ts";
+import { buildDecisionsReport, formatDecisionsReport, loadClaudePrices, matchClaudePrice } from "../lib/decisions.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { encodeClaudeProjectDir, encodePiSessionDir } from "../lib/session-usage.ts";
 
@@ -219,11 +219,13 @@ test("T4 agy session: reads conversation_summaries.db + transcript.jsonl, tokens
   assert.equal(d2.cost.wallS, 600);
   assert.ok(d2.cost.idleWaitS >= 299, `expected ~300s idle gap, got ${d2.cost.idleWaitS}`);
 
-  // No invented price for agy!
+  // No invented price for agy, and the unpriced model is named with its token count!
   assert.equal(d2.cost.costUsd, undefined);
   assert.equal(rep.totals.costUsd, undefined);
   assert.equal(rep.totals.pricedTokens, 0);
   assert.equal(rep.totals.unpricedTokens, 52300);
+  assert.deepEqual(rep.totals.unpricedByModel, { "demo-agy-model-xhigh": 52300 });
+  assert.deepEqual(d2.cost.unpricedByModel, { "demo-agy-model-xhigh": 42000 });
 
   // Exact conservation: attributed + unattributed == total, and unattributed share is reported explicitly.
   assert.equal(rep.totals.tokens.total, 52300);
@@ -238,6 +240,7 @@ test("T4 agy session: reads conversation_summaries.db + transcript.jsonl, tokens
   assert.ok(!rendered.includes(SECRET_ANSWER) && !rawJson.includes(SECRET_ANSWER));
   assert.ok(rendered.includes("unattributed:") && rendered.includes("19.7%"));
   assert.ok(rendered.includes("no invented prices"));
+  assert.ok(rendered.includes("unpriced models: demo-agy-model-xhigh (52.3k tok)"));
 });
 
 test("T4 Claude Code + pi mixed workspace: streaming dedupe, subagents, overlapping thread split, dated list prices", async () => {
@@ -259,16 +262,16 @@ test("T4 Claude Code + pi mixed workspace: streaming dedupe, subagents, overlapp
   ledger.append({ id: "e_a_end", ts: "2026-04-03T12:20:00.000Z", kind: "lever", lever: "lev_alpha", outcome: "kept", reason: "+3.0%", threadId: "e_a", threadBy: "lever" });
   ledger.append({ id: "e_b_end", ts: "2026-04-03T12:30:00.000Z", kind: "lever", lever: "lev_beta", outcome: "rejected", reason: "-0.5%", threadId: "e_b", threadBy: "lever" });
 
-  // pi trace turn at 12:05 (only A active) + identical turn in pi native session (must dedupe!) + unique pi native turn at 12:06.
+  // pi trace turn at 12:05:30 (turn_end 30s after native pi assistant response at 12:05:00 -> must dedupe!) + unique pi native turn at 12:06.
   writeJsonl(path.join(stateDir, "trace", "events-2026-04-03.jsonl"), [
     { v: 1, ts: "2026-04-03T11:58:00.000Z", seq: 0, session: "p1", type: "tool_call", name: "loom_status", preview: "{}" },
-    { v: 1, ts: "2026-04-03T12:05:00.000Z", seq: 1, session: "p1", type: "turn", model: "demo/m1", ms: 900, usage: { input: 1000, cacheRead: 9000, cacheWrite: 0, output: 200 } },
+    { v: 1, ts: "2026-04-03T12:05:30.000Z", seq: 1, session: "p1", type: "turn", model: "demo/m1", ms: 900, usage: { input: 1000, cacheRead: 9000, cacheWrite: 0, output: 200 } },
   ]);
   const piEnc = path.join(roots.piSessionsDir, encodePiSessionDir(ws));
   writeJsonl(path.join(piEnc, "sess1.jsonl"), [
-    { type: "session", cwd: ws },
-    // Duplicate of trace turn at 12:05 -> deduped!
-    { type: "message", timestamp: "2026-04-03T12:05:00.500Z", message: { role: "assistant", provider: "demo", model: "m1", responseId: "r1", usage: { input: 1000, cacheRead: 9000, cacheWrite: 0, output: 200 } } },
+    { type: "session", id: "p1", cwd: ws },
+    // Native pi assistant response at 12:05:00 (30s before trace turn_end -> single turn, never double-counted!).
+    { type: "message", timestamp: "2026-04-03T12:05:00.000Z", message: { role: "assistant", provider: "demo", model: "m1", responseId: "r1", usage: { input: 1000, cacheRead: 9000, cacheWrite: 0, output: 200 } } },
     // Unique pi turn at 12:06 (only A active).
     { type: "message", timestamp: "2026-04-03T12:06:00.000Z", message: { role: "assistant", provider: "demo", model: "m1", responseId: "r2", usage: { input: 500, cacheRead: 500, cacheWrite: 0, output: 100 } } },
   ]);
@@ -283,7 +286,7 @@ test("T4 Claude Code + pi mixed workspace: streaming dedupe, subagents, overlapp
     { type: "assistant", cwd: ws, timestamp: "2026-04-03T12:28:00.000Z", message: { id: "msg_2", model: "claude-future-9-9", usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 100 } } },
   ]);
   writeJsonl(path.join(claudeEnc, "c-main", "subagents", "sub1.jsonl"), [
-    { type: "assistant", cwd: ws, timestamp: "2026-04-03T12:25:00.000Z", message: { id: "sub_1", model: "claude-3-5-haiku-20241022", usage: { input_tokens: 400, cache_read_input_tokens: 600, cache_creation_input_tokens: 0, output_tokens: 200 } } },
+    { type: "assistant", cwd: ws, timestamp: "2026-04-03T12:25:00.000Z", message: { id: "sub_1", model: "claude-haiku-4-5-20251001", usage: { input_tokens: 400, cache_read_input_tokens: 600, cache_creation_input_tokens: 0, output_tokens: 200 } } },
   ]);
 
   const rep = await buildDecisionsReport(stateDir, {
@@ -320,10 +323,13 @@ test("T4 Claude Code + pi mixed workspace: streaming dedupe, subagents, overlapp
   // Dated list prices applied to known published Claude models + pi models.json, NOT claude-future-9-9.
   assert.ok(da.cost.costUsd !== undefined && da.cost.costUsd > 0);
   assert.equal(db.cost.unpricedTokens, 1100);
-  assert.ok(rep.totals.priceSources.some((s) => s.includes("2025-05")));
-  assert.ok(rep.totals.priceSources.some((s) => s.includes("2024-10")));
+  assert.deepEqual(db.cost.unpricedByModel, { "claude-future-9-9": 1100 });
+  assert.deepEqual(rep.totals.unpricedByModel, { "claude-future-9-9": 1100 });
+  assert.ok(rep.totals.priceSources.some((s) => s.includes("2026-12-30") && s.includes("platform.claude.com")));
   assert.equal(rep.totals.pricedTokens + rep.totals.unpricedTokens, rep.totals.tokens.total);
   assert.equal(rep.totals.tokensPerKept, 25000);
+  const rendered = formatDecisionsReport(rep);
+  assert.ok(rendered.includes("unpriced models: claude-future-9-9 (1.1k tok)"));
 });
 
 test("T4 CLI `loom-pi decisions` prints report and single-thread view", () => {
@@ -387,4 +393,72 @@ test("T4 guardrails: incomplete cacheRead=0 price stays unpriced, prior_gap wall
   assert.deepEqual(d.knowledgeBefore, [], "thread's own family tags must not appear as prior knowledge");
   assert.equal(d.cost.costUsd, undefined, "cacheRead=0 price must not pretend to price cached turns");
   assert.equal(rep.totals.unpricedTokens, d.cost.tokens.total);
+  assert.deepEqual(rep.totals.unpricedByModel, { "gw/incomplete-price": d.cost.tokens.total });
+});
+
+test("T4 shared config/claude-prices.json: exact matching, 1h cache writes, haiku-5-5 100k tier, pi companion & fallback, date filter", async () => {
+  const table = loadClaudePrices();
+  assert.equal(table.date, "2026-12-30");
+  assert.ok(table.source.includes("platform.claude.com"));
+
+  // Exact matching: claude-opus-4 ($15/75) must NEVER match claude-opus-4-6 ($5/25) or claude-opus-4-9 (unpriced).
+  assert.equal(matchClaudePrice("claude-opus-4", 1000, table)?.input, 15);
+  assert.equal(matchClaudePrice("claude-opus-4-20250514", 1000, table)?.input, 15);
+  assert.equal(matchClaudePrice("claude-opus-4-1-20250805", 1000, table)?.input, 15);
+  assert.equal(matchClaudePrice("claude-opus-4-6", 1000, table)?.input, 5);
+  assert.equal(matchClaudePrice("claude-opus-4-6-20260201", 1000, table)?.output, 25);
+  assert.equal(matchClaudePrice("claude-opus-5-6", 1000, table)?.cacheWrite1h, 8);
+  assert.equal(matchClaudePrice("claude-sonnet-5", 1000, table)?.cacheRead, 0.2);
+  assert.equal(matchClaudePrice("claude-sonnet-5-5", 1000, table)?.cacheRead, 0.1);
+  assert.equal(matchClaudePrice("claude-opus-4-9", 1000, table), undefined);
+  assert.equal(matchClaudePrice("claude-opus-5-6-beta", 1000, table), undefined);
+
+  // haiku-5-5 prompt tier boundary: <= 100,000 vs > 100,000.
+  assert.equal(matchClaudePrice("claude-haiku-5-5", 100_000, table)?.input, 0.1);
+  assert.equal(matchClaudePrice("claude-haiku-5-5", 100_001, table)?.input, 0.5);
+
+  const { ws, stateDir, roots } = mkEnv("ws-pricing-check");
+  const ledger = new Ledger(path.join(stateDir, "experiments.jsonl"));
+  ledger.append({ id: "e_p1", ts: "2026-04-06T10:00:00.000Z", kind: "note", noteKind: "idea", threadId: "e_p1", threadBy: "seed", lever: "lev_p1", text: "Test pricing" });
+  ledger.append({ id: "e_p1_end", ts: "2026-04-06T10:30:00.000Z", kind: "lever", lever: "lev_p1", outcome: "kept", reason: "+1%", threadId: "e_p1", threadBy: "lever" });
+
+  const claudeEnc = path.join(roots.claudeProjectsDir, encodeClaudeProjectDir(ws));
+  writeJsonl(path.join(claudeEnc, "sess.jsonl"), [
+    // Turn outside --since filter (04-05) -> excluded when since=2026-04-06.
+    { type: "assistant", cwd: ws, timestamp: "2026-04-05T23:50:00.000Z", message: { id: "old_1", model: "claude-opus-5-6", usage: { input_tokens: 1_000_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } } },
+    // Mixed 1h (10k @ $8/M = $0.08) + 5m (2k @ $5/M = $0.01) cache writes on opus-5-6.
+    { type: "assistant", cwd: ws, timestamp: "2026-04-06T10:05:00.000Z", message: { id: "c1", model: "claude-opus-5-6", usage: { input_tokens: 1000, cache_read_input_tokens: 100_000, cache_creation_input_tokens: 12_000, cache_creation: { ephemeral_5m_input_tokens: 2_000, ephemeral_1h_input_tokens: 10_000 }, output_tokens: 500 } } },
+    // haiku-5-5 at exact 100k prompt (reads+writes count, output excluded -> low tier) and 100,001 prompt (high tier).
+    { type: "assistant", cwd: ws, timestamp: "2026-04-06T10:10:00.000Z", message: { id: "c2", model: "claude-haiku-5-5", usage: { input_tokens: 10_000, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 10_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 10_000 }, output_tokens: 50_000 } } },
+    { type: "assistant", cwd: ws, timestamp: "2026-04-06T10:12:00.000Z", message: { id: "c3", model: "claude-haiku-5-5", usage: { input_tokens: 10_001, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 10_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 10_000 }, output_tokens: 1_000 } } },
+    // Unlisted model stays unpriced and is named.
+    { type: "assistant", cwd: ws, timestamp: "2026-04-06T10:15:00.000Z", message: { id: "c4", model: "claude-opus-4-9", usage: { input_tokens: 4000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1000 } } },
+  ]);
+
+  // Companion pi session inside stateDir on gw-anth/Claude-Opus-5.6 (incomplete models.json cacheRead=0 -> Claude list fallback)
+  // plus an unlisted gw-anth/Claude-Opus-9.9 (stays unpriced and named).
+  writeJsonl(path.join(stateDir, "companion", "sessions", "c1", "impl.jsonl"), [
+    { type: "session", cwd: ws },
+    { type: "message", timestamp: "2026-04-06T10:20:00.000Z", message: { role: "assistant", provider: "gw-anth", model: "Claude-Opus-5.6", responseId: "p1", usage: { input: 100, cacheRead: 1_000_000, cacheWrite: 10_000, cacheWrite1h: 0, output: 1000 } } },
+    { type: "message", timestamp: "2026-04-06T10:21:00.000Z", message: { role: "assistant", provider: "gw-anth", model: "Claude-Opus-9.9", responseId: "p2", usage: { input: 100, cacheRead: 1900, cacheWrite: 0, output: 500 } } },
+  ]);
+
+  const rep = await buildDecisionsReport(stateDir, {
+    roots,
+    piPrices: { "gw-anth/Claude-Opus-5.6": { input: 4, cacheRead: 0, cacheWrite: 0, output: 20 } },
+    since: "2026-04-06",
+    until: "2026-04-07",
+  });
+
+  const expC1 = (1000 * 4 + 100_000 * 0.2 + 2_000 * 5 + 10_000 * 8 + 500 * 20) / 1e6;
+  const expC2 = (10_000 * 0.1 + 80_000 * 0.01 + 10_000 * 0.2 + 50_000 * 0.5) / 1e6;
+  const expC3 = (10_001 * 0.5 + 80_000 * 0.05 + 10_000 * 1.0 + 1_000 * 2.5) / 1e6;
+  const expP1 = (100 * 4 + 1_000_000 * 0.2 + 10_000 * 5 + 1000 * 20) / 1e6;
+  const expectedUsd = expC1 + expC2 + expC3 + expP1;
+
+  assert.equal(rep.totals.turns, 6, "04-05 turn filtered out by since=2026-04-06");
+  assert.ok(rep.totals.costUsd !== undefined && Math.abs(rep.totals.costUsd - expectedUsd) < 1e-4, `expected ${expectedUsd.toFixed(4)}, got ${rep.totals.costUsd}`);
+  assert.deepEqual(rep.totals.unpricedByModel, { "claude-opus-4-9": 5000, "gw-anth/Claude-Opus-9.9": 2500 });
+  const text = formatDecisionsReport(rep);
+  assert.ok(text.includes("unpriced models: claude-opus-4-9 (5.0k tok), gw-anth/Claude-Opus-9.9 (2.5k tok)"));
 });

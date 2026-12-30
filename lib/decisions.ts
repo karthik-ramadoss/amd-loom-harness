@@ -33,24 +33,71 @@ import { mentionsIdent, normId } from "./thread.ts";
 import { readThreadsWithMeta, type ThreadCertainty, type ThreadRecord } from "./thread-view.ts";
 import { redact } from "./trace.ts";
 
+export interface TokenRates {
+  input: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+  cacheRead: number;
+  output: number;
+}
+
+export interface ClaudeModelPrice extends TokenRates {
+  longPromptThreshold?: number;
+  longPrompt?: TokenRates;
+}
+
+export interface ClaudePriceTable {
+  source: string;
+  date: string;
+  unit: string;
+  models: Record<string, ClaudeModelPrice>;
+}
+
 export interface NamedPrice {
-  price: Price;
-  /** Published source and date, e.g. "Anthropic list prices (2025-05)" or "pi models.json". */
+  price: Price | TokenRates;
+  /** Published source and date, e.g. "Claude list prices (2026-12-30, ...)" or "pi models.json". */
   source: string;
 }
 
+export const CLAUDE_PRICES_PATH = path.resolve(import.meta.dirname, "../config/claude-prices.json");
+const CLAUDE_MODEL_RE = /^claude-([a-z0-9-]+?)(?:-\d{8})?$/;
+const claudePriceCache = new Map<string, ClaudePriceTable>();
+
+/** Load the shared Claude list price table (`config/claude-prices.json`). */
+export function loadClaudePrices(filePath = CLAUDE_PRICES_PATH): ClaudePriceTable {
+  const abs = path.resolve(filePath);
+  const hit = claudePriceCache.get(abs);
+  if (hit) return hit;
+  const parsed = JSON.parse(fs.readFileSync(abs, "utf-8")) as ClaudePriceTable;
+  claudePriceCache.set(abs, parsed);
+  return parsed;
+}
+
 /**
- * Published Anthropic list prices ($/M tokens), named with their publication date.
- * Matched strictly to known published model families; unknown/future models and unpriced CLIs
- * (including agy) stay unpriced with no invented dollar figure.
+ * Exact Claude model lookup (only an optional trailing `-YYYYMMDD` date suffix is allowed).
+ * When `allowProviderPrefix` is true (used for pi gateway Claude entries whose `models.json` lacks
+ * cache rates), strips a leading `<provider>/` and normalizes dots between digits (`5.6` -> `5-6`).
  */
-export const PUBLISHED_CLAUDE_LIST_PRICES: ReadonlyArray<{ match: RegExp; price: Price; source: string }> = [
-  { match: /^claude-opus-4-5\b/i, price: { input: 5.0, cacheRead: 0.5, cacheWrite: 6.25, output: 25.0 }, source: "Anthropic Claude Opus 4.5 list price (2025-11)" },
-  { match: /^claude-opus-4(?:-[01])?\b/i, price: { input: 15.0, cacheRead: 1.5, cacheWrite: 18.75, output: 75.0 }, source: "Anthropic Claude Opus 4 list price (2025-05)" },
-  { match: /^claude-(?:sonnet-4|3-[57]-sonnet)\b/i, price: { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75, output: 15.0 }, source: "Anthropic Claude Sonnet list price (2025-05)" },
-  { match: /^claude-haiku-4-5\b/i, price: { input: 1.0, cacheRead: 0.1, cacheWrite: 1.25, output: 5.0 }, source: "Anthropic Claude Haiku 4.5 list price (2025-10)" },
-  { match: /^claude-3-5-haiku\b/i, price: { input: 0.8, cacheRead: 0.08, cacheWrite: 1.0, output: 4.0 }, source: "Anthropic Claude 3.5 Haiku list price (2024-10)" },
-];
+export function matchClaudePrice(
+  model: string,
+  promptTokens: number,
+  table: ClaudePriceTable = loadClaudePrices(),
+  opts: { allowProviderPrefix?: boolean } = {},
+): TokenRates | undefined {
+  let s = model.trim().toLowerCase();
+  if (opts.allowProviderPrefix) {
+    s = s.replace(/^[^/]+\//, "").replace(/(?<=\d)\.(?=\d)/g, "-");
+  }
+  const m = CLAUDE_MODEL_RE.exec(s);
+  if (!m) return undefined;
+  const key = m[1];
+  if (!Object.prototype.hasOwnProperty.call(table.models, key)) return undefined;
+  const entry = table.models[key];
+  if (entry.longPromptThreshold !== undefined && entry.longPrompt && promptTokens > entry.longPromptThreshold) {
+    return entry.longPrompt;
+  }
+  return entry;
+}
 
 export const IDLE_GAP_S = 120;
 const KNOWLEDGE_LOOKBACK_MS = 2 * 3600_000;
@@ -97,6 +144,8 @@ export interface ThreadCost {
   costUsd?: number;
   pricedTokens: number;
   unpricedTokens: number;
+  /** Unpriced token counts by model name, so unpriced/outdated models are always visible. */
+  unpricedByModel: Record<string, number>;
   priceSources: string[];
 }
 
@@ -137,6 +186,7 @@ export interface WorkspaceDecisionSummary {
   costUsd?: number;
   pricedTokens: number;
   unpricedTokens: number;
+  unpricedByModel: Record<string, number>;
   priceSources: string[];
   warnings: string[];
 }
@@ -165,6 +215,7 @@ export interface DecisionsReport {
     costUsd?: number;
     pricedTokens: number;
     unpricedTokens: number;
+    unpricedByModel: Record<string, number>;
     priceSources: string[];
     /** Total workspace tokens (incl. unattributed) per kept thread, when kept > 0. */
     tokensPerKept?: number;
@@ -178,8 +229,14 @@ export interface DecisionOptions {
   piPrices?: Record<string, Price>;
   /** Named dated prices for additional models if explicitly provided by caller. */
   extraPrices?: Record<string, NamedPrice>;
-  /** Set false to disable built-in Anthropic list prices for Claude Code models. */
+  /** Override the shared Claude price table (`config/claude-prices.json`). */
+  claudePrices?: ClaudePriceTable;
+  /** Set false to disable built-in Claude list prices from `config/claude-prices.json`. */
   useClaudeListPrices?: boolean;
+  /** Optional inclusive UTC lower bound for turns (ISO timestamp or YYYY-MM-DD). */
+  since?: string;
+  /** Optional exclusive UTC upper bound for turns (ISO timestamp or YYYY-MM-DD). */
+  until?: string;
 }
 
 const zeroTokens = (): TokenTotals => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 });
@@ -209,16 +266,25 @@ function piModelsSourceLabel(agentDir = process.env.PI_CODING_AGENT_DIR ?? path.
   }
 }
 
-function hasPositivePrice(p: Price): boolean {
-  return p.input > 0 || p.output > 0 || p.cacheRead > 0 || p.cacheWrite > 0;
+function toRates(p: Price | TokenRates): TokenRates {
+  if ("cacheWrite5m" in p) return p;
+  return { input: p.input, cacheWrite5m: p.cacheWrite, cacheWrite1h: p.cacheWrite, cacheRead: p.cacheRead, output: p.output };
 }
 
-function coversTurnBuckets(turn: UsageTurn, p: Price): boolean {
-  if (!hasPositivePrice(p)) return false;
-  if (turn.input > 0 && p.input <= 0) return false;
-  if (turn.cacheRead > 0 && p.cacheRead <= 0) return false;
-  if (turn.cacheWrite > 0 && p.cacheWrite <= 0) return false;
-  if (turn.output > 0 && p.output <= 0) return false;
+function turnCacheWrites(t: UsageTurn): { cw5m: number; cw1h: number } {
+  const cw1h = Math.max(0, t.cacheWrite1h ?? 0);
+  const cw5m = t.cacheWrite5m !== undefined ? Math.max(0, t.cacheWrite5m) : Math.max(0, t.cacheWrite - cw1h);
+  return { cw5m, cw1h };
+}
+
+function coversTurnBuckets(turn: UsageTurn, r: TokenRates): boolean {
+  if (!(r.input > 0 || r.output > 0 || r.cacheRead > 0 || r.cacheWrite5m > 0 || r.cacheWrite1h > 0)) return false;
+  const { cw5m, cw1h } = turnCacheWrites(turn);
+  if (turn.input > 0 && r.input <= 0) return false;
+  if (turn.cacheRead > 0 && r.cacheRead <= 0) return false;
+  if (cw5m > 0 && r.cacheWrite5m <= 0) return false;
+  if (cw1h > 0 && r.cacheWrite1h <= 0) return false;
+  if (turn.output > 0 && r.output <= 0) return false;
   return true;
 }
 
@@ -227,22 +293,49 @@ function resolveTurnPrice(
   piPrices: Record<string, Price>,
   piSource: string,
   extraPrices: Record<string, NamedPrice>,
-  useClaudeList: boolean,
-): NamedPrice | undefined {
+  claudeTable: ClaudePriceTable | undefined,
+  claudeSource: string,
+): { rates: TokenRates; source: string } | undefined {
   const m = turn.model;
   if (!m) return undefined;
-  if (extraPrices[m] && coversTurnBuckets(turn, extraPrices[m].price)) return extraPrices[m];
-  if (turn.cli === "pi" && piPrices[m] && coversTurnBuckets(turn, piPrices[m])) return { price: piPrices[m], source: piSource };
-  if (turn.cli === "claude" && useClaudeList) {
-    const hit = PUBLISHED_CLAUDE_LIST_PRICES.find((c) => c.match.test(m));
-    if (hit && coversTurnBuckets(turn, hit.price)) return { price: hit.price, source: hit.source };
+  if (extraPrices[m]) {
+    const r = toRates(extraPrices[m].price);
+    if (coversTurnBuckets(turn, r)) return { rates: r, source: extraPrices[m].source };
+  }
+  if (turn.cli === "pi" && piPrices[m]) {
+    const r = toRates(piPrices[m]);
+    if (coversTurnBuckets(turn, r)) return { rates: r, source: piSource };
+  }
+  if (claudeTable && (turn.cli === "claude" || turn.cli === "pi")) {
+    const { cw5m, cw1h } = turnCacheWrites(turn);
+    const promptTokens = turn.input + turn.cacheRead + cw5m + cw1h;
+    const hit = matchClaudePrice(m, promptTokens, claudeTable, { allowProviderPrefix: turn.cli === "pi" });
+    if (hit && coversTurnBuckets(turn, hit)) return { rates: hit, source: claudeSource };
   }
   // Never invent a price for agy or any model missing a complete dated price.
   return undefined;
 }
 
-const turnPriceUsd = (t: UsageTurn, p: Price): number =>
-  (t.input * p.input + t.cacheRead * p.cacheRead + t.cacheWrite * p.cacheWrite + t.output * p.output) / 1e6;
+function turnPriceUsd(t: UsageTurn, r: TokenRates): number {
+  const { cw5m, cw1h } = turnCacheWrites(t);
+  return (t.input * r.input + cw5m * r.cacheWrite5m + cw1h * r.cacheWrite1h + t.cacheRead * r.cacheRead + t.output * r.output) / 1e6;
+}
+
+function roundUnpricedMap(m: Map<string, number>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+    const r = Math.round(v);
+    if (r > 0) out[k] = r;
+  }
+  return out;
+}
+
+function parseBoundMs(s?: string): number | undefined {
+  if (!s) return undefined;
+  const norm = /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00.000Z` : s;
+  const ms = Date.parse(norm);
+  return Number.isFinite(ms) ? ms : undefined;
+}
 
 const RATIONALE_RE =
   /\b(because|since|why:|reason:|chosen over|instead of|highest|largest|biggest|dominant|bottleneck|roofline|ceiling|gap|bound|takes\s+\d+(?:\.\d+)?\s*(?:ms|us|s)|%\s*of\s+(?:decode|prefill|total|step|time))\b/i;
@@ -422,6 +515,10 @@ export async function buildDecisionsReport(
   const piSource = opts.piPrices ? "pi models.json (override)" : piModelsSourceLabel();
   const extraPrices = opts.extraPrices ?? {};
   const useClaudeList = opts.useClaudeListPrices ?? true;
+  const claudeTable = useClaudeList ? (opts.claudePrices ?? loadClaudePrices()) : undefined;
+  const claudeSource = claudeTable ? `Claude list prices (${claudeTable.date}, ${claudeTable.source})` : "";
+  const sinceMs = parseBoundMs(opts.since);
+  const untilMs = parseBoundMs(opts.until);
 
   const byStateDir = new Map<string, ThreadRecord[]>();
   for (const d of list) byStateDir.set(d, []);
@@ -443,7 +540,15 @@ export async function buildDecisionsReport(
       .filter((x) => Number.isFinite(x.tsMs))
       .sort((a, b) => a.tsMs - b.tsMs);
 
-    const windows = computeWindows(wsThreads);
+    const turnsInRange =
+      sinceMs !== undefined || untilMs !== undefined
+        ? activity.turns.filter((turn) => (sinceMs === undefined || turn.tsMs >= sinceMs) && (untilMs === undefined || turn.tsMs < untilMs))
+        : activity.turns;
+    const allWindows = computeWindows(wsThreads);
+    const windows =
+      sinceMs !== undefined || untilMs !== undefined
+        ? allWindows.filter((w) => (sinceMs === undefined || w.winEndMs >= sinceMs) && (untilMs === undefined || w.winStartMs < untilMs))
+        : allWindows;
     const acc = windows.map((w) => ({
       w,
       turns: 0,
@@ -455,6 +560,7 @@ export async function buildDecisionsReport(
       hasPriced: false,
       pricedTokens: 0,
       unpricedTokens: 0,
+      unpricedByModel: new Map<string, number>(),
       priceSources: new Set<string>(),
     }));
 
@@ -466,14 +572,16 @@ export async function buildDecisionsReport(
     let wsHasPriced = false;
     let wsPricedTokens = 0;
     let wsUnpricedTokens = 0;
+    const wsUnpricedByModel = new Map<string, number>();
     const wsPriceSources = new Set<string>();
 
     // Attribute each turn strictly to threads whose window contains turn.tsMs; never spread unattributed turns.
-    for (const turn of activity.turns) {
+    for (const turn of turnsInRange) {
       addTokens(wsTotalTokens, turn, 1);
       const turnTok = turn.input + turn.cacheRead + turn.cacheWrite + turn.output;
-      const priced = resolveTurnPrice(turn, piPrices, piSource, extraPrices, useClaudeList);
-      const usd = priced ? turnPriceUsd(turn, priced.price) : undefined;
+      const priced = resolveTurnPrice(turn, piPrices, piSource, extraPrices, claudeTable, claudeSource);
+      const usd = priced ? turnPriceUsd(turn, priced.rates) : undefined;
+      const unpricedKey = turn.model || `${turn.cli}:unknown`;
       if (usd !== undefined && priced) {
         wsCostUsd += usd;
         wsHasPriced = true;
@@ -481,6 +589,7 @@ export async function buildDecisionsReport(
         wsPriceSources.add(priced.source);
       } else {
         wsUnpricedTokens += turnTok;
+        wsUnpricedByModel.set(unpricedKey, (wsUnpricedByModel.get(unpricedKey) ?? 0) + turnTok);
       }
 
       const active = acc.filter((a) => a.w.windowKind !== "point" && turn.tsMs >= a.w.winStartMs && turn.tsMs <= a.w.winEndMs);
@@ -506,13 +615,14 @@ export async function buildDecisionsReport(
           a.priceSources.add(priced.source);
         } else {
           a.unpricedTokens += turnTok * weight;
+          a.unpricedByModel.set(unpricedKey, (a.unpricedByModel.get(unpricedKey) ?? 0) + turnTok * weight);
         }
       }
     }
 
     // Idle/wait gaps (> IDLE_GAP_S) between consecutive turns within the same session.
     const prevBySession = new Map<string, number>();
-    for (const turn of activity.turns) {
+    for (const turn of turnsInRange) {
       const sk = `${turn.cli}:${turn.session}`;
       const prev = prevBySession.get(sk);
       prevBySession.set(sk, turn.tsMs);
@@ -536,7 +646,7 @@ export async function buildDecisionsReport(
       const { t, startMs, winStartMs, winEndMs, windowKind } = a.w;
       const isIdeaOrProposal = (o: ThreadWindow) =>
         o.t.ideas.length > 0 || o.t.notes.some((n) => n.item.kind === "lever");
-      const onTheTable: TableIdea[] = windows
+      const onTheTable: TableIdea[] = allWindows
         .filter((o) => o.t.threadId !== t.threadId && isIdeaOrProposal(o) && o.startMs < startMs && (o.conclMs === 0 || o.conclMs > startMs))
         .map((o) => ({
           threadId: o.t.threadId,
@@ -586,6 +696,7 @@ export async function buildDecisionsReport(
           ...(a.hasPriced ? { costUsd: +a.costUsd.toFixed(4) } : {}),
           pricedTokens: Math.round(a.pricedTokens),
           unpricedTokens: Math.round(a.unpricedTokens),
+          unpricedByModel: roundUnpricedMap(a.unpricedByModel),
           priceSources: [...a.priceSources].sort(),
         },
       });
@@ -597,10 +708,10 @@ export async function buildDecisionsReport(
     wsSummaries.push({
       workspace: path.basename(activity.workspace) || activity.workspace,
       stateDir: sd,
-      clis: activity.clis,
+      clis: [...new Set(turnsInRange.map((t) => t.cli))],
       sources: activity.sources,
       threads: acc.length,
-      totalTurns: activity.turns.length,
+      totalTurns: turnsInRange.length,
       totalTokens: totalTok,
       attributedTokens: attrTok,
       unattributedTurns: wsUnattributedTurns,
@@ -611,6 +722,7 @@ export async function buildDecisionsReport(
       ...(wsHasPriced ? { costUsd: +wsCostUsd.toFixed(4) } : {}),
       pricedTokens: Math.round(wsPricedTokens),
       unpricedTokens: Math.round(wsUnpricedTokens),
+      unpricedByModel: roundUnpricedMap(wsUnpricedByModel),
       priceSources: [...wsPriceSources].sort(),
       warnings: activity.warnings,
     });
@@ -626,6 +738,7 @@ export async function buildDecisionsReport(
   let totHasPriced = false;
   let pricedTokens = 0;
   let unpricedTokens = 0;
+  const allUnpricedByModel = new Map<string, number>();
   const allPriceSources = new Set<string>();
   for (const w of wsSummaries) {
     addTokens(totTokens, w.totalTokens, 1);
@@ -639,6 +752,9 @@ export async function buildDecisionsReport(
     }
     pricedTokens += w.pricedTokens;
     unpricedTokens += w.unpricedTokens;
+    for (const [m, n] of Object.entries(w.unpricedByModel)) {
+      allUnpricedByModel.set(m, (allUnpricedByModel.get(m) ?? 0) + n);
+    }
     for (const s of w.priceSources) allPriceSources.add(s);
   }
   const kept = allDecisions.filter((d) => d.outcome === "kept").length;
@@ -680,6 +796,7 @@ export async function buildDecisionsReport(
       ...(costUsd !== undefined ? { costUsd } : {}),
       pricedTokens,
       unpricedTokens,
+      unpricedByModel: roundUnpricedMap(allUnpricedByModel),
       priceSources,
       ...(kept > 0 ? { tokensPerKept: Math.round(totTokR.total / kept), gpuSPerKept: +(gpuS / kept).toFixed(1) } : {}),
     },
@@ -702,14 +819,22 @@ function fmtDur(s: number): string {
   return `${Math.round(s)}s`;
 }
 
+function fmtUnpricedModels(map: Record<string, number>): string {
+  return Object.entries(map)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([m, n]) => `${m} (${fmtTok(n)} tok)`)
+    .join(", ");
+}
+
 export function formatThreadDecision(d: ThreadDecision): string {
   const c = d.cost;
   const clis = Object.keys(c.byCli).join("+") || "none";
+  const unpricedList = fmtUnpricedModels(c.unpricedByModel);
   const costPart =
     c.costUsd !== undefined
-      ? `$${c.costUsd.toFixed(2)}${c.unpricedTokens > 0 ? ` + ${fmtTok(c.unpricedTokens)} unpriced tok` : ""}`
+      ? `$${c.costUsd.toFixed(2)}${c.unpricedTokens > 0 ? ` + ${fmtTok(c.unpricedTokens)} unpriced [${unpricedList}]` : ""}`
       : c.tokens.total > 0
-        ? "tokens only (no list price)"
+        ? `tokens only (unpriced: ${unpricedList || "no list price"})`
         : "-";
   const lines = [
     `thread ${d.threadId} | ${d.lever ?? d.target ?? "-"} | ${d.outcome ?? "open"} | ${d.certainty} | ws=${d.workspace}`,
@@ -734,12 +859,16 @@ export function formatDecisionsReport(
     `  tokens: ${fmtTok(t.tokens.total)} total (in=${fmtTok(t.tokens.input)} cacheRead=${fmtTok(t.tokens.cacheRead)} cacheWrite=${fmtTok(t.tokens.cacheWrite)} out=${fmtTok(t.tokens.output)}) over ${t.turns} turns`,
     `  unattributed: ${fmtTok(t.unattributedTokens.total)} tokens (${t.unattributedSharePct}% of total, ${t.unattributedTurns} turns; not spread onto threads)`,
   ];
+  const unpricedList = fmtUnpricedModels(t.unpricedByModel);
   if (t.costUsd !== undefined) {
     lines.push(
       `  priced cost: $${t.costUsd.toFixed(2)} (${fmtTok(t.pricedTokens)} priced tok; ${fmtTok(t.unpricedTokens)} unpriced tok; sources: ${t.priceSources.join("; ")})`,
     );
   } else if (t.tokens.total > 0) {
     lines.push(`  priced cost: none (all ${fmtTok(t.unpricedTokens)} tokens unpriced; no invented prices)`);
+  }
+  if (unpricedList) {
+    lines.push(`  unpriced models: ${unpricedList}`);
   }
   if (t.tokensPerKept !== undefined) {
     lines.push(`  per kept thread: ${fmtTok(t.tokensPerKept)} total workspace tokens, ${fmtDur(t.gpuSPerKept ?? 0)} GPU`);

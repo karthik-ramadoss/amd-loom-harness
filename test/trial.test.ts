@@ -12,6 +12,7 @@ import { type Runner, defaultRunner } from "../lib/exec.ts";
 import { Git } from "../lib/git.ts";
 import type { Probe, Proc } from "../lib/gpu.ts";
 import { Ledger } from "../lib/ledger.ts";
+import { openReworkItems } from "../lib/rework.ts";
 import { readState, updateState } from "../lib/state.ts";
 import { boxConfig, boxProbe, mapPaths } from "../lib/box.ts";
 import { maybeQueueStack, park, parked, stackEnv, stackRelation, stackSummary, unpark, voidStackResult } from "../lib/stack.ts";
@@ -619,7 +620,7 @@ test("every trial row carries what a lever card needs: principle, hypothesis, me
   assert.equal(row.gate, "pass");
 });
 
-test("guards: a short-decode win that slows long-context decode is rejected, one that does not is kept", async () => {
+test("guards: a short-decode win that slows long-context decode goes to rework (not a closed door), one that does not is kept", async () => {
   // short decode comes from perf; the long-context number only from the guard's own command (as in real use)
   const build = 'mkdir -p {pkg} && echo "{\\"dec_tps\\": ${TPS:-50}}" > {pkg}/m.json && echo "{\\"dec32k_tps\\": ${LONG:-38}}" > {pkg}/long.json';
   const s0 = await setup({ commands: { build } });
@@ -628,9 +629,14 @@ test("guards: a short-decode win that slows long-context decode is rejected, one
   await loomTry(deps, { lever: "baseline", env: { TPS: "50", LONG: "38" } });
   s0.edit(1);
   const bad = await loomTry(deps, { lever: "short win, long loss", env: { TPS: "53", LONG: "35" } });
-  assert.equal(bad.status, "rejected");
-  assert.match(bad.cause!, /^guard long32k regressed: dec32k_tps -7\.\d\d%/);
-  assert.ok(!bad.stages.some((x) => x.name === "gate"), "no gate spent on a change the guard rejects");
+  // A resolved win on a primary with a guard regression is not a dead end: it is kept as a rework item with a rebuild
+  // budget (lib/rework.ts, trial.ts "Fix (1)", rework-trial.test.ts), naming the winning regime and the regressing guard.
+  assert.equal(bad.status, "rework");
+  assert.match(bad.cause!, /^rw\d+ \(guard long32k regressed: dec32k_tps -7\.\d\d%/);
+  assert.match(bad.cause!, /won primary \(dec_tps \+\d+\.\d%\) while regressing long32k \(long32k:dec32k_tps -\d+\.\d%\)/);
+  assert.deepEqual(openReworkItems(s0.cfg.stateDir).map((r) => [r.title, r.gainMetric, r.regressedMetric]), [["short win, long loss", "dec_tps", "long32k:dec32k_tps"]]);
+  assert.match(s0.ledger.latest(bad.trial)!.verdict!, /^rework: /);
+  assert.ok(!bad.stages.some((x) => x.name === "gate"), "no gate spent on a change the guard stops");
   s0.edit(2);
   const good = await loomTry(deps, { lever: "short win, long same", env: { TPS: "53", LONG: "38" } });
   assert.equal(good.status, "kept", good.summary);
@@ -1536,11 +1542,14 @@ test("focusPrimary: a long-context-only win is kept on its own metrics, with the
   assert.deepEqual(Object.keys(r.comparisons ?? {}).sort(), ["dec32k_tps", "dec64k_tps"]);
   assert.match(r.summary, /guard primary \(margin 1%, 3 pairs\): OK: dec_tps \+0\.00% .*pf8k_tps \+0\.00%/);
   assert.equal(readState(s.cfg.stateDir).champion?.label, "t2");
-  // The same long win at the cost of short decode is rejected by the guard, not hidden by the long metrics.
+  // The same long win at the cost of short decode is stopped by the guard, not hidden by the long metrics: not kept, and
+  // sent to rework (the win is real, the regression is what to fix) naming both regimes.
   s.edit(2);
   const bad = await loomTry(s.deps, { lever: "long win, short loss", focus: "long", env: { TPS: "47", PF: "1800", L32: "43", L64: "35" } });
-  assert.equal(bad.status, "rejected");
-  assert.match(bad.cause!, /^guard primary regressed: dec_tps -6\.\d\d%/);
+  assert.equal(bad.status, "rework");
+  assert.match(bad.cause!, /^rw\d+ \(guard primary regressed: dec_tps -6\.\d\d%/);
+  assert.match(bad.cause!, /won focus=long \(dec(?:32|64)k_tps \+\d+\.\d%\) while regressing primary \(primary:dec_tps -\d+\.\d%\)/);
+  assert.equal(readState(s.cfg.stateDir).champion?.label, "t2", "the champion is unchanged");
 });
 
 test("a focus whose benchmark reports no primary metric stops as unmeasured, naming the fix (it used to end as noise)", async () => {
@@ -1737,8 +1746,12 @@ test("fastTrack: a clear win stops perf at the first look, and is recorded on th
   assert.ok(readEvents(cfg.stateDir).some((e) => e.type === "fast-track" && e.text.startsWith("t2 clear")));
 });
 
-test("a guard with when: acceptance runs when the drafter or sampler changed (paths, knobs) and is skipped otherwise", async () => {
-  const s = await setup();
+test("a guard with when: acceptance runs when the drafter or sampler changed (a knob, or the built drafter program) and is skipped otherwise", async () => {
+  // The fake package carries a drafter kernel, as a real one does: the content check (kernelscope.drafterProgramChanged)
+  // runs the guard to be safe when it finds none to compare. $DSP is the drafter kernel's body. The metrics go to a *.log
+  // file, which that check does not count as package content (a real package's numbers are not in it either).
+  const build = `mkdir -p {pkg}/program && echo "{\\"dec_tps\\": \${TPS:-50}}" > {pkg}/metrics.log && printf 'kernel.def @g_dsp_attn() {\\n  // dsp %s\\n}\\n' "\${DSP:-v1}" > {pkg}/program/llm.loom`;
+  const s = await setup({ commands: { build, perf: "cat {pkg}/metrics.log" } });
   const guards = [{ name: "heldout", command: s.cfg.commands.perf!, marginPct: 2, pairs: 2, when: "acceptance" as const, blind: true, metrics: ["dec_tps"], acceptancePaths: ["kit/draft/**"], acceptanceKnobs: "^DSPARK_" }];
   const cfg = { ...s.cfg, measure: { ...s.cfg.measure, guards } };
   const deps = { ...s.deps, cfg };
@@ -1751,9 +1764,16 @@ test("a guard with when: acceptance runs when the drafter or sampler changed (pa
   const knob = await loomTry(deps, { lever: "drafter knob", env: { TPS: "58", DSPARK_X: "1" } });
   assert.equal(knob.status, "kept");
   assert.match(knob.summary, /guard heldout .*blind: dec_tps PASS/);
+  // The drafter's source changed (a path in acceptancePaths) but the program it builds is byte-identical, an off-by-default
+  // hook: not run. Whether the drafter changed is decided on the built package, not on the paths (heldout-content-select.test.ts).
   fs.mkdirSync(path.join(s.ws, "kit", "draft"), { recursive: true });
   fs.writeFileSync(path.join(s.ws, "kit", "draft", "gen.py"), "x = 1\n");
-  const draft = await loomTry(deps, { lever: "drafter code", env: { TPS: "62", DSPARK_X: "1" } });
+  const hook = await loomTry(deps, { lever: "dormant drafter hook", env: { TPS: "62", DSPARK_X: "1" } });
+  assert.equal(hook.status, "kept");
+  assert.doesNotMatch(hook.summary, /guard heldout/, "drafter source changed, drafter program identical: not run");
+  // The built drafter kernel differs: run.
+  fs.writeFileSync(path.join(s.ws, "kit", "draft", "gen.py"), "x = 2\n");
+  const draft = await loomTry(deps, { lever: "drafter code", env: { TPS: "66", DSPARK_X: "1", DSP: "v2" } });
   assert.equal(draft.status, "kept");
   assert.match(draft.summary, /guard heldout .*blind: dec_tps PASS/);
 });

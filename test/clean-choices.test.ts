@@ -155,7 +155,8 @@ test("cleanChoices off: the keep stands and an unpublishable event says what to 
 
 test("a clean step that cannot run (a missing python) leaves the keep standing and raises unpublishable", async () => {
   const s = await setup({ enabled: true, slug: "s1" });
-  const deps = { ...s.deps, cfg: { ...s.cfg, python: "/nonexistent/python" } };
+  // Not named "python": where systemd user scopes work, those run inside one (lib/memcap.ts), and a missing one is its exit 127.
+  const deps = { ...s.deps, cfg: { ...s.cfg, python: "/nonexistent/interpreter" } };
   await loomTry(deps, { lever: "baseline", env: { TPS: "50" } });
   s.edit(1);
   const r = await loomTry(deps, { lever: "xclamp", env: { TPS: "56", KNOB: "1" } });

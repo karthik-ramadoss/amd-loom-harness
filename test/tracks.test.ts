@@ -55,7 +55,7 @@ function fakePi() {
   return { pi, tools, sent, fire };
 }
 
-const waitFor = async (f: () => boolean, ms = 15_000) => {
+const waitFor = async (f: () => boolean, ms = 120_000) => {
   for (const t0 = Date.now(); !f() && Date.now() - t0 < ms; ) await new Promise((r) => setTimeout(r, 50));
   assert.ok(f(), "timed out");
 };

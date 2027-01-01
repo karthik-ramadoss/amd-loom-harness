@@ -222,8 +222,8 @@ const onRoute = (c: Companion, m: SlotModel): Companion => {
 };
 
 /** A companion as it would run now: on its route under a preset, else as it is configured. */
-export function routedCompanion(cfg: LoomConfig, c: Companion, overrides: Record<string, Record<string, unknown>> = {}, io?: SlotIo): Companion {
-  const m = routable(c, overrides) ? slotModel(cfg, `companion:${c.name}`, io) : undefined;
+export function routedCompanion(cfg: LoomConfig, c: Companion, overrides: Record<string, Record<string, unknown>> = {}, io?: SlotIo, role?: string): Companion {
+  const m = routable(c, overrides) ? slotModel(cfg, `companion:${c.name}`, io, role) : undefined;
   return m ? onRoute(c, m) : c;
 }
 
@@ -235,8 +235,9 @@ export function routedCompanion(cfg: LoomConfig, c: Companion, overrides: Record
 export async function prepareRun(run: Runner, cfg: LoomConfig, c: Companion, input: AskInput, o: { overrides?: Record<string, Record<string, unknown>>; on?: LoomConfig; ask?: Omit<SlotAsk, "slot" | "task"> } = {}, io?: SlotIo): Promise<Prepared> {
   const w = o.on ?? cfg;
   const ledger = new Ledger(w.ledgerPath);
-  const first = await prepare(run, w, ledger, routedCompanion(cfg, c, o.overrides, io), input);
-  if (first.cached !== undefined || !routable(c, o.overrides ?? {})) return first;
+  const first = await prepare(run, w, ledger, routedCompanion(cfg, c, o.overrides, io, o.ask?.role), input);
+  // An escalation is asked anew: an answer of the model below it is what it escalates from.
+  if ((first.cached !== undefined && !o.ask?.escalate && !o.ask?.leverage) || !routable(c, o.overrides ?? {})) return first;
   const r = openSlot(cfg, { slot: `companion:${c.name}`, task: input.question, ...o.ask }, io);
   if (!r) return first;
   const on = { ...onRoute(c, r), run: r };

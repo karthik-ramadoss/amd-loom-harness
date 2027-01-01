@@ -15,7 +15,7 @@ import { laneArgs, laneCfg, laneConflicts, laneSettings } from "../lib/laneisola
 import { readConfigRaw } from "../lib/config.ts";
 import { AGENT_CLIS } from "../lib/host/agentscfg.ts";
 import { workspaceTag } from "../lib/lockroot.ts";
-import { laneRouting, routedAgents, routedPiArgs, routingFlag } from "../lib/routing/lane.ts";
+import { laneRouting, newAgentRouting, paneArgs, routedAgents, routedPiArgs, routingFlag, runtimeRouting } from "../lib/routing/lane.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -378,7 +378,8 @@ export function plan(opts, env, cwd, { exists = fs.existsSync, home = os.homedir
   const args = [...laneArgs(laneCfg(rawCfg.lane), workspace, home), "-e", ROOT, ...(appendAgentsLoom ? ["--append-system-prompt", path.join(ROOT, "config", "AGENTS.loom.md")] : [])];
   const skills = path.join(ROOT, "skills");
   if (exists(skills)) args.push("--skill", skills);
-  const runEnv = { LOOM_DISTRO_ROOT: ROOT, ...(routed ? routed.env : {}) };
+  // Without a role the lane keeps its own model, and its companions still run under the preset.
+  const runEnv = { LOOM_DISTRO_ROOT: ROOT, ...(routed ? routed.env : opts.routing?.preset ? { LOOM_ROUTING: JSON.stringify(runtimeRouting(opts.routing, env)) } : {}) };
   if (opts.excludeTools) runEnv.LOOM_EXCLUDE_TOOLS = opts.excludeTools;
   if (opts.agent) runEnv.LOOM_DISTRO_AGENT = opts.agent;
   if (Object.keys(opts.companions ?? {}).length) runEnv.LOOM_DISTRO_COMPANIONS = JSON.stringify(opts.companions);
@@ -501,13 +502,14 @@ async function doScout(opts, cwd) {
   // fails, the scouts plan from the profile as before, and say so.
   let brief;
   if (planFirst && cfg.research.enabled) {
-    const { resolveCompanions, prepare, execute } = await import("../lib/companion.ts");
+    const { resolveCompanions, prepareRun, execute } = await import("../lib/companion.ts");
     const { parseBrief, researchQuestion, storeBrief } = await import("../lib/research.ts");
-    const c = resolveCompanions(cfg)[cfg.research.companion];
+    const own = resolveCompanions(cfg)[cfg.research.companion];
     const ledger = new Ledger(cfg.ledgerPath);
     try {
+      const prep = await prepareRun(defaultRunner, cfg, own, { name: own.name, question: researchQuestion(cfg, ledger) });
+      const c = prep.companion;
       console.log(`asking ${c.name} (${c.model} ${c.effort ?? ""}) for the research brief...`);
-      const prep = await prepare(defaultRunner, cfg, ledger, c, { name: c.name, question: researchQuestion(cfg, ledger) });
       const r = await execute(defaultRunner, cfg, prep);
       const p = parseBrief(r.answer, cfg);
       if (p.refused.length) console.log(`  refused: ${p.refused.join("; ")}`);
@@ -587,13 +589,13 @@ async function trustFor(kind, dir, cli) {
 const agySettingsFile = () => path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
 
 /** Start a recorded agent in herdr, name it, and record where it went. Returns whether it got its name. */
-async function launchAgent({ name, dir, kind, cli, label, workspaceId, args, sessionId, env = {} }) {
+async function launchAgent({ name, dir, kind, cli, bin, label, workspaceId, args, sessionId, env = {} }) {
   const hl = await import("../lib/herdrlaunch.ts");
   const agents = await import("../lib/agents.ts");
   await trustFor(kind, dir, cli);
-  const r = hl.startInHerdr({ name, dir, label, workspaceId, loomPi: path.join(ROOT, "bin", "loom-pi"), piArgs: args, kind, cli, env });
+  const r = hl.startInHerdr({ name, dir, label, workspaceId, loomPi: path.join(ROOT, "bin", "loom-pi"), piArgs: args, kind, cli, bin, env });
   const recorded = kind === "claude" ? args.filter((a, i) => !(a === "--session-id" || args[i - 1] === "--session-id")) : args;
-  agents.recordAgent(agents.registryFile(), { name, kind, ...(cli ? { cli } : {}), project: r.label, dir, args: recorded, env: { ...env, LOOM_MAIL_ROLE: name, LOOM_MAIL_PROJECT: r.label }, ...(sessionId ? { sessionId } : {}), pane: r.pane, seenAt: new Date().toISOString() });
+  agents.recordAgent(agents.registryFile(), { name, kind, ...(cli ? { cli } : {}), ...(bin ? { bin } : {}), project: r.label, dir, args: recorded, env: { ...env, LOOM_MAIL_ROLE: name, LOOM_MAIL_PROJECT: r.label }, ...(sessionId ? { sessionId } : {}), pane: r.pane, seenAt: new Date().toISOString() });
   console.log(`${name}: started in herdr workspace ${r.label} (${r.workspace}${r.created ? ", created" : ""}), pane ${r.pane}${kind === "loom-pi" ? `, ${[...(cli ? [`on ${cli}`] : []), ...args].join(" ")}` : ""}${Object.keys(env).length ? `, ${Object.entries(env).map(([k, v]) => `${k}=${v}`).join(" ")}` : ""}`);
   if (r.named || (await hl.nameAgent({ pane: r.pane, name }))) {
     console.log(`${name}: named; reach it with loom-pi pane state|ping|wait ${name}${kind === "loom-pi" ? `, mail role ${name}` : ""}`);
@@ -620,7 +622,15 @@ async function bringBack(mux, agents, e, view, resume) {
     return false;
   }
   const hl = await import("../lib/herdrlaunch.ts");
-  const { args, sessionId } = hl.agentArgs({ kind: e.kind, cli: e.cli, args: agents.relaunchArgs(e, resume), dir: e.dir, agySettings: agySettingsFile() });
+  // A lane with a role resolves its route again: its CLI may be another one in the state it is in now.
+  let cli = e.cli;
+  let routed;
+  if (e.kind === "loom-pi" && e.env?.LOOM_ROUTING) {
+    const f = path.join(e.dir, "loom-distro.json");
+    routed = newAgentRouting({ root: ROOT, rawCfg: fs.existsSync(f) ? readConfigRaw(f) : undefined, flags: JSON.parse(e.env.LOOM_ROUTING), stateDir: path.join(e.dir, ".loom-distro"), lane: workspaceTag(e.dir), env: { ...process.env, LOOM_ROUTING: undefined }, home: os.homedir(), exists: fs.existsSync, read: (x) => fs.readFileSync(x, "utf-8") })?.route;
+    if (routed) cli = routed.backend === "pi" ? undefined : routed.backend;
+  }
+  const { args, sessionId } = routed ? { args: agents.relaunchArgs({ ...e, cli }, resume) } : hl.agentArgs({ kind: e.kind, cli: e.cli, args: agents.relaunchArgs(e, resume), dir: e.dir, agySettings: agySettingsFile() });
   // Its own environment again (a Claude agent's compact window and state files); the mail variables are set anew.
   // A Claude agent recorded before it had a compact window gets its folder's (or the default) now.
   let env = Object.fromEntries(Object.entries(e.env ?? {}).filter(([k]) => !k.startsWith("LOOM_MAIL_")));
@@ -629,7 +639,7 @@ async function bringBack(mux, agents, e, view, resume) {
     const configured = fs.existsSync(path.join(e.dir, "loom-distro.json")) ? loadConfig(e.dir).claudeAgent.autoCompactWindow : undefined;
     env = { ...hl.claudeEnv({ configured, dir: e.dir }), ...env };
   }
-  return launchAgent({ name: e.name, dir: e.dir, kind: e.kind, cli: e.cli, label: e.project, args, sessionId: sessionId ?? (resume ? e.sessionId : undefined), env });
+  return launchAgent({ name: e.name, dir: e.dir, kind: e.kind, cli, bin: e.bin, label: e.project, args, sessionId: sessionId ?? (resume ? e.sessionId : undefined), env });
 }
 
 /**
@@ -715,20 +725,31 @@ async function doPane(opts, cwd) {
     const hl = await import("../lib/herdrlaunch.ts");
     const { loadConfig } = await import("../lib/config.ts");
     const dir = findWorkspace(path.resolve(cwd, text[0] ?? "."));
-    const kind = o["--kind"]?.[0] ?? "loom-pi";
+    const cfgFile = path.join(dir, "loom-distro.json");
+    const routed = o["--kind"] ? undefined : newAgentRouting({ root: ROOT, rawCfg: fs.existsSync(cfgFile) ? readConfigRaw(cfgFile) : undefined, flags: opts.routing, cli: opts.cli, stateDir: path.join(dir, ".loom-distro"), lane: workspaceTag(dir), env: process.env, home: os.homedir(), exists: fs.existsSync, read: (f) => fs.readFileSync(f, "utf-8") });
+    const route = routed?.route;
+    const kind = o["--kind"]?.[0] ?? (routed?.plain ? route.backend : "loom-pi");
     if (!["loom-pi", "claude", "agy", "codex"].includes(kind)) throw new Error("--kind is loom-pi (default), claude, agy or codex");
-    if (kind !== "loom-pi" && opts.cli) throw new Error("--cli is for a lane; --kind claude, agy or codex starts that CLI without the harness");
+    if (kind !== "loom-pi" && opts.cli && !route) throw new Error("--cli is for a lane; --kind claude, agy or codex starts that CLI without the harness");
     if (kind !== "claude" && (o["--compact-window"] || o["--state"])) throw new Error("--compact-window and --state are for --kind claude");
     const cfg = kind === "loom-pi" ? loadConfig(dir) : undefined;
     // Recorded only when it is not pi's default start: --cli, or the workspace's agents.cli.
-    const cli = cfg && (opts.cli ?? (cfg.agents.cli === "pi" ? undefined : cfg.agents.cli));
-    const { args, sessionId } = hl.agentArgs({ kind, cli, agents: cfg?.agents, args: opts.piArgs, piModel: cfg?.piModel, thinking: cfg?.thinking, dir, agySettings: agySettingsFile() });
+    const cli = cfg && (route ? (route.backend === "pi" ? undefined : route.backend) : (opts.cli ?? (cfg.agents.cli === "pi" ? undefined : cfg.agents.cli)));
+    if (route) {
+      console.log(`${target}: ${route.role} on ${route.model} (${route.backend}, ${route.cliModel}, ${route.effort}), preset ${route.preset}${route.fallback ? `; FALLBACK ${route.fallback.from} -> ${route.fallback.to}: ${route.fallback.reason}` : ""}`);
+      const no = cfg && (await import("../lib/routing/lanerun.ts")).laneRefusal(cfg, { role: route.role, coverage: route.coverage }, { env: { ...process.env, ...routed.env } });
+      if (no) throw new Error(`${target} is not started (routing): ${no}`);
+      if (routed.plain) console.log(`${target}: a plain pane runs without the harness, so its use is not charged to a budget`);
+    }
+    // A routed lane's launcher puts its model in; a plain pane's route is its arguments.
+    const { args, sessionId } = route && cfg ? { args: opts.piArgs } : hl.agentArgs({ kind, cli, agents: cfg?.agents, args: route ? [...paneArgs(route), ...opts.piArgs] : opts.piArgs, piModel: cfg?.piModel, thinking: cfg?.thinking, dir, agySettings: agySettingsFile() });
     // A Claude agent's folder need not be a loom workspace (overseers share ~/Projects/loom): its config only when there.
     const configured = kind === "claude" && fs.existsSync(path.join(dir, "loom-distro.json")) ? loadConfig(dir).claudeAgent.autoCompactWindow : undefined;
-    const env = kind === "claude" ? hl.claudeEnv({ flag: o["--compact-window"]?.[0], configured, state: o["--state"], dir }) : {};
+    const env = { ...(kind === "claude" ? hl.claudeEnv({ flag: o["--compact-window"]?.[0], configured, state: o["--state"], dir }) : {}), ...(routed?.env ?? {}) };
+    const bin = routed?.plain && path.basename(route.bin) !== kind ? route.bin : undefined;
     const label = o["--herdr-workspace"]?.[0];
     const workspaceId = label ? undefined : process.env.HERDR_WORKSPACE_ID;
-    if (!(await launchAgent({ name: target, dir, kind, cli, label: label ?? path.basename(path.dirname(dir)), workspaceId, args, sessionId, env }))) process.exitCode = 1;
+    if (!(await launchAgent({ name: target, dir, kind, cli, bin, label: label ?? path.basename(path.dirname(dir)), workspaceId, args, sessionId, env }))) process.exitCode = 1;
     return;
   }
   if (sub === "list") {
@@ -1089,8 +1110,10 @@ async function doHeadless(opts, cwd) {
   if (!taskArg) throw new Error("headless needs a task: loom-pi headless \"optimize decode\" or @task.md");
   const task = taskArg.startsWith("@") ? fs.readFileSync(path.resolve(cwd, taskArg.slice(1)), "utf-8") : taskArg;
   // One task in pi's JSON mode, whatever CLI the workspace's lane runs on.
+  const { routeStart } = await laneStart(opts, cwd);
   const p = plan({ ...opts, cli: "pi" }, process.env, cwd);
   const cfg = lib.loadConfig(p.cwd);
+  routeStart(p, { LOOM_DISTRO_HEADLESS: "1" });
   applyState(lib, p.cwd, p.state);
   const state = lib.readState(cfg.stateDir);
   const ledger = new Ledger(cfg.ledgerPath);
@@ -1165,6 +1188,26 @@ async function hostedFor(p) {
   });
 }
 
+/**
+ * A routed lane's start (lib/routing/lanerun.ts): its state brought up to date before the plan reads it, then its run
+ * decided and its budget held. A refusal is the error that ends the launch; without a preset nothing happens.
+ */
+async function laneStart(opts, cwd) {
+  const { loadConfig } = await import("../lib/config.ts");
+  const L = await import("../lib/routing/lanerun.ts");
+  const { RUN_ENV } = await import("../lib/routing/slots.ts");
+  const dir = findWorkspace(opts.dir ? path.resolve(cwd, opts.dir) : cwd);
+  const env = { ...process.env, LOOM_ROUTING: JSON.stringify(runtimeRouting(opts.routing, process.env)) };
+  L.syncLane(loadConfig(dir), { env });
+  return {
+    routeStart: (p, more = {}) => {
+      if (!p.route) return;
+      const d = L.startLane(loadConfig(p.cwd), { role: p.route.role, model: p.route.model, coverage: p.route.coverage }, { env: { ...process.env, ...p.env, ...more } });
+      if (d) p.env[RUN_ENV] = d.id;
+    },
+  };
+}
+
 async function runOn(p) {
   const { loadConfig } = await import("../lib/config.ts");
   const { emitEvent } = await import("../lib/events.ts");
@@ -1200,7 +1243,7 @@ export async function main(argv) {
     const { defaultRunner } = await import("../lib/exec.ts");
     const { Ledger } = await import("../lib/ledger.ts");
     const { readState } = await import("../lib/state.ts");
-    const { resolveCompanions, prepare, execute } = await import("../lib/companion.ts");
+    const { resolveCompanions, prepareRun, execute } = await import("../lib/companion.ts");
     const { rankCandidates, formatCandidates } = await import("../lib/creativity.ts");
     const { opportunityMap, formatOpportunities } = await import("../lib/opportunity.ts");
     const { calibration, rankerQuestion, storeForecasts } = await import("../lib/ranker.ts");
@@ -1211,9 +1254,10 @@ export async function main(argv) {
     console.log(formatOpportunities(map, 10));
     const cands = rankCandidates(cfg.stateDir, ledger, cfg, champ).slice(0, cfg.ranker.maxCandidates);
     if (!cands.length) return void console.log("No open leads or untried ideas to rank.");
-    const c = resolveCompanions(cfg)[cfg.ranker.companion];
+    const own = resolveCompanions(cfg)[cfg.ranker.companion];
+    const prep = await prepareRun(defaultRunner, cfg, own, { name: own.name, question: rankerQuestion(cfg, ledger, map, cands, calibration(ledger, cfg.stateDir)) });
+    const c = prep.companion;
     console.log(`\nasking ${c.name} (${c.model} ${c.effort ?? ""}) to forecast ${cands.length} candidates...`);
-    const prep = await prepare(defaultRunner, cfg, ledger, c, { name: c.name, question: rankerQuestion(cfg, ledger, map, cands, calibration(ledger, cfg.stateDir)) });
     const r = await execute(defaultRunner, cfg, prep);
     const st = storeForecasts(cfg.stateDir, r.answer, new Set(cands.map((x) => x.id)));
     console.log(`forecast ${st.stored.length} of ${cands.length}${st.refused.length ? `; refused: ${st.refused.join("; ")}` : ""} (${r.seconds.toFixed(0)} s)\n`);
@@ -2022,6 +2066,7 @@ export async function main(argv) {
     }
     return;
   }
+  const { routeStart } = opts.dryRun ? {} : await laneStart(opts, cwd);
   const p = plan(opts, process.env, cwd);
   for (const n of p.notes) console.error(`loom-pi: ${n}`);
   if (opts.dryRun && p.cli !== "pi") {
@@ -2043,6 +2088,7 @@ export async function main(argv) {
     const src = path.join(os.homedir(), ".pi", "agent", "models.json");
     if (opts.copyModels && !fs.existsSync(mf) && fs.existsSync(src)) fs.copyFileSync(src, mf);
   }
+  routeStart(p);
   applyState(await loadLib(), p.cwd, p.state);
   recordLaunch(await loadLib(), p.cwd, argv, opts);
   if (p.env.TMPDIR) fs.mkdirSync(p.env.TMPDIR, { recursive: true });

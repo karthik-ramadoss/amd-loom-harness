@@ -40,6 +40,8 @@ export interface Request {
   author?: string | string[];
   /** What it will use beside tokens. */
   needs?: { gpuMinutes?: number; experiments?: number; wallMinutes?: number };
+  /** The model is the role's own, never another on trial: a lane session, whose CLI is already chosen. */
+  fixed?: boolean;
 }
 
 export interface Alternative {
@@ -244,7 +246,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
 
   // 9. Empirical mode and exploration: another model of the same chain, for work that is not trusted verification.
   let exploration = false;
-  const mayVary = !!a && !q.escalate && !q.leverage && !cat.review && !NO_EXPLORATION.has(route.role);
+  const mayVary = !!a && !q.fixed && !q.escalate && !q.leverage && !cat.review && !NO_EXPLORATION.has(route.role);
   const swap = (model: string): boolean => {
     try {
       route = routed(route.chain.indexOf(model));

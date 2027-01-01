@@ -30,7 +30,7 @@ export interface Owner {
 
 export type BudgetRow =
   | { type: "reserve"; id: string; ts: string; owner: Owner; model?: string; frontier?: boolean; discovery?: boolean; exploration?: boolean; amounts: Amounts; expiresAt: string }
-  | { type: "settle"; id: string; ts: string; amounts: Amounts; unknown?: BudgetKey[] }
+  | { type: "settle"; id: string; ts: string; amounts: Amounts; unknown?: BudgetKey[]; running?: boolean }
   | { type: "release"; id: string; ts: string; why: string };
 
 /** The state of one reservation after its later rows. */
@@ -47,6 +47,8 @@ export interface Entry {
   counts: Amounts;
   state: "running" | "settled" | "lapsed";
   unknown: BudgetKey[];
+  /** Some use was settled, at the end or while it runs. */
+  charged?: boolean;
 }
 
 export function readRows(dir: string): BudgetRow[] {
@@ -65,6 +67,9 @@ export function readRows(dir: string): BudgetRow[] {
   });
 }
 
+/** A run charged while it goes on counts as running this long after its last charge (a session that died stops counting). */
+const RUNNING_MS = 2 * 3_600_000;
+
 export function entries(rows: BudgetRow[], now: Date): Entry[] {
   const by = new Map<string, Entry>();
   for (const r of rows) {
@@ -75,7 +80,7 @@ export function entries(rows: BudgetRow[], now: Date): Entry[] {
       if (!e) continue;
       const counts: Amounts = { ...r.amounts };
       for (const k of r.unknown ?? []) if (k !== "concurrent" && e.reserved[k] !== undefined) counts[k] = e.reserved[k];
-      by.set(r.id, { ...e, counts, state: "settled", unknown: r.unknown ?? [] });
+      by.set(r.id, { ...e, counts, state: r.running && now.getTime() - Date.parse(r.ts) < RUNNING_MS ? "running" : "settled", unknown: r.unknown ?? [], charged: true });
     }
   }
   return [...by.values()];
@@ -196,9 +201,12 @@ export function reserve(dir: string, ask: Ask, limits: Budgets, policy: Policy =
   });
 }
 
-/** What the run used, in place of its reservation. `unknown`: parts that could not be read keep their reserved amount. */
-export function settle(dir: string, id: string, ts: string, amounts: Amounts, unknown: BudgetKey[] = []): void {
-  withLock(dir, () => append(dir, { type: "settle", id, ts, amounts, ...(unknown.length ? { unknown } : {}) }));
+/**
+ * What the run used, in place of its reservation or of an earlier settle. `unknown`: parts that could not be read keep
+ * their reserved amount. `running`: so far, of a run that goes on (a lane session).
+ */
+export function settle(dir: string, id: string, ts: string, amounts: Amounts, o: { unknown?: BudgetKey[]; running?: boolean } = {}): void {
+  withLock(dir, () => append(dir, { type: "settle", id, ts, amounts, ...(o.unknown?.length ? { unknown: o.unknown } : {}), ...(o.running ? { running: true } : {}) }));
 }
 
 /** The run never started. */

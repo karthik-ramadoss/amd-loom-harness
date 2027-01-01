@@ -84,7 +84,7 @@ test("settling replaces the reservation, a part it could not read keeps it, a la
   const dir = tmp("rt-budget-");
   const limits = { campaign: { usd: 10, gpuMinutes: 60 } };
   reserve(dir, ask("1", 6, { amounts: { usd: 6, gpuMinutes: 30 } }), limits);
-  settle(dir, "1", at(5), { usd: 1.5 }, ["gpuMinutes"]);
+  settle(dir, "1", at(5), { usd: 1.5 }, { unknown: ["gpuMinutes"] });
   reserve(dir, ask("2", 2, { ttlMin: 10 }), limits);
   reserve(dir, ask("3", 3), limits);
   release(dir, "3", at(1), "the CLI did not start");

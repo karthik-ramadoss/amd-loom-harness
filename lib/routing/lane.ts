@@ -73,6 +73,28 @@ export function laneRouting(o: { root: string; rawCfg: any; flags?: RuntimeRouti
   return { ctx: c2, route, runtime: { ...runtime, role }, env: { LOOM_ROUTING: JSON.stringify({ ...runtime, role }) } };
 }
 
+/**
+ * A new agent in herdr (`loom-pi pane new`): what its environment carries, and its route when it has a role. The role of
+ * who starts it is not its own. A pane's role (overseer) is a plain CLI; any other is a lane, which resolves its route
+ * again each time it starts.
+ */
+export function newAgentRouting(o: Omit<Parameters<typeof laneRouting>[0], "pane">): { env: Record<string, string>; route?: Route; plain: boolean } | undefined {
+  const { role: _r, state: _s, coverage: _c, ...inherited } = runtimeFromEnv(o.env);
+  const env = { ...o.env, LOOM_ROUTING: JSON.stringify(inherited) };
+  const runtime = runtimeRouting(o.flags, env);
+  const role = runtime.role ?? o.rawCfg?.routing?.role;
+  const ctx = routingContext({ root: o.root, project: o.rawCfg?.routing ?? {}, runtime, env, home: o.home, read: o.read, exists: o.exists, list: o.list, probe: probeFrom(o) });
+  if (!ctx) {
+    if (o.flags?.role) throw new Error(`--role ${o.flags.role} needs a preset: pass --preset NAME or set routing.preset in loom-distro.json`);
+    return undefined;
+  }
+  const carry = (r: RuntimeRouting) => ({ LOOM_ROUTING: JSON.stringify({ ...r, state: undefined }) });
+  if (!role) return { env: runtime.preset ? carry(runtime) : {}, plain: false };
+  const plain = ctx.roles.roles[role]?.kind === "pane";
+  const r = laneRouting({ ...o, env, pane: plain })!;
+  return { env: carry(r.runtime), route: r.route, plain };
+}
+
 /** The state of a lane from its file, when it is one that runs something. */
 function laneStateOf(o: { stateDir?: string; read: (f: string) => string }, lane: string): PolicyState | undefined {
   try {

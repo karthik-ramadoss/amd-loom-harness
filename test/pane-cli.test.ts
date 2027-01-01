@@ -181,3 +181,49 @@ test("pane rename carries the record to the new name; close of a recorded agent 
     await h.close();
   }
 });
+
+test("pane new under a preset: a lane on its role's route, an overseer as a plain pane, a spent budget refused before herdr is touched, and relaunch resolves the route again", async () => {
+  const s = setup();
+  const bin = path.join(s.d, "bin");
+  const xdg = path.join(s.d, "xdg", "loom-harness");
+  fs.mkdirSync(bin);
+  fs.mkdirSync(xdg, { recursive: true });
+  for (const b of ["agy-wrap", "claude", "codex"]) fs.writeFileSync(path.join(bin, b), "");
+  const model = (id: string, tier: string) => ({ name: id, provider: "example", tier, prefer: ["agy"], backends: { agy: { bin: "agy-wrap", model: id, efforts: ["xhigh"], effortFlag: false } }, observed: { assignments: 9, usdPerAssignment: 2, source: "test", date: "2027-01-01" } });
+  fs.writeFileSync(path.join(xdg, "models.json"), JSON.stringify({ models: { worker: model("example-worker", "economy"), strategist: model("example-strategist", "standard") } }));
+  const env = { HOME: s.home, LOOM_AGENTS_FILE: s.reg, FAKE_HERDR_LOG: s.log, FAKE_HERDR_WORKSPACES: JSON.stringify([{ workspace_id: "w5", label: "qwen4" }]), FAKE_HERDR_AGENTS: JSON.stringify([{ pane_id: "w1:p7" }]), XDG_CONFIG_HOME: path.join(s.d, "xdg"), LOOM_ROUTING_DIR: path.join(s.d, "budget"), PATH: `${bin}:${FAKE_BIN}:${process.env.PATH}` };
+  const at = (...a: string[]) => pane([...a, "--herdr-workspace", "qwen4"], env);
+
+  const lane = await at("new", "q6-hc", s.ws, "--preset", "balanced", "--role", "kernel-implementation");
+  assert.equal(lane.code, 0, lane.err);
+  assert.match(lane.out, /q6-hc: kernel-implementation on worker \(agy, example-worker, xhigh\), preset balanced/);
+  assert.match(s.calls().find((c) => c[1] === "run")[3], /q6-hc'$/, "no --cli and no model: the launcher resolves the route each time");
+  const [e] = readRegistry(s.reg);
+  assert.deepEqual([e.cli, JSON.parse(e.env.LOOM_ROUTING)], ["agy", { preset: "balanced", role: "kernel-implementation", roles: {} }]);
+
+  const over = await at("new", "boss", s.ws, "--preset", "balanced", "--role", "overseer");
+  assert.equal(over.code, 0, over.err);
+  assert.match(over.out, /its use is not charged to a budget/);
+  assert.match(s.calls().filter((c) => c[1] === "run").at(-1)[3], /^'agy-wrap' .*'--model' 'example-strategist'$/, "the wrapper, which herdr does not know");
+  const boss = readRegistry(s.reg).find((x) => x.name === "boss")!;
+  assert.deepEqual([boss.kind, boss.bin], ["agy", "agy-wrap"]);
+
+  const before = s.calls().length;
+  const broke = await at("new", "poor", s.ws, "--preset", "balanced", "--role", "kernel-implementation", "--api-budget-usd", "1");
+  assert.notEqual(broke.code, 0);
+  assert.match(broke.err, /poor is not started \(routing\): campaign usd: 0 used or reserved of 1, 2 asked for/);
+  assert.equal(s.calls().length, before);
+  assert.match((await at("new", "x", s.ws, "--role", "records")).err, /--role records needs a preset/);
+
+  // Relaunched: the lane without a CLI of its own in the command, the plain pane by its wrapper.
+  const h = await fakeHerdr({ "agent.list": { agents: [] }, "workspace.list": { workspaces: [{ workspace_id: "w5", label: "qwen4" }] }, "tab.list": { tabs: [] } });
+  try {
+    for (const [name, want] of [["q6-hc", /q6-hc' -- '--continue'$/], ["boss", /^'agy-wrap' .*'--model' 'example-strategist' '--continue'$/]] as const) {
+      const r = await pane(["relaunch", name, "--resume"], { ...env, HERDR_SOCKET_PATH: h.socket });
+      assert.equal(r.code, 0, r.err);
+      assert.match(s.calls().filter((c) => c[1] === "run").at(-1)[3], want);
+    }
+  } finally {
+    await h.close();
+  }
+});

@@ -26,6 +26,8 @@ export interface AgentEntry {
   /** The agent's arguments (pi: --model/--thinking; claude: its flags), without session flags. */
   args: string[];
   env: Record<string, string>;
+  /** A plain agent's command when it is not the CLI's own name (a route's wrapper). */
+  bin?: string;
   /** The agent's last session id when known (Claude: the --session-id it was started with, or herdr's report). */
   sessionId?: string;
   /** The pane it was last seen in. */

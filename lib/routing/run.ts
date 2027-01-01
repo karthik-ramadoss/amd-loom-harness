@@ -14,7 +14,7 @@ import { type Cost, type PricedModel, type Tokens, costOf, estimateRun, pricingF
 import type { Observation } from "./learn.ts";
 import type { RoutingContext } from "./resolve.ts";
 import type { BudgetKey } from "./schema.ts";
-import { type Outcome, type Result, type StoreRow, appendRow, pastRuns, readDecisionRows, sync } from "./store.ts";
+import { type Outcome, type Result, type StoreRow, appendRow, pastRuns, readDecisionRows, readScope, sync } from "./store.ts";
 
 export interface RunDeps {
   ctx: RoutingContext;
@@ -103,6 +103,17 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
   return { decision, ask, scope, evidence };
 }
 
+/** What `route` would answer now: nothing is written and no budget is held. */
+export function preview(d: RunDeps, req: Omit<Request, "id" | "ts">): Decision {
+  const now = d.now?.() ?? new Date();
+  const campaign = req.campaign ?? d.ctx.runtime.campaign ?? d.ctx.project.campaign;
+  const q: Request = { ...req, ...(campaign ? { campaign } : {}), id: "preview", ts: now.toISOString() };
+  const rows = readDecisionRows(d.stateDir);
+  const cfg = controllerOf(d.ctx);
+  const scope = cfg ? readScope(d.stateDir, q.lane, q.family, cfg, q.ts) : undefined;
+  return decideIn({ ctx: d.ctx, prices: prices(d) }, { scope, past: rows.flatMap((r) => (r.type === "decision" ? [r as Decision] : [])), observations: observationsOf(rows), entries: entries(readRows(d.budgetDir ?? routingDir()), now) }, q).decision;
+}
+
 /** Decide one assignment and, when it may run, hold its budget. The caller runs it and then calls `finish`. */
 export function route(d: RunDeps, req: Omit<Request, "id" | "ts"> & { id?: string }): Decision {
   const now = d.now?.() ?? new Date();
@@ -153,7 +164,7 @@ export function finish(d: RunDeps, decision: Decision, u: Used): Outcome {
   const tokens = u.requests ? total(u.requests) : undefined;
   const amounts: Amounts = { ...(cost.usd !== null ? { usd: cost.usd } : {}), ...(tokens ? { inputTokens: tokens.input + (tokens.cacheRead ?? 0) + (tokens.cacheWrite ?? 0), outputTokens: tokens.output } : {}), ...(u.gpuMinutes !== undefined ? { gpuMinutes: u.gpuMinutes } : {}), ...(u.wallMinutes !== undefined ? { wallMinutes: u.wallMinutes } : {}), ...(u.experiments !== undefined ? { experiments: u.experiments } : {}), ...(u.quota !== undefined ? { quota: u.quota } : {}), ...(decision.escalation ? { escalations: 1 } : {}), ...(decision.model && budgetPolicy(d.ctx).frontier.includes(decision.model) ? { specialists: 1 } : {}) };
   const unknown: BudgetKey[] = [...(cost.usd === null ? (["usd"] as const) : []), ...(u.gpuMinutes === undefined ? (["gpuMinutes"] as const) : []), ...(u.experiments === undefined ? (["experiments"] as const) : []), ...(u.wallMinutes === undefined ? (["wallMinutes"] as const) : [])];
-  settle(dir, decision.id, ts, amounts, unknown);
+  settle(dir, decision.id, ts, amounts, { unknown });
   const o: Outcome = { type: "outcome", id: decision.id, ts, result: u.result ?? "unknown", usd: cost.usd, costKind: cost.kind, ...(tokens ? { tokens } : {}), ...(u.quota !== undefined ? { quota: u.quota } : {}), ...(u.wallMinutes !== undefined ? { wallMinutes: u.wallMinutes } : {}), ...(u.gpuMinutes !== undefined ? { gpuMinutes: u.gpuMinutes } : {}), ...(u.experiments !== undefined ? { experiments: u.experiments } : {}), ...(u.kind ? { kind: u.kind } : {}), ...(u.text ? { text: u.text.slice(0, 400) } : {}), ...(u.refs?.length ? { refs: u.refs } : {}) };
   appendRow(d.stateDir, o);
   d.trace?.emit("routing-outcome", { ...o, type: undefined });

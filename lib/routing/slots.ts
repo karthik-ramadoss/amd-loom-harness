@@ -96,16 +96,17 @@ export function authors(stateDir: string): string[] {
 }
 
 const asked = (s: SlotRouting, q: SlotAsk): Omit<Request, "id" | "ts"> => {
-  const role = s.d.ctx.roles.slots[q.slot];
+  const role = q.role ?? s.d.ctx.roles.slots[q.slot];
   return { ...q, lane: s.lane, project: s.project, ...(s.parent ? { parent: s.parent } : {}), ...(s.d.ctx.roles.roles[role]?.review ? { author: authors(s.d.stateDir) } : {}) };
 };
 
-export type SlotAsk = { slot: string } & Pick<Request, "task" | "approach" | "changed" | "leverage" | "escalate" | "coverage" | "needs" | "family">;
+/** `role`: another than the slot's own (loom_handoff). */
+export type SlotAsk = { slot: string } & Pick<Request, "task" | "role" | "approach" | "changed" | "leverage" | "escalate" | "coverage" | "needs" | "family">;
 
 /** The model a slot would run on now, without deciding anything: for a cached answer's identity and for lists. */
-export function slotModel(cfg: LoomConfig, slot: string, io: SlotIo = {}): SlotModel | undefined {
+export function slotModel(cfg: LoomConfig, slot: string, io: SlotIo = {}, as?: string): SlotModel | undefined {
   const s = slotRouting(cfg, io);
-  const role = s?.d.ctx.roles.slots[slot];
+  const role = s?.d.ctx.roles.slots[slot] && (as ?? s.d.ctx.roles.slots[slot]);
   if (!s || !role) return undefined;
   const scope = laneState(s.d, s.lane)?.scope;
   const review = s.d.ctx.roles.roles[role].review;

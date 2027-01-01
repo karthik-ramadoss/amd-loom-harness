@@ -131,13 +131,22 @@ export function agentArgs(o: { kind: "loom-pi" | "claude" | "agy" | "codex"; cli
 
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
+/** A lane with a role starts on its route's CLI, which the launcher resolves again each time ($LOOM_ROUTING). */
+function hasRole(env: Record<string, string> | undefined): boolean {
+  try {
+    return !!JSON.parse(env?.LOOM_ROUTING ?? "{}").role;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Open the tab and start the agent; returns its pane id. kind "loom-pi" (default): `loomPi DIR -- piArgs`, named once
  * herdr sees it (nameAgent), with `--cli` when one is given. kind "claude", "agy" or "codex": herdr starts that CLI in the tab with
  * `piArgs` as its arguments and names it itself (`herdr agent start --kind claude`), e.g. a project's overseer beside its
  * agents.
  */
-export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy" | "codex"; cli?: AgentCli; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
+export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy" | "codex"; cli?: AgentCli; bin?: string; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
   const herdr = o.herdr ?? herdrCli;
   // herdr's own rule for agent names (herdr --skill): lowercase, unique among live agents.
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(o.name)) throw new Error(`agent name must match [a-z][a-z0-9_-]{0,31} (herdr's rule): ${o.name}`);
@@ -160,11 +169,16 @@ export function startInHerdr(o: { name: string; dir: string; label: string; work
     workspace = r.workspace.workspace_id;
     herdr(["tab", "rename", r.tab.tab_id, o.name]);
   }
+  // A wrapper around the CLI (a route's bin): herdr starts only the CLI itself, so it is typed and then recognised.
+  if (o.kind && o.kind !== "loom-pi" && o.bin && path.basename(o.bin) !== o.kind) {
+    herdr(["pane", "run", pane, [o.bin, ...(o.piArgs ?? [])].map(sq).join(" ")]);
+    return { pane, workspace, label, created: !ws, named: false };
+  }
   if (o.kind && o.kind !== "loom-pi") {
     herdr(["agent", "start", o.name, "--kind", o.kind, "--pane", pane, "--timeout", "120000", ...(o.piArgs?.length ? ["--", ...o.piArgs] : [])]);
     return { pane, workspace, label, created: !ws, named: true };
   }
-  const cmd = [sq(o.loomPi), sq(o.dir), ...(o.cli ? ["--cli", o.cli] : []), ...(o.piArgs?.length ? ["--", ...o.piArgs.map(sq)] : [])].join(" ");
+  const cmd = [sq(o.loomPi), sq(o.dir), ...(o.cli && !hasRole(o.env) ? ["--cli", o.cli] : []), ...(o.piArgs?.length ? ["--", ...o.piArgs.map(sq)] : [])].join(" ");
   herdr(["pane", "run", pane, cmd]);
   return { pane, workspace, label, created: !ws, named: false };
 }

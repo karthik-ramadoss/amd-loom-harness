@@ -28,7 +28,9 @@ export interface RuntimeRouting {
   state?: PolicyState;
   /** Budgets from the command line (--api-budget-usd, --gpu-budget-minutes, ...): a campaign's, narrowing the rest. */
   budgets?: Budgets;
-  objective?: { targetImprovementPct?: number; deadline?: string };
+  /** Targets on the way (--checkpoint, --target-improvement): recorded when reached, never an end. */
+  checkpoints?: string[];
+  deadline?: string;
   campaign?: string;
 }
 

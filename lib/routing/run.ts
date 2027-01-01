@@ -6,7 +6,8 @@
 
 import * as fs from "node:fs";
 import type { Trace } from "../trace.ts";
-import { type ControllerCfg, type Evidence, type Scope, type StepResult, controllerCfg } from "./adaptive.ts";
+import { type ControllerCfg, type Evidence, type Scope, type StepResult, controllerCfg, resting } from "./adaptive.ts";
+import { campaignEvidence, deadlineAt } from "./campaign.ts";
 import { type Amounts, check, entries, readRows, release, reserve, routingDir, settle } from "./budget.ts";
 import { type Decision, type Request, budgetPolicy, decide } from "./decide.ts";
 import { type Cost, type PricedModel, type Tokens, costOf, estimateRun, pricingFor } from "./economics.ts";
@@ -36,7 +37,7 @@ export function observationsOf(rows: StoreRow[]): Observation[] {
   return pastRuns(rows).map((r) => ({ model: r.model, role: r.role, usd: r.usd, tokens: r.tokens, gpuMinutes: r.gpuMinutes, wallMinutes: r.wallMinutes, coverage: r.decision.coverage ?? "B", state: r.decision.state, useful: r.outcome.result === "unknown" ? undefined : r.outcome.result === "useful" }));
 }
 
-const BUDGET_BLOCK = "budget: ";
+const BUDGET_PAUSE = "budget: ";
 
 export function prices(d: RunDeps): (alias: string) => PricedModel | undefined {
   return (alias) => {
@@ -48,7 +49,11 @@ export function prices(d: RunDeps): (alias: string) => PricedModel | undefined {
 /** The lane's state, up to date with its records. Undefined under a static preset. */
 export function laneState(d: RunDeps, lane: string, family?: string, extra?: Evidence[]): StepResult | undefined {
   const cfg = controllerOf(d.ctx);
-  return cfg ? sync(d.stateDir, { lane, family, cfg, now: (d.now?.() ?? new Date()).toISOString(), extra, config: d.ctx.hash, ledgerFile: d.ledgerFile }) : undefined;
+  if (!cfg) return undefined;
+  const now = (d.now?.() ?? new Date()).toISOString();
+  // The whole program's checkpoints and bounds are the lane's, not one family's.
+  const own = family ? [] : campaignEvidence(d.stateDir, d.ctx, now, d.ledgerFile);
+  return sync(d.stateDir, { lane, family, cfg, now, extra: [...own, ...(extra ?? [])], config: d.ctx.hash, ledgerFile: d.ledgerFile });
 }
 
 /** Decide one assignment and, when it may run, hold its budget. The caller runs it and then calls `finish`. */
@@ -64,17 +69,21 @@ export function route(d: RunDeps, req: Omit<Request, "id" | "ts"> & { id?: strin
   const bp = budgetPolicy(d.ctx);
   let scope: Scope | undefined = laneState(d, q.lane, q.family)?.scope;
 
-  // Does even the cheapest run fit? A lane is blocked on its budget only when nothing does, and freed when something does.
+  // Does even the cheapest run fit? A lane pauses on its budget only when nothing does.
   const fits = (): string | undefined => {
     const costs = Object.entries(d.ctx.registry.models).filter(([, m]) => m.prefer.length).map(([k, m]) => estimateRun(k, "", m, price(k), observations).usd).filter((x): x is number => x !== null);
     const least: Amounts = costs.length ? { usd: Math.min(...costs) } : {};
-    const no = check(entries(readRows(dir), now), { id: q.id, ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { ...least, ...(q.needs ?? {}) }, frontier: true }, bp.limits);
+    const no = check(entries(readRows(dir), now), { id: q.id, ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { ...least, ...(q.needs ?? {}) }, frontier: true, discovery: true }, bp.limits);
     return no[0]?.why;
   };
-  const evidence = (kind: "blocked" | "unblocked", text: string): void => {
+  const evidence = (kind: "paused" | "resumed", text: string): void => {
     scope = laneState(d, q.lane, q.family, [{ id: `${kind}:${q.id}`, ts, kind, by: "harness", cause: text, text }])?.scope;
   };
-  if (scope?.state === "blocked" && scope.blocked?.condition.includes(BUDGET_BLOCK) && !fits()) evidence("unblocked", "the budget has room again");
+  const due = deadlineAt(d.ctx.runtime.deadline ?? d.ctx.project.deadline, scope?.createdAt ?? ts);
+  const late = due && ts >= due ? `the deadline ${due} has passed` : undefined;
+  // A spent budget pauses the lane with everything it knows; it goes on by itself when there is room, and only then.
+  if (scope?.state === "paused" && scope.rest?.reason === "budget" && !late && !fits()) evidence("resumed", "the budget has room again");
+  if (late && scope && !resting(scope.state)) evidence("paused", `${BUDGET_PAUSE}${late}`);
 
   let { decision, ask } = decide({ ctx: d.ctx, scope, past, observations, entries: entries(readRows(dir), now), prices: price }, q);
   if (ask) {
@@ -82,9 +91,9 @@ export function route(d: RunDeps, req: Omit<Request, "id" | "ts"> & { id?: strin
     const no = reserve(dir, ask, bp.limits, bp.policy);
     if (no.length) decision = { ...decision, action: "refuse", reasons: [...no.map((r) => r.why), ...decision.reasons], refusals: no };
   }
-  if (decision.refusals?.length && scope && scope.state !== "blocked") {
+  if (decision.refusals?.length && scope && !resting(scope.state)) {
     const why = fits();
-    if (why) evidence("blocked", `${BUDGET_BLOCK}${why}`);
+    if (why) evidence("paused", `${BUDGET_PAUSE}${why}`);
   }
   appendRow(d.stateDir, { type: "decision", ...decision });
   const { route: _r, remaining: _m, alternatives: _a, ...short } = decision;

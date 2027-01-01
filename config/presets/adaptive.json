@@ -3,7 +3,7 @@
   "name": "adaptive",
   "version": 1,
   "description": "A deterministic controller keeps a state for each lane and hypothesis family and runs it under lite, balanced or premium: stronger models where the evidence says they pay, cheaper ones as soon as the work is bounded, tools before models.",
-  "objective": "The most verified progress per dollar, per GPU-hour and per hour, within the budgets given.",
+  "objective": "The fastest correct implementation that the hardware allows, at the most verified progress per dollar, GPU-hour and hour. Targets are checkpoints on the way; only a budget, the operator, something missing or a proof rests the work.",
   "defaults": { "effort": "xhigh" },
   "adaptive": {
     "preference": "balanced",
@@ -13,11 +13,11 @@
       "performance": { "description": "Time to target and the best reachable result first, within every hard budget: stronger models early, more independent research.", "policies": { "triage": "balanced", "exploit": "balanced", "investigate": "premium", "discover": "premium", "validate": "premium" }, "proactive": true, "panel": 4, "distinctFailureThreshold": 2 }
     },
     "routing": { "laneLocal": true, "deterministicFirst": true, "verificationAware": true, "proactiveEscalation": true, "automaticDeescalation": true, "distinctFailureThreshold": 3 },
-    "stability": { "minAssignmentsBeforeReturn": 2, "maxTransitionsPerDay": 8, "maxSameTrigger": 2, "maxSpecialistAssignments": 2, "maxDiscoverRounds": 3, "discrepancySigmas": 3, "blockedRecheckMinutes": 60 },
+    "stability": { "minAssignmentsBeforeReturn": 2, "maxTransitionsPerDay": 8, "maxSameTrigger": 2, "saturationAttempts": 6, "maxSpecialistAssignments": 2, "maxDiscoverRounds": 3, "discrepancySigmas": 3, "blockedRecheckMinutes": 60 },
     "deterministic": { "kinds": ["proof-check", "admission", "constraint-solve", "static-analysis", "isa-inspection", "parameter-enumeration", "benchmark-run", "statistics", "duplicate-check", "ledger-query", "accounting", "mechanical-transform"] },
     "budgets": { "campaign": { "usd": null, "gpuMinutes": null, "wallMinutes": null, "experiments": null } },
     "frontier": { "models": ["astra", "opus"], "reserveFraction": 0.2, "requireEscalationReason": true, "leverage": ["campaign-definition", "target-decomposition", "performance-bound", "execution-strategy", "cross-device", "eliminating-assumption", "plateau-alternatives"] },
-    "exploration": { "enabled": true, "budgetFraction": 0.05 },
+    "exploration": { "enabled": true, "budgetFraction": 0.05, "discoveryFraction": 0.15 },
     "learning": { "enabled": true, "mode": "shadow", "minimumObservations": 30 }
   },
   "escalation": {

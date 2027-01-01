@@ -51,7 +51,7 @@ test("the shipped registry, roles and presets are valid, and the published schem
   const roles = loadRoles({ root: ROOT });
   assert.deepEqual(Object.keys(registry.models).sort(), ["astra", "opus", "strategist", "worker"]);
   for (const name of ["lite", "balanced", "premium"]) assert.deepEqual(checkPreset(loadPreset(name, { root: ROOT, env, home: "/h" }), registry, roles), { errors: [], warnings: [] }, name);
-  assert.equal(fs.readFileSync(path.join(ROOT, "config", "routing.schema.json"), "utf-8"), schemaText(), "loom-pi presets schema --write");
+  assert.ok(fs.readFileSync(path.join(ROOT, "config", "routing.schema.json"), "utf-8") === schemaText(), "config/routing.schema.json is stale: loom-pi presets schema --write");
   const out: string[] = [];
   assert.equal(presetsCmd(["validate"], { root: ROOT, env: userDir({ overlay: MACHINE }), home: "/h", out: (s) => out.push(s) }), 0, out.join("\n"));
 });

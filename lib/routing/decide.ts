@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import type { Scope } from "./adaptive.ts";
+import { type Direction, type Scope, direction, resting } from "./adaptive.ts";
 import { type Ask, type Entry, type Owner, type Policy, type Refusal, type Remaining, check, limitsInForce, remaining } from "./budget.ts";
 import { type Estimate, type PricedModel, estimateRun } from "./economics.ts";
 import { type Observation, type Recommendation, completionCost, recommend } from "./learn.ts";
@@ -77,6 +77,8 @@ export interface Decision {
   level?: number;
   escalation?: { reason: string; refs: string[] };
   leverage?: string;
+  /** In DISCOVER: what this round asks for. */
+  direction?: Direction;
   exploration?: boolean;
   estimate?: Estimate;
   alternatives: Alternative[];
@@ -101,6 +103,9 @@ export const taskKey = (task: string): string => createHash("sha256").update(tas
 
 const TIER_NUMBER = { economy: 1, standard: 2, premium: 3 } as const;
 
+/** Roles whose work is discovery or bound research in any state: they may use the budget share kept for it. */
+const DISCOVERY = new Set(["mechanism-discovery", "independent-research", "bound-derivation", "lean-spec-design"]);
+
 /** Roles whose work the exploration never touches: trusted verification and measurement. */
 const NO_EXPLORATION = new Set(["lean-spec-design", "bound-derivation", "benchmark-construction", "assumption-review", "scientific-review", "strategic-review", "overseer"]);
 
@@ -111,7 +116,7 @@ export function budgetPolicy(ctx: RoutingContext): { limits: Budgets; notes: str
   const { limits, notes } = limitsInForce(preset, ctx.project.budgets, ctx.runtime.budgets);
   const cc = ctx.preset.concurrency;
   const frontier = a?.frontier.models ?? Object.entries(ctx.registry.models).filter(([, m]) => m.tier === "premium").map(([k]) => k);
-  return { limits, notes, policy: { ...(a ? { reserveFraction: a.frontier.reserveFraction, explorationFraction: a.exploration.budgetFraction } : {}), ...(cc?.perModel ? { perModel: cc.perModel } : {}), ...(cc?.workers !== undefined ? { workers: cc.workers } : {}) }, frontier };
+  return { limits, notes, policy: { ...(a ? { reserveFraction: a.frontier.reserveFraction, discoveryFraction: a.exploration.discoveryFraction, explorationFraction: a.exploration.budgetFraction } : {}), ...(cc?.perModel ? { perModel: cc.perModel } : {}), ...(cc?.workers !== undefined ? { workers: cc.workers } : {}) }, frontier };
 }
 
 /** The chain of assignments that led to one, nearest first. */
@@ -158,9 +163,8 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
 
   const why: string[] = [...bp.notes];
   const s = d.scope;
-  // 1. Nothing runs in a scope that is finished or waits for something.
-  if (a && s?.state === "complete") return refuse("the scope is complete; `loom-pi routing evidence --kind reopened` opens it again");
-  if (a && s?.state === "blocked") return refuse(`blocked since ${s.blocked?.since}: ${s.blocked?.condition}`);
+  // 1. Nothing runs in a scope at rest: paused, blocked, exhausted or proven optimal.
+  if (a && s && resting(s.state)) return refuse(`${s.state}${s.rest?.reason ? ` (${s.rest.reason})` : ""} since ${s.rest?.since}: ${s.rest?.condition}`);
 
   // 2. A tool that can answer comes before any model.
   if (a?.routing.deterministicFirst && q.kind && a.deterministic.kinds.includes(q.kind)) return done({ action: "tool", tier: 0, tool: q.kind, reasons: [`${q.kind} is answered by a harness tool: no model is needed`, ...why] }, { id: q.id, ts: q.ts, owner, amounts: { ...(q.needs ?? {}) } });
@@ -262,7 +266,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   // 11. The budgets.
   const estimate = est(route.model);
   const unknown: BudgetKey[] = estimate.usd === null ? ["usd"] : [];
-  const ask: Ask = { id: q.id, ts: q.ts, owner, model: route.model, frontier, exploration, amounts: { ...(estimate.usd !== null ? { usd: estimate.usd } : {}), ...(q.needs ?? {}), ...(frontier ? { specialists: 1 } : {}), ...(q.escalate ? { escalations: 1 } : {}) }, ...(unknown.length ? { unknown } : {}) };
+  const ask: Ask = { id: q.id, ts: q.ts, owner, model: route.model, frontier, discovery: st === "discover" || DISCOVERY.has(route.role), exploration, amounts: { ...(estimate.usd !== null ? { usd: estimate.usd } : {}), ...(q.needs ?? {}), ...(frontier ? { specialists: 1 } : {}), ...(q.escalate ? { escalations: 1 } : {}) }, ...(unknown.length ? { unknown } : {}) };
   const no = check(d.entries, ask, bp.limits, bp.policy);
   const out: Partial<Decision> = {
     policy: ctx.preset.name,
@@ -275,6 +279,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     level: route.level,
     ...(q.escalate ? { escalation: q.escalate } : {}),
     ...(q.leverage ? { leverage: q.leverage } : {}),
+    ...(s?.state === "discover" ? { direction: direction(s) } : {}),
     ...(exploration ? { exploration } : {}),
     estimate,
     alternatives: chain.filter((m) => m !== route.model).map((m) => ({ model: m, usd: est(m).usd, why: route.chain.indexOf(m) < route.chain.indexOf(route.model) ? "the cheaper model before it" : "the next escalation" })),

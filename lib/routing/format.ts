@@ -43,7 +43,7 @@ export function formatAdaptive(ctx: RoutingContext): string {
   out.push(`preference: ${a.preference} (from the ${a.preferenceFrom}); ${PREFERENCES.filter((x) => x !== a.preference).join(" and ")} take the same controller with other policies`, "");
   out.push(`${"state".padEnd(12)} ${PREFERENCES.map((x) => (x === a.preference ? `[${x}]` : x).padEnd(14)).join(" ")}`);
   for (const st of POLICY_STATES) out.push(`${st.padEnd(12)} ${PREFERENCES.map((x) => c.preferences[x].policies[st].padEnd(14)).join(" ")}`);
-  out.push(`${"complete".padEnd(12)} nothing runs`, `${"blocked".padEnd(12)} nothing runs until the blocking condition changes`);
+  out.push(`${"paused".padEnd(12)} nothing runs: the budget, the operator, or no justified action now; goes on where it was`, `${"blocked".padEnd(12)} nothing runs until what is missing is there`, `${"exhausted".padEnd(12)} every level searched under the current assumptions; new evidence reopens it`, `${"optimal".padEnd(12)} proven for the scope the proof names`);
   for (const x of PREFERENCES) {
     const pr = c.preferences[x];
     out.push(`  ${x}: ${pr.description} (${pr.proactive ? "stronger models directly for high-leverage work" : "no proactive frontier work"}; discovery panel at most ${pr.panel}${pr.distinctFailureThreshold ? `; investigate after ${pr.distinctFailureThreshold} distinct failures` : ""}${pr.exploration === false ? "; no exploration" : ""})`);
@@ -55,9 +55,9 @@ export function formatAdaptive(ctx: RoutingContext): string {
   out.push(
     "",
     `controller: ${[r.laneLocal ? "a state per lane and hypothesis family" : "one state per campaign", r.deterministicFirst ? `tools first (${c.deterministic.kinds.join(", ")})` : "", r.verificationAware ? "verification-aware" : "", r.proactiveEscalation ? "proactive escalation" : "", r.automaticDeescalation ? "automatic de-escalation" : ""].filter(Boolean).join("; ")}`,
-    `transitions: exploit -> investigate after ${r.distinctFailureThreshold} materially distinct failures alike; back up to the state it came from after ${c.stability.minAssignmentsBeforeReturn} runs at least, down at once; at most ${c.stability.maxTransitionsPerDay} moves up a day and ${c.stability.maxSameTrigger} for one cause; ${c.stability.maxDiscoverRounds} discover rounds, each after the first on new evidence; a discrepancy beyond ${c.stability.discrepancySigmas} sigma`,
+    `transitions: exploit -> investigate after ${r.distinctFailureThreshold} materially distinct failures alike; back up to the state it came from after ${c.stability.minAssignmentsBeforeReturn} runs at least, down at once; at most ${c.stability.maxTransitionsPerDay} moves up a day and ${c.stability.maxSameTrigger} for one cause; a pause after ${c.stability.maxDiscoverRounds} discover rounds without an accepted improvement; a reassessment after ${c.stability.saturationAttempts} distinct approaches without one; no target ends the work; a discrepancy beyond ${c.stability.discrepancySigmas} sigma`,
     `frontier: ${c.frontier.models.join(", ")}; ${pct(c.frontier.reserveFraction)} of each budget kept for them (not a target to spend)${c.frontier.requireEscalationReason ? "; an escalation needs a reason and its evidence" : ""}; directly for ${c.frontier.leverage.join(", ")}; at most ${c.stability.maxSpecialistAssignments} assignments per escalation before the work is handed back`,
-    `exploration: ${c.exploration.enabled ? `${pct(c.exploration.budgetFraction)} of the budget, never on trusted verification or measurement` : "off"}`,
+    `exploration: ${c.exploration.enabled ? `${pct(c.exploration.discoveryFraction)} of each budget kept for discovery and bound research; ${pct(c.exploration.budgetFraction)} of assignments to another model, never on trusted verification or measurement` : "off"}`,
     `learning: ${c.learning.enabled ? `${c.learning.mode}${c.learning.mode !== "off" ? `, after ${c.learning.minimumObservations} comparable observations` : ""}` : "off"}`,
     `budgets: ${budgetText(c.budgets)} (none: wider limits and existing authorizations apply; nothing is granted)`,
   );

@@ -29,8 +29,11 @@ export type ReviewKind = (typeof REVIEW_KINDS)[number];
 /** Where an escalation trigger's evidence comes from (lib/routing/escalation.ts). */
 export const SIGNALS = ["streak", "family-rejects", "bound-contradiction", "composition-regression", "review", "request"] as const;
 
-/** The adaptive controller's states (lib/routing/adaptive.ts); the first five each run under a static preset. */
-export const STATES = ["triage", "exploit", "investigate", "discover", "validate", "complete", "blocked"] as const;
+/**
+ * The adaptive controller's states (lib/routing/adaptive.ts). The first five each run under a static preset; in the
+ * others nothing runs, and each says why. None of them means that a target was reached: that ends nothing.
+ */
+export const STATES = ["triage", "exploit", "investigate", "discover", "validate", "paused", "blocked", "exhausted", "optimal"] as const;
 export type AdaptiveState = (typeof STATES)[number];
 export const POLICY_STATES = ["triage", "exploit", "investigate", "discover", "validate"] as const;
 export type PolicyState = (typeof POLICY_STATES)[number];
@@ -232,7 +235,8 @@ export const AdaptiveSchema = Type.Object(
         maxTransitionsPerDay: Type.Integer({ minimum: 1, description: "Moves to a costlier state per scope and day." }),
         maxSameTrigger: Type.Integer({ minimum: 1, description: "Escalations for one rule and cause before it counts as a circle and the scope is blocked." }),
         maxSpecialistAssignments: Type.Integer({ minimum: 1, description: "Assignments a stronger model gets per escalation before the work is handed back." }),
-        maxDiscoverRounds: Type.Integer({ minimum: 1, description: "DISCOVER rounds in one scope; each after the first needs new evidence." }),
+        maxDiscoverRounds: Type.Integer({ minimum: 1, description: "DISCOVER rounds since the last accepted improvement before the scope pauses; each after the first needs new evidence or asks another question." }),
+        saturationAttempts: Type.Integer({ minimum: 1, description: "Distinct approaches without an accepted one before the search is reassessed (INVESTIGATE). Never a reason to stop." }),
         discrepancySigmas: Type.Number({ minimum: 0, description: "Measured against predicted beyond this many standard uncertainties is a discrepancy." }),
         blockedRecheckMinutes: Type.Number({ minimum: 0 }),
       },
@@ -249,7 +253,14 @@ export const AdaptiveSchema = Type.Object(
       },
       { additionalProperties: false },
     ),
-    exploration: Type.Object({ enabled: Type.Boolean(), budgetFraction: Type.Number({ minimum: 0, maximum: 1 }) }, { additionalProperties: false }),
+    exploration: Type.Object(
+      {
+        enabled: Type.Boolean(),
+        budgetFraction: Type.Number({ minimum: 0, maximum: 1, description: "Assignments given to another model than the policy's, to keep learning about it." }),
+        discoveryFraction: Type.Number({ minimum: 0, maximum: 1, description: "Kept for independent discovery and bound research throughout: other work may not spend it, so that steady small gains do not starve them." }),
+      },
+      { additionalProperties: false },
+    ),
     learning: Type.Object({ enabled: Type.Boolean(), mode: lit(["off", "shadow", "empirical"] as const), minimumObservations: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
   },
   { additionalProperties: false },
@@ -287,7 +298,14 @@ export const ProjectRoutingSchema = Type.Object(
     preset: Type.Optional(Type.String({ minLength: 1 })),
     preference: Type.Optional(lit(PREFERENCES, "An adaptive preset's economic preference.")),
     campaign: Type.Optional(Slug),
-    objective: Type.Optional(Type.Object({ targetImprovementPct: Type.Optional(Type.Number({ minimum: 0 })), deadline: Type.Optional(Type.String({ description: "An ISO time, or a duration such as 8h." })) }, { additionalProperties: false })),
+    checkpoints: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Targets on the way (\"+5% decode_tps\", \"beat the reference\"): recorded when reached. None ends the work; the objective is always the fastest correct implementation." })),
+    subject: Type.Optional(
+      Type.Object(
+        { name: Type.String({ minLength: 1 }), workload: Type.String({ minLength: 1 }), hardware: Type.String({ minLength: 1 }), semantics: Type.String({ minLength: 1, description: "The numerical contract: exact tokens, a tolerance, a quantization." }) },
+        { additionalProperties: false, description: "What this lane's whole-program numbers are numbers of. Without it no bound can be compared with them." },
+      ),
+    ),
+    deadline: Type.Optional(Type.String({ description: "A wall-clock budget: an ISO time, or a duration such as 8h. The work pauses then." })),
     role: Type.Optional(Slug),
     coverage: Type.Optional(lit(COVERAGE)),
     roles: Type.Optional(Type.Record(Type.String(), RoleOverrideSchema)),

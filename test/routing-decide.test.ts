@@ -121,18 +121,26 @@ test("a frontier model gets two runs in a state, then hands back", () => {
   assert.equal(l.ask({ role: "literature-research" }).action, "run", "cheaper work goes on");
 });
 
-test("a campaign that uses up its budget ends: refused, blocked, no more runs, and freed by a larger one", () => {
+test("a campaign that uses up its budget pauses: refused, resumable, and on again where it was with a larger one", () => {
   const budgetDir = tmp("rt-budget-");
   const stateDir = tmp("rt-state-");
-  const l = lane({ budgetDir, stateDir, budgets: { campaign: { usd: 2.5 } } });
+  const l = lane({ budgetDir, stateDir, budgets: { campaign: { usd: 4 } } });
   l.exploit();
-  for (let i = 0; i < 2; i++) finish(l.d, l.ask({ campaign: "c" }), { requests: [{ input: 500_000, cacheRead: 1_000_000, output: 80_000 }] });
-  assert.equal(entries(readRows(budgetDir), new Date("2027-01-01T11:00:00Z")).reduce((a, e) => a + e.counts.usd!, 0), 2, "cached input at its own price");
+  finish(l.d, l.ask({ campaign: "c" }), { requests: [{ input: 500_000, cacheRead: 1_000_000, output: 80_000 }] });
+  const next = l.ask({ campaign: "c" });
+  assert.equal(entries(readRows(budgetDir), new Date("2027-01-01T11:00:00Z"))[0].counts.usd, 1, "cached input at its own price");
+  finish(l.d, next, { requests: [{ input: 1_000_000, output: 20_000 }] });
+  const ordinary = l.ask({ campaign: "c" });
+  assert.match(ordinary.reasons[0], /campaign usd: 1.4 of 4 is kept for frontier work and discovery and bound research, and the rest has 0.5 left/);
+  assert.equal(readScopes(stateDir)[0].state, "exploit", "what is kept for discovery is still there, so the lane goes on");
+  const search = l.ask({ role: "independent-research", campaign: "c" });
+  assert.deepEqual([search.action, search.model], ["run", "worker"]);
+  finish(l.d, search, { requests: [{ input: 1_400_000, output: 0 }] });
   const out = l.ask({ campaign: "c" });
   assert.equal(out.action, "refuse");
-  assert.match(out.reasons[0], /campaign usd: 2 used or reserved of 2.5, 1 asked for/);
-  assert.match(l.ask({ campaign: "c" }).reasons[0], /^blocked since .*budget: campaign usd/);
-  assert.equal(readScopes(stateDir)[0].state, "blocked");
+  assert.match(out.reasons[0], /campaign usd: 3.5 used or reserved of 4, 1 asked for/);
+  assert.match(l.ask({ campaign: "c" }).reasons[0], /^paused \(budget\) since .*budget: campaign usd/);
+  assert.equal(readScopes(stateDir)[0].state, "paused");
   const more = lane({ budgetDir, stateDir, budgets: { campaign: { usd: 20 } }, start: "2027-01-01T12:00:00.000Z" });
   const d = route(more.d, { id: "later", lane: "lane", role: "kernel-implementation", task: "go on", campaign: "c" });
   assert.deepEqual([d.action, d.state], ["run", "exploit"]);
@@ -140,7 +148,7 @@ test("a campaign that uses up its budget ends: refused, blocked, no more runs, a
 
 test("the last of a budget goes to one of two lanes, and a run that never started gives it back", () => {
   const budgetDir = tmp("rt-budget-");
-  const [a, b] = ["a", "b"].map(() => lane({ budgetDir, budgets: { campaign: { usd: 1.5 } } }));
+  const [a, b] = ["a", "b"].map(() => lane({ budgetDir, budgets: { campaign: { usd: 1.6 } } }));
   a.exploit();
   b.exploit();
   const first = route(a.d, { id: "one", lane: "a", role: "kernel-implementation", task: "x", campaign: "c" });

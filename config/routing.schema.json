@@ -1061,6 +1061,7 @@
                 "maxSameTrigger",
                 "maxSpecialistAssignments",
                 "maxDiscoverRounds",
+                "saturationAttempts",
                 "discrepancySigmas",
                 "blockedRecheckMinutes"
               ],
@@ -1088,7 +1089,12 @@
                 "maxDiscoverRounds": {
                   "type": "integer",
                   "minimum": 1,
-                  "description": "DISCOVER rounds in one scope; each after the first needs new evidence."
+                  "description": "DISCOVER rounds since the last accepted improvement before the scope pauses; each after the first needs new evidence or asks another question."
+                },
+                "saturationAttempts": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Distinct approaches without an accepted one before the search is reassessed (INVESTIGATE). Never a reason to stop."
                 },
                 "discrepancySigmas": {
                   "type": "number",
@@ -1868,7 +1874,8 @@
               "type": "object",
               "required": [
                 "enabled",
-                "budgetFraction"
+                "budgetFraction",
+                "discoveryFraction"
               ],
               "properties": {
                 "enabled": {
@@ -1877,7 +1884,14 @@
                 "budgetFraction": {
                   "type": "number",
                   "minimum": 0,
-                  "maximum": 1
+                  "maximum": 1,
+                  "description": "Assignments given to another model than the policy's, to keep learning about it."
+                },
+                "discoveryFraction": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "description": "Kept for independent discovery and bound research throughout: other work may not spend it, so that steady small gains do not starve them."
                 }
               },
               "additionalProperties": false
@@ -2948,19 +2962,47 @@
           "type": "string",
           "pattern": "^[a-z][a-z0-9-]{0,47}$"
         },
-        "objective": {
+        "checkpoints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Targets on the way (\"+5% decode_tps\", \"beat the reference\"): recorded when reached. None ends the work; the objective is always the fastest correct implementation."
+        },
+        "subject": {
           "type": "object",
+          "required": [
+            "name",
+            "workload",
+            "hardware",
+            "semantics"
+          ],
           "properties": {
-            "targetImprovementPct": {
-              "type": "number",
-              "minimum": 0
-            },
-            "deadline": {
+            "name": {
               "type": "string",
-              "description": "An ISO time, or a duration such as 8h."
+              "minLength": 1
+            },
+            "workload": {
+              "type": "string",
+              "minLength": 1
+            },
+            "hardware": {
+              "type": "string",
+              "minLength": 1
+            },
+            "semantics": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The numerical contract: exact tokens, a tolerance, a quantization."
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "description": "What this lane's whole-program numbers are numbers of. Without it no bound can be compared with them."
+        },
+        "deadline": {
+          "type": "string",
+          "description": "A wall-clock budget: an ISO time, or a duration such as 8h. The work pauses then."
         },
         "role": {
           "type": "string",

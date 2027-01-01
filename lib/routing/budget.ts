@@ -29,7 +29,7 @@ export interface Owner {
 }
 
 export type BudgetRow =
-  | { type: "reserve"; id: string; ts: string; owner: Owner; model?: string; frontier?: boolean; exploration?: boolean; amounts: Amounts; expiresAt: string }
+  | { type: "reserve"; id: string; ts: string; owner: Owner; model?: string; frontier?: boolean; discovery?: boolean; exploration?: boolean; amounts: Amounts; expiresAt: string }
   | { type: "settle"; id: string; ts: string; amounts: Amounts; unknown?: BudgetKey[] }
   | { type: "release"; id: string; ts: string; why: string };
 
@@ -40,6 +40,7 @@ export interface Entry {
   owner: Owner;
   model?: string;
   frontier: boolean;
+  discovery: boolean;
   exploration: boolean;
   reserved: Amounts;
   /** What counts: the actual use once settled (the reservation where a part stayed unknown), else the reservation. */
@@ -67,7 +68,7 @@ export function readRows(dir: string): BudgetRow[] {
 export function entries(rows: BudgetRow[], now: Date): Entry[] {
   const by = new Map<string, Entry>();
   for (const r of rows) {
-    if (r.type === "reserve") by.set(r.id, { id: r.id, ts: r.ts, owner: r.owner, model: r.model, frontier: !!r.frontier, exploration: !!r.exploration, reserved: r.amounts, counts: r.amounts, state: Date.parse(r.expiresAt) <= now.getTime() ? "lapsed" : "running", unknown: [] });
+    if (r.type === "reserve") by.set(r.id, { id: r.id, ts: r.ts, owner: r.owner, model: r.model, frontier: !!r.frontier, discovery: !!r.discovery, exploration: !!r.exploration, reserved: r.amounts, counts: r.amounts, state: Date.parse(r.expiresAt) <= now.getTime() ? "lapsed" : "running", unknown: [] });
     else if (r.type === "release") by.delete(r.id);
     else {
       const e = by.get(r.id);
@@ -109,6 +110,8 @@ export interface Ask {
   model?: string;
   /** A frontier run may use the reserve; any other leaves it alone. */
   frontier?: boolean;
+  /** Independent discovery or bound research: it may use the share kept for that. */
+  discovery?: boolean;
   exploration?: boolean;
   /** Minutes until an unreported reservation lapses. */
   ttlMin?: number;
@@ -118,6 +121,7 @@ export interface Ask {
 
 export interface Policy {
   reserveFraction?: number;
+  discoveryFraction?: number;
   explorationFraction?: number;
   /** preset concurrency.perModel and .workers. */
   perModel?: Record<string, number>;
@@ -125,7 +129,7 @@ export interface Policy {
 }
 
 export interface Refusal {
-  level: BudgetLevel | "model" | "workers" | "frontier-reserve" | "exploration";
+  level: BudgetLevel | "model" | "workers" | "frontier-reserve" | "discovery-reserve" | "exploration";
   key: BudgetKey;
   limit: number;
   used: number;
@@ -161,9 +165,12 @@ export function check(all: Entry[], ask: Ask, limits: Budgets, policy: Policy = 
         continue;
       }
       if (key === "concurrent" || key === "specialists" || key === "escalations") continue;
-      const fr = policy.reserveFraction ?? 0;
-      const other = sum(mine.filter((e) => !e.frontier), key);
-      if (!ask.frontier && fr > 0 && other + asked > limit * (1 - fr) + 1e-9) out.push({ level: "frontier-reserve", key, limit: limit * (1 - fr), used: other, asked, why: `${level} ${key}: ${n(limit * fr)} of ${n(limit)} is kept for frontier work, and the rest has ${n(Math.max(0, limit * (1 - fr) - other))} left` });
+      // Shares kept back: each only from the work it is not for. Work that is neither leaves both alone.
+      const fr = ask.frontier ? 0 : (policy.reserveFraction ?? 0);
+      const di = ask.discovery ? 0 : (policy.discoveryFraction ?? 0);
+      const kept = limit * (fr + di);
+      const other = sum(mine.filter((e) => (!fr || !e.frontier) && (!di || !e.discovery)), key);
+      if (kept > 0 && other + asked > limit - kept + 1e-9) out.push({ level: fr ? "frontier-reserve" : "discovery-reserve", key, limit: limit - kept, used: other, asked, why: `${level} ${key}: ${n(kept)} of ${n(limit)} is kept for ${[fr ? "frontier work" : "", di ? "discovery and bound research" : ""].filter(Boolean).join(" and ")}, and the rest has ${n(Math.max(0, limit - kept - other))} left` });
       const ex = policy.explorationFraction;
       if (ask.exploration && ex !== undefined) {
         const explored = sum(mine.filter((e) => e.exploration), key);
@@ -184,7 +191,7 @@ const append = (dir: string, row: BudgetRow) => fs.appendFileSync(budgetFile(dir
 export function reserve(dir: string, ask: Ask, limits: Budgets, policy: Policy = {}): Refusal[] {
   return withLock(dir, () => {
     const no = check(entries(readRows(dir), new Date(ask.ts)), ask, limits, policy);
-    if (!no.length) append(dir, { type: "reserve", id: ask.id, ts: ask.ts, owner: ask.owner, model: ask.model, ...(ask.frontier ? { frontier: true } : {}), ...(ask.exploration ? { exploration: true } : {}), amounts: ask.amounts, expiresAt: new Date(Date.parse(ask.ts) + (ask.ttlMin ?? 24 * 60) * 60_000).toISOString() });
+    if (!no.length) append(dir, { type: "reserve", id: ask.id, ts: ask.ts, owner: ask.owner, model: ask.model, ...(ask.frontier ? { frontier: true } : {}), ...(ask.discovery ? { discovery: true } : {}), ...(ask.exploration ? { exploration: true } : {}), amounts: ask.amounts, expiresAt: new Date(Date.parse(ask.ts) + (ask.ttlMin ?? 24 * 60) * 60_000).toISOString() });
     return no;
   });
 }

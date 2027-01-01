@@ -5,10 +5,10 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type ControllerCfg, type Evidence, type EvidenceKind, type Scope, distinctFailures, evidenceError, handback, handbackEvidence, newScope, policyState, step } from "../lib/routing/adaptive.ts";
+import { type ControllerCfg, type Evidence, type EvidenceKind, LEVELS, type Level, type Scope, direction, distinctFailures, evidenceError, handback, handbackEvidence, newScope, nextLevel, policyState, step, unsearched } from "../lib/routing/adaptive.ts";
 import { RESULT_CLASSES, coverageOf, fromTargetStatus, fromTrialVerdict, fromVerifyStatus, isFailure, keepForCombination, mayEliminate } from "../lib/routing/verification.ts";
 
-const CFG: ControllerCfg = { distinctFailureThreshold: 3, minAssignmentsBeforeReturn: 2, maxTransitionsPerDay: 8, maxSpecialistAssignments: 2, maxDiscoverRounds: 3, maxSameTrigger: 2, discrepancySigmas: 3, blockedRecheckMinutes: 60, frontier: ["astra", "opus"] };
+const CFG: ControllerCfg = { distinctFailureThreshold: 3, minAssignmentsBeforeReturn: 2, maxTransitionsPerDay: 8, maxSpecialistAssignments: 2, maxDiscoverRounds: 3, maxSameTrigger: 2, saturationAttempts: 6, discrepancySigmas: 3, blockedRecheckMinutes: 60, frontier: ["astra", "opus"] };
 
 let n = 0;
 /** Evidence a minute after the last, by the harness unless it says otherwise. */
@@ -81,45 +81,100 @@ test("limits: moves up per day, one cause again and again, and discovery rounds"
   const up = [ran(), ran(), ev("spec-suspect"), fixed()];
   const again = [ran(), ran(), ev("spec-suspect"), fixed()];
   const circle = start(known(), ...up, ...again, ran(), ran(), ev("spec-suspect"));
-  assert.equal(circle.scope.state, "blocked");
-  assert.match(circle.scope.blocked!.condition, /spec-suspect came up again after 2 escalations/);
+  assert.deepEqual([circle.scope.state, circle.scope.rest?.reason], ["paused", "no-justified-action"]);
+  assert.match(circle.scope.rest!.condition, /spec-suspect came up again after 2 escalations for it without an accepted improvement/);
+  assert.equal(start(known(), ...up, ...again, ev("kept", { approach: "@z" }), ran(), ran(), ev("spec-suspect")).scope.state, "investigate", "an accepted improvement starts the count again");
   const capped = step(newScope("l", "2027-01-01T00:00:00.000Z"), [known(), ev("spec-suspect"), fixed(), ran(), ran(), ev("mechanism-mismatch")], { ...CFG, maxTransitionsPerDay: 1 });
   assert.equal(capped.scope.state, "exploit");
   assert.match(capped.held[0].why, /1 escalations today/);
 
-  // A second discovery round needs a record; the fourth is refused whatever the evidence.
-  const round = (o: Partial<Evidence> = {}) => [ev("finding", { model: "astra" }), ev("objection", { model: "opus", to: "discover", cause: `c${++n}`, ...o })];
+  // A second discovery round needs a record; without an accepted improvement there are three.
+  const round = () => [ev("finding", { model: "astra" }), ev("objection", { model: "opus", to: "discover", cause: `c${++n}` })];
   const hard = start(ev("scoped", { openEnded: true }), ev("finding", { model: "astra" }), ev("objection", { to: "discover", refs: undefined, text: "the target is hard" }));
   assert.equal(hard.scope.state, "validate");
   assert.match(hard.held[0].why, /round 2 needs evidence with a record behind it/);
   const spent = start(ev("scoped", { openEnded: true }), ...round(), ...round(), ...round());
-  assert.deepEqual([spent.scope.state, spent.scope.discoverRounds], ["blocked", 3]);
-  assert.match(spent.scope.blocked!.condition, /3 discovery rounds used/);
+  assert.deepEqual([spent.scope.state, spent.scope.rest?.reason], ["paused", "no-justified-action"]);
+  const kept = [ev("finding", { model: "astra" }), ev("admitted", { model: "opus", plan: true }), ev("kept", { approach: "@new", level: 2 })];
+  assert.equal(start(ev("scoped", { openEnded: true }), ...round(), ...round(), ...kept).scope.discoverRounds, 0, "a campaign has no number of rounds after which it is over");
 });
 
-test("blocked: a missing model keeps what was gathered; an empty discovery round waits for new evidence", () => {
+test("a checkpoint is recorded and ends nothing, in any state", () => {
+  for (const pre of [[], [known()], [known(), ev("spec-suspect")], [ev("scoped", { openEnded: true })], [ev("scoped", { openEnded: true }), ev("finding")]]) {
+    const before = start(...pre).scope;
+    const r = step(before, [ev("checkpoint", { text: "+5% decode_tps" }), ev("checkpoint", { text: "beat the reference" })], CFG);
+    assert.deepEqual([r.scope.state, r.transitions.length, r.scope.checkpoints.length, r.scope.open.length], [before.state, 0, 2, before.open.length]);
+  }
+});
+
+test("nothing an agent can say ends a lane: no ideas, a used-up sweep and failures only move the search", () => {
+  for (const kind of ["satisfied", "concluded", "complete"]) assert.match(evidenceError({ ...ev("kept"), kind: kind as any })!, /no evidence kind/);
+  assert.match(evidenceError(ev("optimal", { by: "agent" }))!, /computed from proven bounds/);
+  assert.match(evidenceError(ev("paused", { by: "agent", cause: "no more ideas" }))!, /the search goes to another/);
+  const many = start(known(), ...Array.from({ length: 6 }, (_, i) => fail(`@k${i}`, `cause ${i}`)));
+  assert.deepEqual([many.scope.state, many.transitions.at(-1)!.rule], ["investigate", "diminishing-returns"]);
+});
+
+test("levels: one used up opens the next, the last ones the bounds and assumptions; a higher change reopens the lower", () => {
+  const sat = (level: Level) => ev("saturated", { level });
+  assert.equal(start(known(), sat(0)).scope.state, "investigate", "parameters, then the kernel");
+  const to = start(known(), sat(2));
+  assert.equal(to.scope.state, "discover");
+  assert.match(to.transitions.at(-1)!.reason, /dataflow is used up; next architecture/);
+  assert.equal(nextLevel({ 2: "x", 3: "y", 4: "z" }, 2), 0, "what was skipped comes back");
+  assert.equal(nextLevel({ 0: "a", 1: "b", 2: "c", 3: "d", 4: "e" }), undefined);
+  const s = start(known(), sat(0), sat(1), sat(2)).scope;
+  assert.deepEqual(Object.keys(step(s, [ev("kept", { level: 2 })], CFG).scope.saturated), ["2"]);
+  assert.match(evidenceError(ev("saturated"))!, /needs its level, 0 to 4/);
+});
+
+test("exhausted: a family on its evidence, a lane only with every level searched; either is open again on new evidence", () => {
+  const early = start(known(), ev("saturated", { level: 0 }), ev("exhausted"));
+  assert.notEqual(early.scope.state, "exhausted");
+  assert.match(early.held[0].why, /not searched yet: kernel, dataflow, architecture, algorithm/);
+  const all = start(...LEVELS.map((_, l) => ev("saturated", { level: l as Level })), ev("exhausted"));
+  assert.equal(all.scope.state, "exhausted");
+  assert.deepEqual(unsearched(all.scope), []);
+  assert.equal(step(all.scope, [ev("resumed")], CFG).scope.state, "exhausted");
+  assert.equal(step(all.scope, [ev("assumption-revision")], CFG).scope.state, "investigate");
+  const fam = step(newScope("lane-a", "2027-01-01T00:00:00.000Z", "@attn"), [known(), ev("exhausted")], CFG).scope;
+  assert.equal(fam.state, "exhausted");
+  const opt = start(known(), ev("optimal"));
+  assert.equal(opt.scope.state, "optimal");
+  assert.equal(step(opt.scope, [ev("discrepancy", { predicted: 1, measured: 0.5, sigma: 0.1 })], CFG).scope.state, "investigate", "a proof rests on its assumptions");
+});
+
+test("blocked and paused keep what was gathered; the operator's stop yields to nobody else", () => {
   const r = start(known(), fail("@a"), fail("@b"), ran(), ev("blocked", { cause: "astra has no quota left" }));
   assert.deepEqual([r.scope.state, policyState(r.scope)], ["blocked", undefined]);
-  assert.ok(Date.parse(r.scope.blocked!.recheckAt!) - Date.parse(r.scope.blocked!.since) === 3_600_000);
+  assert.equal(Date.parse(r.scope.rest!.recheckAt!) - Date.parse(r.scope.rest!.since), 3_600_000);
   const back = step(r.scope, [ev("unblocked")], CFG);
   assert.deepEqual([back.scope.state, back.scope.open.length, back.scope.assignments], ["exploit", 2, 1]);
-  assert.equal(back.transitions[0].up, false, "coming back is not an escalation");
+  assert.equal(back.transitions[0].up, false, "going on is not an escalation");
   assert.equal(step(back.scope, [fail("@c")], CFG).scope.state, "investigate", "the third failure still counts as the third");
 
-  const empty = start(ev("scoped", { openEnded: true }), ev("round-empty"));
-  assert.equal(empty.scope.state, "blocked");
-  assert.equal(step(empty.scope, [ev("unblocked")], CFG).scope.state, "blocked", "time alone changes nothing");
-  assert.equal(step(empty.scope, [ev("discrepancy", { predicted: 1, measured: 2, sigma: 0.1 })], CFG).scope.state, "investigate");
-  assert.equal(step(empty.scope, [ev("unblocked", { by: "user" })], CFG).scope.state, "discover", "the operator may say so");
+  const money = start(known(), fail("@a"), ev("paused", { cause: "budget: campaign usd" }));
+  assert.deepEqual([money.scope.state, money.scope.rest?.reason], ["paused", "budget"]);
+  assert.equal(step(money.scope, [ev("resumed")], CFG).scope.open.length, 1);
+  const stop = step(money.scope, [ev("paused", { by: "user", cause: "the machine is needed" })], CFG).scope;
+  assert.equal(stop.rest?.reason, "operator");
+  assert.equal(step(stop, [ev("resumed"), ev("unblocked"), ev("discrepancy", { predicted: 1, measured: 9, sigma: 1 })], CFG).scope.state, "paused");
+  const on = step(stop, [ev("resumed", { by: "user" })], CFG).scope;
+  assert.deepEqual([on.state, on.open.length], ["exploit", 1]);
 });
 
-test("complete from any state, and only reopened by someone saying so", () => {
-  for (const pre of [[], [known()], [known(), ev("spec-suspect")], [ev("scoped", { openEnded: true })], [known(), ev("blocked", { cause: "x" })]]) {
-    const r = start(...pre, ev("satisfied"));
-    assert.equal(r.scope.state, "complete");
-    assert.equal(step(r.scope, [fail("@a"), known()], CFG).scope.state, "complete");
-    assert.equal(step(r.scope, [ev("reopened", { by: "user" })], CFG).scope.state, "triage");
-  }
+test("discovery that finds nothing asks another question, then pauses with what it has until something is new", () => {
+  const first = start(ev("scoped", { openEnded: true }));
+  assert.equal(direction(first.scope), "mechanism");
+  const second = step(first.scope, [ran("astra"), ran("astra"), ev("round-empty")], CFG);
+  assert.deepEqual([second.scope.state, direction(second.scope), second.scope.specialists], ["discover", "bound", 0]);
+  const third = step(second.scope, [ev("round-empty")], CFG);
+  assert.equal(direction(third.scope), "assumptions");
+  const rest = step(third.scope, [ev("round-empty")], CFG);
+  assert.deepEqual([rest.scope.state, rest.scope.rest?.reason], ["paused", "no-justified-action"]);
+  assert.equal(step(rest.scope, [ev("resumed")], CFG).scope.state, "paused", "time alone changes nothing");
+  assert.equal(step(rest.scope, [ev("discrepancy", { predicted: 1, measured: 2, sigma: 0.1 })], CFG).scope.state, "investigate");
+  assert.equal(step(rest.scope, [ev("resumed", { by: "user" })], CFG).scope.state, "discover", "the operator may say so");
 });
 
 test("evidence: an agent's word needs a record, each record counts once, and the fold is the same in any chunks", () => {

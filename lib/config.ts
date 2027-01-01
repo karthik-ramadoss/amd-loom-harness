@@ -694,6 +694,8 @@ export interface LoomConfig {
   scout: {
     model?: string;
     thinking: string;
+  /** Which execution preset the lane and its slots run under (docs/routing.md); checked where it is read. Empty: none. */
+  routing: Record<string, unknown>;
     /** Names of the device as people write them ("gfx1151", "Strix Halo"): repository and PR search terms. */
     deviceTerms: string[];
     /** Repositories whose pull requests are searched. */
@@ -1208,6 +1210,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
     model: String(raw.model ?? path.basename(workspace)),
     piModel: String(raw.piModel ?? ""),
     thinking: String(raw.thinking ?? ""),
+    routing: isPlainObject(raw.routing) ? raw.routing : {},
     source: Array.isArray(raw.source) ? raw.source.map(String) : ["."],
     protect: Array.isArray(raw.protect) ? raw.protect.map(String) : [],
     hidden: Array.isArray(raw.hidden) ? raw.hidden.map((p: unknown) => path.resolve(String(p))) : [],

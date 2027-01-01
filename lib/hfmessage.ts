@@ -9,6 +9,7 @@ import * as path from "node:path";
 import type { LoomConfig } from "./config.ts";
 import type { Ledger, LedgerEntry } from "./ledger.ts";
 import { buildCommand } from "./companion.ts";
+import { type SlotIo, runSlot, slotRouting } from "./routing/slots.ts";
 import { readEvents } from "./events.ts";
 import type { Runner } from "./exec.ts";
 import { sdkIdentity } from "./sdkcheck.ts";
@@ -325,7 +326,7 @@ export function faithful(source: string, out: string): boolean {
  * stateDir/release-summaries.json). A rewrite that is not faithful (a number added or changed, an id, too long) is
  * dropped and the line falls back to the stripped mechanism. Numbers and credits are never taken from the rewrite.
  */
-export async function plainSummaries(run: Runner, cfg: LoomConfig, ledger: Ledger, labels: string[]): Promise<Record<string, string>> {
+export async function plainSummaries(run: Runner, cfg: LoomConfig, ledger: Ledger, labels: string[], io?: SlotIo): Promise<Record<string, string>> {
   const file = path.join(cfg.stateDir, "release-summaries.json");
   let cache: Record<string, string> = {};
   try {
@@ -352,9 +353,18 @@ export async function plainSummaries(run: Runner, cfg: LoomConfig, ledger: Ledge
   const c = isClaude
     ? { name: "release-notes", kind: "claude" as const, model: "sonnet", tools: [], timeoutS: 180 }
     : { name: "release-notes", kind: "pi" as const, model: rewrite === "on" ? cfg.piModel : String(rewrite), effort: "low", tools: [], timeoutS: 180 };
-  if (!c.model) throw new Error('hfMessage.rewrite "on" needs piModel in loom-distro.json');
-  const spec = buildCommand(c as any, cfg.workspace, isClaude ? {} : { noContext: true, prompt: "Rewrite the numbered items in the input above." });
-  const r = await run(spec.cmd, spec.args, { input: brief, timeoutMs: c.timeoutS * 1000, cwd: cfg.workspace, env: spec.env }).catch(() => undefined);
+  if (!c.model && !slotRouting(cfg, io)) throw new Error('hfMessage.rewrite "on" needs piModel in loom-distro.json');
+  const r = await runSlot(
+    cfg,
+    run,
+    { slot: "release-notes", task: `plain summaries of ${todo.map((t) => t.l).join(", ")}` },
+    (m) => {
+      const on = m ? { ...c, kind: m.backend, model: m.model, effort: m.effort || undefined } : c;
+      return buildCommand(on as any, cfg.workspace, on.kind === "claude" ? {} : { noContext: true, prompt: "Rewrite the numbered items in the input above." });
+    },
+    { input: brief, timeoutMs: c.timeoutS * 1000, cwd: cfg.workspace },
+    io,
+  ).catch(() => undefined);
   if (!r || r.code !== 0) return cache;
   for (const line of r.stdout.split("\n")) {
     const m = line.match(/^\s*(\d+)\s*:\s*(.+?)\s*$/);

@@ -114,7 +114,7 @@ test("a review is never the author's, and runs under the validate policy from a 
 test("a frontier model gets two runs in a state, then hands back", () => {
   const l = lane();
   l.ev("scoped", { openEnded: true });
-  for (let i = 0; i < 2; i++) finish(l.d, l.ask({ role: "mechanism-discovery" }), { usd: 5 });
+  for (let i = 0; i < 2; i++) finish(l.d, l.ask({ role: "mechanism-discovery" }), { cost: { usd: 5, kind: "estimated" } });
   const third = l.ask({ role: "mechanism-discovery" });
   assert.equal(third.action, "refuse");
   assert.match(third.reasons[0], /2 frontier runs in discover .* hand back/);

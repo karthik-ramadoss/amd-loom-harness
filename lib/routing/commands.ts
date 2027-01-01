@@ -156,7 +156,7 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
       if (result === "useful" && !o["--ref"]?.length) throw new Error("useful: give --ref, the record that confirms it (a trial, a proof, a measurement)");
       const hit = find(id);
       const was = pastRuns(rows()).find((p) => p.id === id)?.outcome;
-      finish(d, hit, { ...(was?.tokens ? { requests: [was.tokens] } : typeof was?.usd === "number" ? { usd: was.usd } : {}), ...(was?.wallMinutes !== undefined ? { wallMinutes: was.wallMinutes } : {}), gpuMinutes: num(o, "--gpu-min") ?? was?.gpuMinutes, experiments: num(o, "--experiments") ?? was?.experiments, result, kind: one(o, "--what"), text: words.join(" "), refs: o["--ref"] });
+      finish(d, hit, { ...(was?.tokens ? { requests: [was.tokens] } : {}), ...(typeof was?.usd === "number" ? { cost: { usd: was.usd, kind: was.costKind ?? "estimated" } } : {}), ...(was?.wallMinutes !== undefined ? { wallMinutes: was.wallMinutes } : {}), gpuMinutes: num(o, "--gpu-min") ?? was?.gpuMinutes, experiments: num(o, "--experiments") ?? was?.experiments, result, kind: one(o, "--what"), text: words.join(" "), refs: o["--ref"] });
       io.out(`${id}: ${result}`);
       return 0;
     }

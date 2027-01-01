@@ -21,6 +21,7 @@ import { type LoomEvent, emitEvent, eventCursor, formatEvent, readEvents } from 
 import { type Runner, tailText } from "./exec.ts";
 import { holdsWork } from "./pause.ts";
 import { readWorkspaceMemory } from "./workspacemem.ts";
+import { type SlotIo, SlotRefused, runSlot } from "./routing/slots.ts";
 
 export interface Decision {
   id: string;
@@ -168,7 +169,7 @@ export interface WakeResult {
 }
 
 /** One wake-up, if anything is pending and the hourly cap allows it. */
-export async function wakeOnce(d: { cfg: LoomConfig; run: Runner; status: () => string; now?: () => Date }): Promise<WakeResult> {
+export async function wakeOnce(d: { cfg: LoomConfig; run: Runner; status: () => string; now?: () => Date; routing?: SlotIo }): Promise<WakeResult> {
   const { cfg } = d;
   const now = (d.now ?? (() => new Date()))();
   if (!cfg.orchestrator.enabled) return { ran: false, why: "the orchestrator is off (orchestrator.enabled)" };
@@ -192,8 +193,15 @@ export async function wakeOnce(d: { cfg: LoomConfig; run: Runner; status: () => 
     "## The user's decisions (recorded with loom-pi decide)",
     [...readDecisions(cfg.stateDir).slice(-10)].map((x) => `${x.id} ${x.ts.slice(0, 16)}: ${x.text}${p.decisions.some((n) => n.id === x.id) ? " (new)" : ""}`).join("\n") || "none",
   ].join("\n\n");
-  const spec = wakeCommand(cfg, writePrefix(cfg));
-  const r = await d.run(spec.cmd, spec.args, { input: brief, cwd: cfg.workspace, env: spec.env, timeoutMs: cfg.orchestrator.timeoutS * 1000 });
+  const prefix = writePrefix(cfg);
+  let r: Awaited<ReturnType<Runner>>;
+  try {
+    r = await runSlot(cfg, d.run, { slot: "orchestrator", task: `wake-up at ${now.toISOString()}: ${p.events.map((e) => e.type).join(", ") || (p.audit ? "audit" : "decisions")}` }, (m) => wakeCommand(m ? { ...cfg, orchestrator: { ...cfg.orchestrator, model: m.model, effort: m.effort } } : cfg, prefix), { input: brief, cwd: cfg.workspace, timeoutMs: cfg.orchestrator.timeoutS * 1000 }, d.routing);
+  } catch (e) {
+    // Its events stay pending: the next wake-up that may run sees them.
+    if (e instanceof SlotRefused) return { ran: false, why: e.message };
+    throw e;
+  }
   const ok = r.code === 0 && !r.timedOut && r.stdout.trim().length > 0;
   const paragraph = ok ? (r.stdout.trim().split(/\n\s*\n/).at(-1) ?? "").replace(/\s+/g, " ").slice(0, 1200) : `failed (${r.timedOut ? "timed out" : `exit ${r.code}`}): ${tailText(r.stderr || r.stdout, 300).replace(/\s+/g, " ")}`;
   fs.appendFileSync(logFile(cfg), `${now.toISOString()} [${p.events.map((e) => `#${e.index} ${e.type}`).join(", ") || "-"}${p.decisions.length ? `; ${p.decisions.length} decision(s)` : ""}${p.audit ? "; audit" : ""}] ${paragraph}\n`);
@@ -212,6 +220,6 @@ export async function orchestrateLoop(d: { cfg: LoomConfig; run: Runner; status:
   for (;;) {
     const r = await wakeOnce(d);
     if (r.ran || !/^nothing|^started/.test(r.why)) d.log?.(`${new Date().toISOString()} ${r.why}${r.log ? `: ${r.log}` : ""}`);
-    await sleep(r.why.startsWith("rate limit") || r.why === "failed" ? 300_000 : 15_000);
+    await sleep(/^rate limit|^not started/.test(r.why) || r.why === "failed" ? 300_000 : 15_000);
   }
 }

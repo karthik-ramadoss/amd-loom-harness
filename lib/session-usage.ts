@@ -70,6 +70,13 @@ export interface SessionRoots {
   codexSessionsDir?: string | null;
 }
 
+/** One CLI's sessions, and of them one (`session`) or those that began at or after `sinceMs`. */
+export interface SessionFilter {
+  cli: SessionCli;
+  session?: string;
+  sinceMs?: number;
+}
+
 export interface SessionActivity {
   workspace: string;
   clis: SessionCli[];
@@ -223,6 +230,7 @@ function loadPiSessions(
   nativePiByUsage: Map<string, number[]>,
   hasTraceKnowledge: boolean,
   warnings: string[],
+  want: (file: string) => boolean = () => true,
 ): number {
   const entries: Array<{ file: string; subagent: boolean }> = [];
   if (piDir) {
@@ -285,9 +293,10 @@ function loadPiSessions(
   }
   if (!entries.length) return 0;
 
+  const wanted = entries.filter((e) => want(e.file));
   const seenResp = new Set<string>();
   let matched = 0;
-  for (const { file, subagent } of entries.sort((a, b) => a.file.localeCompare(b.file))) {
+  for (const { file, subagent } of wanted.sort((a, b) => a.file.localeCompare(b.file))) {
     matched++;
     const sessionName = path.basename(file, ".jsonl");
     let sessionId = sessionName;
@@ -364,6 +373,7 @@ function loadClaudeSessions(
   knowledge: KnowledgeEvent[],
   hasTraceKnowledge: boolean,
   warnings: string[],
+  want: (file: string) => boolean = () => true,
 ): { main: number; subagents: number } {
   const dirs = new Set<string>();
   for (const w of wsVariants) {
@@ -443,8 +453,8 @@ function loadClaudeSessions(
     );
   };
 
-  for (const f of mainFiles.sort()) readFile(f, false);
-  for (const f of subFiles.sort()) readFile(f, true);
+  for (const f of mainFiles.sort()) if (want(f)) readFile(f, false);
+  for (const f of subFiles.sort()) if (want(f)) readFile(f, true);
   for (const t of byMsgId.values()) turns.push(t);
   return { main: mainFiles.length, subagents: subFiles.length };
 }
@@ -522,6 +532,7 @@ async function loadAgySessions(
   knowledge: KnowledgeEvent[],
   hasTraceKnowledge: boolean,
   warnings: string[],
+  want: (file: string) => boolean = () => true,
 ): Promise<number> {
   const rows = await readAgySummaries(agyDir, warnings);
   if (!rows.length) return 0;
@@ -545,7 +556,7 @@ async function loadAgySessions(
   let matched = 0;
   for (const { id, sub } of allIds) {
     const tp = path.join(agyDir, "brain", id, ".system_generated", "logs", "transcript.jsonl");
-    if (!fs.existsSync(tp)) continue;
+    if (!fs.existsSync(tp) || !want(tp)) continue;
     matched++;
     let lastModel: string | undefined;
     readJsonlLines(
@@ -602,7 +613,7 @@ async function loadAgySessions(
  * `token_usage_record`, a request, taken once by its response id. Codex's input_tokens hold the cached and the newly
  * cached tokens; output_tokens hold the reasoning.
  */
-function loadCodexSessions(wsVariants: string[], sessionsDir: string, turns: UsageTurn[], warnings: string[]): number {
+function loadCodexSessions(wsVariants: string[], sessionsDir: string, turns: UsageTurn[], warnings: string[], want: (file: string) => boolean = () => true): number {
   const files: string[] = [];
   const walk = (d: string, depth: number) => {
     let ents: fs.Dirent[];
@@ -620,7 +631,7 @@ function loadCodexSessions(wsVariants: string[], sessionsDir: string, turns: Usa
   const mine = (cwd: unknown) => typeof cwd === "string" && wsVariants.some((w) => path.resolve(cwd) === w);
   const seen = new Set<string>();
   let sessions = 0;
-  for (const file of files) {
+  for (const file of files.filter(want)) {
     let first = "";
     try {
       const fd = fs.openSync(file, "r");
@@ -675,6 +686,30 @@ function loadCodexSessions(wsVariants: string[], sessionsDir: string, turns: Usa
     );
   }
   return sessions;
+}
+
+/** The requests of some sessions of a workspace, without reading the others: what one run or one lane session used. */
+export async function sessionTurns(workspace: string, f: SessionFilter, roots: SessionRoots = defaultSessionRoots()): Promise<UsageTurn[]> {
+  const ws = resolvePathVariants(workspace);
+  const turns: UsageTurn[] = [];
+  const none = () => undefined;
+  // A session that began after `sinceMs` has no file written before it.
+  const want = (file: string) => {
+    if (f.session && !file.includes(f.session)) return false;
+    if (f.sinceMs === undefined) return true;
+    try {
+      return fs.statSync(file).mtimeMs >= f.sinceMs - 1000;
+    } catch {
+      return false;
+    }
+  };
+  if (f.cli === "claude" && roots.claudeProjectsDir) loadClaudeSessions(ws, roots.claudeProjectsDir, turns, [], true, [], want);
+  else if (f.cli === "codex" && roots.codexSessionsDir) loadCodexSessions(ws, roots.codexSessionsDir, turns, [], want);
+  else if (f.cli === "agy" && roots.agyDir) await loadAgySessions(ws, roots.agyDir, turns, [], true, [], want).catch(none);
+  else if (f.cli === "pi" && roots.piSessionsDir) loadPiSessions(path.join(path.resolve(workspace), ".loom-distro", "none"), ws, roots.piSessionsDir, turns, [], new Set(), new Map(), true, [], want);
+  const first = new Map<string, number>();
+  for (const t of turns) first.set(t.session, Math.min(first.get(t.session) ?? Infinity, t.tsMs));
+  return turns.filter((t) => f.sinceMs === undefined || first.get(t.session)! >= f.sinceMs - 1000).sort((a, b) => a.tsMs - b.tsMs);
 }
 
 export async function loadSessionActivity(

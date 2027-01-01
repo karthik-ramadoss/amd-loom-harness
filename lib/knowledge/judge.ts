@@ -18,6 +18,7 @@ import type { Card } from "./cards.ts";
 import { extractFeatures } from "./features.ts";
 import type { Observation } from "./ingest.ts";
 import { type FindHit, type FindQuery, plainHit, queryGpu, rankCards } from "./query.ts";
+import { type SlotIo, slotModel, slotRouting } from "../routing/slots.ts";
 
 export const MAX_PICKS = 6;
 /** Records shown of one card: the best match, and the ones that share most words with the question. */
@@ -102,16 +103,19 @@ export function parsePicks(reply: string, records: JudgeRecord[]): Array<{ n: nu
 }
 
 export async function judgeFind(
-  d: { cfg: LoomConfig; run: Runner; sleep?: (ms: number) => Promise<void> },
+  d: { cfg: LoomConfig; run: Runner; sleep?: (ms: number) => Promise<void>; routing?: SlotIo },
   cards: Card[],
   q: FindQuery,
 ): Promise<Judged> {
   const j = d.cfg.knowledge.judge;
-  if (!j.model) throw new Error("set knowledge.judge.model in loom-distro.json (a cheap model in pi's provider/id form)");
+  const m = slotModel(d.cfg, "knowledge-judge", d.routing);
+  const model = m?.model ?? j.model;
+  const thinking = m?.effort || j.thinking;
+  if (!model && !slotRouting(d.cfg, d.routing)) throw new Error("set knowledge.judge.model in loom-distro.json (a cheap model in pi's provider/id form)");
   const records = judgeRecords(cards, q, j.cards);
   if (!records.length) return { hits: [], read: 0, stored: false };
   const prompt = judgePrompt(q, records);
-  const file = path.join(d.cfg.stateDir, "knowledge", "judge", `${createHash("sha256").update(JSON.stringify([j.model, j.thinking, prompt])).digest("hex").slice(0, 24)}.json`);
+  const file = path.join(d.cfg.stateDir, "knowledge", "judge", `${createHash("sha256").update(JSON.stringify([model, thinking, prompt])).digest("hex").slice(0, 24)}.json`);
   let reply: string | undefined;
   try {
     reply = (JSON.parse(fs.readFileSync(file, "utf-8")) as { reply: string }).reply;
@@ -121,13 +125,13 @@ export async function judgeFind(
   const stored = reply !== undefined;
   let picks = reply === undefined ? undefined : parsePicks(reply, records);
   for (let i = 0; i < 2 && !picks; i++) {
-    reply = await ask({ cfg: { ...d.cfg, scout: { ...d.cfg.scout, model: j.model, thinking: j.thinking, timeoutS: j.timeoutS } }, run: d.run, sleep: d.sleep }, prompt);
+    reply = await ask({ cfg: { ...d.cfg, scout: { ...d.cfg.scout, model, thinking, timeoutS: j.timeoutS } }, run: d.run, sleep: d.sleep, slot: "knowledge-judge", routing: d.routing }, prompt);
     picks = parsePicks(reply, records);
   }
   if (!picks) throw new Error(`the model's answer has no list of picks: ${cut(reply, 160)}`);
   if (!stored) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${JSON.stringify({ model: j.model, question: q, reply })}\n`);
+    fs.writeFileSync(file, `${JSON.stringify({ model, question: q, reply })}\n`);
   }
   return { read: records.length, stored, hits: picks.map((p) => ({ ...records[p.n - 1].hit, bestObs: records[p.n - 1].obs, note: `${p.kind === "same" ? "same idea" : "lesson"}: ${p.why}` })) };
 }

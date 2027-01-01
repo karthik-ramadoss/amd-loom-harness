@@ -10,7 +10,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type Companion, IMPLEMENT_JOB, execute, formatDone, prepare, resolveCompanions, saveBrief } from "../lib/companion.ts";
+import { type Companion, IMPLEMENT_JOB, execute, formatDone, prepareRun, resolveCompanions, routedCompanion, saveBrief } from "../lib/companion.ts";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
 import { gpuRunCommand } from "../lib/gpulock.ts";
 import { track as findTrack, trackOf } from "../lib/tracks.ts";
@@ -18,6 +18,7 @@ import { defaultRunner } from "../lib/exec.ts";
 import { JobStore } from "../lib/jobs.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { analyseLever, leverAdvice } from "../lib/levernotes.ts";
+import { SlotRefused, slotRouting } from "../lib/routing/slots.ts";
 import { getTrace } from "../lib/shared.ts";
 import { withFeature } from "../lib/features.ts";
 
@@ -60,6 +61,15 @@ export default function (piBase: ExtensionAPI) {
   // The overseer and other internal companions are run by the harness, not asked by the agent; the implementer is
   // reached through loom_implement.
   const companions = (): Record<string, Companion> => Object.fromEntries(Object.entries(resolveCompanions(cfg, readOverrides(cfg))).filter(([n, c]) => !c.internal && n !== "implementer"));
+  /** A run prepared on its route, or why routing refuses it. */
+  const prepared = async (...a: Parameters<typeof prepareRun>) => {
+    try {
+      return await prepareRun(a[0], a[1], a[2], a[3], { ...a[4], overrides: readOverrides(cfg) }, { trace: getTrace() });
+    } catch (e) {
+      if (e instanceof SlotRefused) return e;
+      throw e;
+    }
+  };
   /** The implementer running on a workspace (the main's own, or a track's), if any. */
   const implementing = (c: LoomConfig = cfg) => new JobStore(path.join(c.stateDir, "jobs")).list().find((j) => j.state === "running" && j.name.startsWith(IMPLEMENT_JOB));
 
@@ -109,9 +119,9 @@ export default function (piBase: ExtensionAPI) {
     }),
     async execute(_id, p: any) {
       // The main's implementer settings (its model) apply on every track.
-      const c = resolveCompanions(cfg, readOverrides(cfg)).implementer;
+      const own = resolveCompanions(cfg, readOverrides(cfg)).implementer;
       // Without a model the background job would only fail later (qwen4 lanes, 2026-12: a job per call that died).
-      if (!c.model) return text("no implementer model: set piModel or companions.implementer.model in loom-distro.json; nothing was started", { status: "refused" });
+      if (!own.model && !slotRouting(cfg)) return text("no implementer model: set piModel or companions.implementer.model in loom-distro.json; nothing was started", { status: "refused" });
       let t: ReturnType<typeof findTrack>;
       try {
         t = findTrack(cfg, p.track);
@@ -124,11 +134,13 @@ export default function (piBase: ExtensionAPI) {
       if (busy) return text(`the implementer is already working${on} (job ${busy.name}); wait for its report, give work on another track, or job_stop ${busy.name} first`, { status: "refused" });
       if (++implemented > MAX_IMPLEMENT_PER_SESSION) throw new Error(`loom_implement limit for this session reached (${MAX_IMPLEMENT_PER_SESSION})`);
       const ledger = new Ledger(cfg.ledgerPath);
-      const prep = await prepare(defaultRunner, w, new Ledger(w.ledgerPath), c, { name: c.name, question: implementBrief(w, String(p.task)), files: p.files });
+      const prep = await prepared(defaultRunner, cfg, own, { name: own.name, question: implementBrief(w, String(p.task)), files: p.files }, { on: w });
+      if (prep instanceof SlotRefused) return text(prep.message, { status: "refused", decision: prep.decision.id });
+      const c = prep.companion;
       saveBrief(prep);
       const store = new JobStore(path.join(w.stateDir, "jobs"));
       const reqFile = path.join(w.stateDir, "companion", `${prep.id}.req.json`);
-      fs.writeFileSync(reqFile, JSON.stringify({ workspace: w.workspace, name: c.name, id: prep.id, companion: c }));
+      fs.writeFileSync(reqFile, JSON.stringify({ workspace: w.workspace, name: c.name, id: prep.id, companion: c, ...(t ? { owner: cfg.workspace } : {}) }));
       const jobName = `${IMPLEMENT_JOB}${prep.id.slice(0, 6)}`;
       const m = store.start({ name: jobName, cmd: `node --disable-warning=ExperimentalWarning "${ROOT}/scripts/companion-run.mjs" "${reqFile}"`, cwd: w.workspace });
       ledger.append({ kind: "consult", label: `${c.name}:${c.model}${t ? `@${t.name}` : ""}`, text: String(p.task).slice(0, 300), evidence: prep.file, verdict: "started" });
@@ -158,11 +170,13 @@ export default function (piBase: ExtensionAPI) {
     }),
     async execute(_id, p: any) {
       const all = companions();
-      const c = all[p.name];
-      if (!c) return text(`no companion named ${p.name}; available: ${Object.keys(all).join(", ")}`);
+      const own = all[p.name];
+      if (!own) return text(`no companion named ${p.name}; available: ${Object.keys(all).join(", ")}`);
       if (++asked > MAX_PER_SESSION) throw new Error(`companion limit for this session reached (${MAX_PER_SESSION})`);
       const ledger = new Ledger(cfg.ledgerPath);
-      const prep = await prepare(defaultRunner, cfg, ledger, c, p);
+      const prep = await prepared(defaultRunner, cfg, own, p);
+      if (prep instanceof SlotRefused) return text(prep.message, { status: "refused", decision: prep.decision.id });
+      const c = prep.companion;
       const record = (r: { seconds: number; cached: boolean; answer: string; file: string }) => {
         ledger.append({ kind: "consult", label: `${c.name}:${c.model}`, text: String(p.question).slice(0, 300), evidence: r.file, verdict: r.cached ? "cached" : `${r.seconds.toFixed(0)}s, ${r.answer.length} chars` });
         getTrace()?.emit("companion", { name: c.name, model: c.model, effort: c.effort, id: prep.id, cached: r.cached, seconds: r.seconds, chars: r.answer.length, background: false });
@@ -175,13 +189,13 @@ export default function (piBase: ExtensionAPI) {
       saveBrief(prep);
       const background = p.background ?? c.background;
       if (!background) {
-        const r = await execute(defaultRunner, cfg, prep);
+        const r = await execute(defaultRunner, cfg, prep, Date.now, { routing: { trace: getTrace() } });
         record(r);
         return text(formatDone(c.name, c.model, c.effort, r), { id: prep.id });
       }
       const store = new JobStore(path.join(cfg.stateDir, "jobs"));
       const reqFile = path.join(cfg.stateDir, "companion", `${prep.id}.req.json`);
-      fs.writeFileSync(reqFile, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id }));
+      fs.writeFileSync(reqFile, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id, ...(c.run ? { companion: c } : {}) }));
       const jobName = `companion-${c.name}-${prep.id.slice(0, 6)}`;
       const m = store.start({ name: jobName, cmd: `node --disable-warning=ExperimentalWarning "${ROOT}/scripts/companion-run.mjs" "${reqFile}"`, cwd: cfg.workspace });
       ledger.append({ kind: "consult", label: `${c.name}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, verdict: "started" });
@@ -212,7 +226,7 @@ export default function (piBase: ExtensionAPI) {
         fs.writeFileSync(overridesPath(cfg), JSON.stringify(ov, null, 1));
         return ctx.ui.notify(`${name} updated`, "info");
       }
-      const lines = Object.values(companions()).map((c) => `${c.name}: ${c.kind} ${c.model}${c.effort ? ` ${c.effort}` : ""}, ${c.background ? "background" : "foreground"}, timeout ${Math.round(c.timeoutS / 60)} min, tools ${(c.tools ?? []).join(",") || "none"}`);
+      const lines = Object.values(companions()).map((c) => routedCompanion(cfg, c, readOverrides(cfg))).map((c) => `${c.name}: ${c.kind} ${c.model}${c.effort ? ` ${c.effort}` : ""}, ${c.background ? "background" : "foreground"}, timeout ${Math.round(c.timeoutS / 60)} min, tools ${(c.tools ?? []).join(",") || "none"}`);
       ctx.ui.notify(lines.join("\n"), "info");
     },
   });

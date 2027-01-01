@@ -69,6 +69,8 @@ export interface OneShotInput {
   root: string;
   /** The run's host, when it has one (needsHost). */
   socket?: string;
+  /** Claude Code answers in JSON with its use (a routed run, lib/routing/slots.ts). */
+  json?: boolean;
   /** agy's settings.json, parsed: its trusted folders and permissions go into the session's. */
   agySettings?: any;
   node?: string;
@@ -99,7 +101,7 @@ export function oneShotCommand(o: OneShotInput): OneShotSpec {
     const mapped = [...new Set(tools.map((t) => (t in CLAUDE_NAMES ? CLAUDE_NAMES[t] : t)).filter((t): t is string => !!t))];
     return {
       cmd: o.bin,
-      args: ["-p", "--model", o.model, ...(o.effort ? ["--effort", o.effort] : []), "--no-session-persistence", "--tools", mapped.join(","), "--output-format", "text", ...(o.role ? ["--append-system-prompt", o.role] : []), ...hosted, ...own],
+      args: ["-p", "--model", o.model, ...(o.effort ? ["--effort", o.effort] : []), "--no-session-persistence", "--tools", mapped.join(","), "--output-format", o.json ? "json" : "text", ...(o.role ? ["--append-system-prompt", o.role] : []), ...hosted, ...own],
       env,
       stdin: true,
       files: {},

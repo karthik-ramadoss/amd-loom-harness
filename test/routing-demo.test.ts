@@ -74,7 +74,7 @@ test("replay: the same configuration gives the same decisions, another says what
   for (const [role, more] of [["kernel-implementation", { approach: "@a" }], ["research-direction", { leverage: "performance-bound" }], ["records", {}], ["profiling", { escalate: { reason: "unexplained", refs: ["t1"] } }]] as const) {
     const x = route(d, { lane: "lane", role, task: `${role} work`, ...more });
     ids.push(x.id);
-    finish(d, x, { usd: 1, wallMinutes: 1 });
+    finish(d, x, { cost: { usd: 1, kind: "estimated" }, wallMinutes: 1 });
   }
   l.run("evidence", { "--kind": ["spec-suspect"], "--ref": ["t2"], _: ["the", "spec"] });
   route(d, { lane: "lane", role: "experiment-analysis", task: "why" });

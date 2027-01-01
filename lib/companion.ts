@@ -22,7 +22,7 @@ import { buildSummary } from "./compaction.ts";
 import type { LoomConfig } from "./config.ts";
 import { resolveInside } from "./edit-tools.ts";
 import { type Runner, tailText } from "./exec.ts";
-import type { Ledger } from "./ledger.ts";
+import { Ledger } from "./ledger.ts";
 import { readState, budgetLeftMin } from "./state.ts";
 import { findSymbol, indexPython, sliceWithNumbers } from "./symbols.ts";
 import { redact } from "./trace.ts";
@@ -34,6 +34,7 @@ import { formatQueue, items } from "./workqueue.ts";
 import { readWorkspaceMemory } from "./workspacemem.ts";
 import { Git } from "./git.ts";
 import { type OneShotCli, type OneShotHost, needsHost, oneShotCommand, startOneShotHost } from "./host/oneshot.ts";
+import { type SlotAsk, type SlotIo, type SlotModel, type SlotRun, claudeResult, closeSlot, dropSlot, openSlot, slotModel, usedBy } from "./routing/slots.ts";
 
 /** Job name prefix of a loom_implement run (one per lane at once). */
 export const IMPLEMENT_JOB = "companion-implementer-";
@@ -73,6 +74,8 @@ export interface Companion {
    * on record (the answer gets a cost line; <id>.usage.json). The implementer's spend is half of what it replaces.
    */
   keepSession: boolean;
+  /** Under a preset: the decision this run belongs to (lib/routing/slots.ts). `execute` settles it. */
+  run?: SlotRun;
 }
 
 const SLOW = new Set(["xhigh", "max"]);
@@ -210,6 +213,39 @@ export function resolveCompanions(cfg: Pick<LoomConfig, "companions"> & { piMode
   return out;
 }
 
+/** Companions whose model a preset decides: the harness's own, unless the user set one's model by hand or gave it a command. */
+const routable = (c: Companion, overrides: Record<string, Record<string, unknown>>) => c.kind !== "command" && overrides[c.name]?.model === undefined;
+
+const onRoute = (c: Companion, m: SlotModel): Companion => {
+  const slow = SLOW.has(m.level);
+  return { ...c, kind: m.backend, model: m.model, effort: m.effort || undefined, bin: m.bin, args: m.args, keepSession: m.backend === "pi", ...(slow ? { background: true, timeoutS: Math.max(c.timeoutS, 2400) } : {}) };
+};
+
+/** A companion as it would run now: on its route under a preset, else as it is configured. */
+export function routedCompanion(cfg: LoomConfig, c: Companion, overrides: Record<string, Record<string, unknown>> = {}, io?: SlotIo): Companion {
+  const m = routable(c, overrides) ? slotModel(cfg, `companion:${c.name}`, io) : undefined;
+  return m ? onRoute(c, m) : c;
+}
+
+/**
+ * A companion's run, prepared: on its route when a preset is set, with its budget held (`companion.run`), unless a saved
+ * answer to the same brief serves. `on`: the workspace it works in, when that is a track of this one; the lane that asks
+ * decides and pays. Throws SlotRefused when the run may not start.
+ */
+export async function prepareRun(run: Runner, cfg: LoomConfig, c: Companion, input: AskInput, o: { overrides?: Record<string, Record<string, unknown>>; on?: LoomConfig; ask?: Omit<SlotAsk, "slot" | "task"> } = {}, io?: SlotIo): Promise<Prepared> {
+  const w = o.on ?? cfg;
+  const ledger = new Ledger(w.ledgerPath);
+  const first = await prepare(run, w, ledger, routedCompanion(cfg, c, o.overrides, io), input);
+  if (first.cached !== undefined || !routable(c, o.overrides ?? {})) return first;
+  const r = openSlot(cfg, { slot: `companion:${c.name}`, task: input.question, ...o.ask }, io);
+  if (!r) return first;
+  const on = { ...onRoute(c, r), run: r };
+  // The decision may differ from the usual route (an escalation, another model on trial): then so does the identity.
+  const p = on.model === first.companion.model && on.kind === first.companion.kind ? { ...first, companion: on } : await prepare(run, w, ledger, on, input);
+  if (p.cached !== undefined) dropSlot(cfg, r, "a saved answer serves", io);
+  return p;
+}
+
 const CLAUDE_TO_PI_TOOL: Record<string, string> = { Read: "read", Grep: "grep", Glob: "find" };
 const PI_TO_CLAUDE_TOOL: Record<string, string | undefined> = { read: "Read", grep: "Grep", find: "Glob", ls: undefined };
 
@@ -232,7 +268,7 @@ export function buildCommand(c: Companion, cwd: string, opts: BuildCommandOpts =
     const args = ["-p", "--model", c.model];
     if (c.effort) args.push("--effort", c.effort);
     const mapped = [...new Set((c.tools ?? []).map((t) => (t in PI_TO_CLAUDE_TOOL ? PI_TO_CLAUDE_TOOL[t] : t)).filter((t): t is string => !!t))];
-    args.push("--no-session-persistence", "--tools", mapped.join(","), "--output-format", "text");
+    args.push("--no-session-persistence", "--tools", mapped.join(","), "--output-format", c.run ? "json" : "text");
     if (c.role) args.push("--append-system-prompt", c.role);
     return { cmd: c.bin ?? "claude", args: [...args, ...(c.args ?? [])] };
   }
@@ -251,7 +287,7 @@ export function buildCommand(c: Companion, cwd: string, opts: BuildCommandOpts =
     for (const e of c.extensions ?? []) args.push("-e", e);
     if (c.role) args.push("--append-system-prompt", c.role);
     args.push(opts.prompt ?? "Answer the question in the input above.");
-    return { cmd: "pi", args, env: { PI_SUBAGENT_DEPTH: "1" } };
+    return { cmd: c.bin ?? "pi", args, env: { PI_SUBAGENT_DEPTH: "1" } };
   }
   const [cmd, ...rest] = c.command!;
   return { cmd, args: rest.map((a) => a.replace(/\{model\}/g, c.model).replace(/\{effort\}/g, c.effort ?? "")) };
@@ -379,6 +415,9 @@ export interface ExecuteDeps {
   startHost?: typeof startOneShotHost;
   /** agy's settings.json, parsed (default: read from ~/.gemini/antigravity-cli). */
   agySettings?: any;
+  /** The lane that asked, when the run works in a track of it: its budget and records. */
+  owner?: LoomConfig;
+  routing?: SlotIo;
 }
 
 function readAgySettings(): any {
@@ -408,7 +447,7 @@ async function runOneShot(run: Runner, cfg: LoomConfig, p: Prepared, t0: number,
     host = await (deps.startHost ?? startOneShotHost)({ root: ROOT, workspace: cfg.workspace, stateDir: cfg.stateDir, cli, id: p.id, extensions: c.extensions, allow: tools, env });
   }
   try {
-    const spec = oneShotCommand({ cli, bin: c.bin ?? cli, model: c.model, effort: c.effort, args: c.args, role: c.role, tools, cwd: cfg.workspace, briefFile, outFile, root: ROOT, socket: host?.socket, agySettings: cli === "agy" ? (deps.agySettings ?? readAgySettings()) : undefined });
+    const spec = oneShotCommand({ cli, bin: c.bin ?? cli, model: c.model, effort: c.effort, args: c.args, role: c.role, tools, cwd: cfg.workspace, briefFile, outFile, root: ROOT, socket: host?.socket, json: !!c.run, agySettings: cli === "agy" ? (deps.agySettings ?? readAgySettings()) : undefined });
     for (const [f, text] of Object.entries(spec.files)) {
       fs.mkdirSync(path.dirname(f), { recursive: true });
       fs.writeFileSync(f, text);
@@ -429,9 +468,36 @@ async function runOneShot(run: Runner, cfg: LoomConfig, p: Prepared, t0: number,
 export async function execute(run: Runner, cfg: LoomConfig, p: Prepared, now: () => number = Date.now, deps: ExecuteDeps = {}): Promise<CompanionResult> {
   if (p.cached !== undefined) return { answer: p.cached, cached: true, id: p.id, file: p.file, seconds: 0 };
   const c = p.companion;
+  if (!c.run) return ask(run, cfg, p, now, deps);
+  const startedMs = now();
+  const claude: Parameters<typeof usedBy>[2]["claude"][] = [];
+  // Claude Code's answer comes with its use: unwrapped here, so that everything after sees the text.
+  const unwrap: Runner = async (cmd, args, opts) => {
+    const r = await run(cmd, args, opts);
+    const j = c.kind === "claude" && cmd === c.bin ? claudeResult(r.stdout) : undefined;
+    if (j) claude.push(j);
+    return j ? { ...r, stdout: j.text } : r;
+  };
+  const end = async (result: "unknown" | "failed", text?: string) =>
+    closeSlot(deps.owner ?? cfg, c.run!, { ...(await usedBy(cfg, c.run!, { startedMs, sessionDir: sessionDirOf(cfg, p), claude: claude.at(-1) }, deps.routing)), wallMinutes: (now() - startedMs) / 60_000, result, ...(text ? { text } : {}) }, deps.routing);
+  try {
+    const r = await ask(unwrap, cfg, p, now, deps);
+    await end("unknown");
+    return r;
+  } catch (e) {
+    await end("failed", (e as Error).message);
+    throw e;
+  }
+}
+
+const sessionDirOf = (cfg: LoomConfig, p: Prepared) => path.join(cfg.stateDir, "companion", "sessions", p.id);
+
+/** The run itself, and its answer. */
+async function ask(run: Runner, cfg: LoomConfig, p: Prepared, now: () => number, deps: ExecuteDeps): Promise<CompanionResult> {
+  const c = p.companion;
   const t0 = now();
   if (isOneShot(c)) return finish(cfg, p, c, await runOneShot(run, cfg, p, t0, deps), (now() - t0) / 1000, c.bin ?? c.kind);
-  const sessionDir = c.kind === "pi" && c.keepSession ? path.join(cfg.stateDir, "companion", "sessions", p.id) : undefined;
+  const sessionDir = c.kind === "pi" && c.keepSession ? sessionDirOf(cfg, p) : undefined;
   const spec = buildCommand(c, cfg.workspace, { skillsDir: !c.internal && (c.tools?.length ?? 1) > 0 ? cfg.skillsDir : undefined, sessionDir });
   // extensions/wrapup.ts: told to report at 75% of the time limit, before it is killed.
   const env = { ...spec.env, ...(sessionDir ? { LOOM_WRAPUP_AT: String(t0 + c.timeoutS * 750) } : {}) };

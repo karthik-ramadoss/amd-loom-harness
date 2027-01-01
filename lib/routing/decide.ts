@@ -36,8 +36,8 @@ export interface Request {
   escalate?: { reason: string; refs: string[] };
   /** The assignment that delegated this one. */
   parent?: string;
-  /** The model whose work this reviews. */
-  author?: string;
+  /** The models whose work this reviews. */
+  author?: string | string[];
   /** What it will use beside tokens. */
   needs?: { gpuMinutes?: number; experiments?: number; wallMinutes?: number };
 }
@@ -216,7 +216,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   }
 
   // 7. The route. The author of the work never reviews it.
-  const exclude = [...(cat.review && q.author ? [q.author] : [])];
+  const exclude = cat.review && q.author ? [q.author].flat() : [];
   let route: Route;
   const routed = (lv: number) => resolveRoute(ctx, { role, slot: q.slot, coverage: a && !a.routing.verificationAware ? undefined : q.coverage, level: lv, exclude });
   try {

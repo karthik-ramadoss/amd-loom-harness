@@ -23,6 +23,7 @@ import { emitEvent } from "./events.ts";
 import { type Runner, tailText } from "./exec.ts";
 import { Ledger } from "./ledger.ts";
 import { holdsWork } from "./pause.ts";
+import { type SlotIo, SlotRefused, runSlot } from "./routing/slots.ts";
 import { readState } from "./state.ts";
 import { post } from "./inbox.ts";
 import { cachedReport } from "./loomreport.ts";
@@ -481,7 +482,7 @@ export interface RoundResult {
 }
 
 /** One round, if one is due (the schedule, or questions waiting) and the day's cap allows it. */
-export async function roundOnce(d: { cfg: LoomConfig; run: Runner; now?: () => Date; force?: boolean }): Promise<RoundResult> {
+export async function roundOnce(d: { cfg: LoomConfig; run: Runner; now?: () => Date; force?: boolean; routing?: SlotIo }): Promise<RoundResult> {
   const { cfg } = d;
   const r = cfg.researchRounds;
   const now = (d.now ?? (() => new Date()))();
@@ -495,9 +496,15 @@ export async function roundOnce(d: { cfg: LoomConfig; run: Runner; now?: () => D
   if (!d.force && !questions.length && !scheduled && !plateau) return { ran: false, why: "nothing due" };
   const today = (st.rounds ?? []).filter((t) => now.getTime() - Date.parse(t) < 86_400_000);
   if (today.length >= r.maxPerDay) return { ran: false, why: `${today.length} rounds in the last 24 h (researchRounds.maxPerDay)` };
-  const spec = roundCommand(cfg, writePrefix(cfg));
   const qs = [...questions.map((q) => `${q.question} (${q.who})`), ...(plateau ? [`The run is on a plateau: ${plateau}. What bounds or closed doors explain it, and which directions are still open?`] : [])];
-  const res = await d.run(spec.cmd, spec.args, { input: roundBrief(cfg, qs, now, scheduled && !qs.length), cwd: cfg.workspace, env: spec.env, timeoutMs: r.timeoutS * 1000 });
+  const prefix = writePrefix(cfg);
+  let res: Awaited<ReturnType<Runner>>;
+  try {
+    res = await runSlot(cfg, d.run, { slot: "research-rounds", task: qs[0] ?? "a scheduled research round" }, (m) => roundCommand(m ? { ...cfg, researchRounds: { ...r, model: m.model, effort: m.effort } } : cfg, prefix), { input: roundBrief(cfg, qs, now, scheduled && !qs.length), cwd: cfg.workspace, timeoutMs: r.timeoutS * 1000 }, d.routing);
+  } catch (e) {
+    if (e instanceof SlotRefused) return { ran: false, why: e.message };
+    throw e;
+  }
   const ok = res.code === 0 && !res.timedOut && res.stdout.trim().length > 0;
   const parsed = ok ? parseEntries(res.stdout, r.maxEntries) : { entries: [], refused: [] };
   if (ok) funnel(cfg, res.stdout, parsed.entries, now);

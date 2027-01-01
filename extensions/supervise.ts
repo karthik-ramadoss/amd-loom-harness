@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { resolveCompanions, prepare, saveBrief } from "../lib/companion.ts";
+import { type AskInput, type Companion, prepareRun, resolveCompanions, saveBrief } from "../lib/companion.ts";
 import { HARNESS_ROOT, type LoomConfig, fillTemplate, loadConfig } from "../lib/config.ts";
 import { defaultRunner } from "../lib/exec.ts";
 import { type LoomEvent, emitEvent, eventCursor, formatEvent, readEvents } from "../lib/events.ts";
@@ -41,7 +41,8 @@ import { PAUSE_MESSAGE, clearPause, ensureRunners, heartbeat, holdsWork, readPau
 import { readState, updateState } from "../lib/state.ts";
 import { inFlight, queued, running } from "../lib/queue.ts";
 import { dirtyRefusal, recordLoaded } from "../lib/version.ts";
-import { traceEmit } from "../lib/shared.ts";
+import { SlotRefused } from "../lib/routing/slots.ts";
+import { getTrace, traceEmit } from "../lib/shared.ts";
 import { type TrialExpectations, type TrialRun, trialExpectations, trialStalls } from "../lib/supervise.ts";
 import { KEEP_FED, TRANSIENT_ORIENT, TRANSIENT_RESUME, TRANSIENT_RETRY, backingOffUntil, backoffMs, readTransient, transientWindowMs, requestHarnessSummary, writeTransient, type Running, decideEnd, overdue, reloadDue, reloadPending, takeReload, takeResume } from "../lib/supervise.ts";
 import { activeItem, finishItem, formatQueue, itemText, items, nextOpen, queueVersion, startItem } from "../lib/workqueue.ts";
@@ -189,6 +190,17 @@ export default function (piBase: ExtensionAPI) {
     emitEvent(cfg, "scout", `started the scouts: ${why}`);
   };
 
+  /** A harness companion's run on its route; undefined when routing refuses it (a spent budget), which the trace says. */
+  const prepared = async (c: Companion, input: AskInput) => {
+    try {
+      return await prepareRun(defaultRunner, cfg, c, input, {}, { trace: getTrace() });
+    } catch (e) {
+      if (!(e instanceof SlotRefused)) throw e;
+      traceEmit(c.name, { phase: "refused", why: e.message });
+      return undefined;
+    }
+  };
+
   const startOverseer = async (ev: LoomEvent) => {
     const o = cfg.supervise.overseer;
     const c = resolveCompanions(cfg)[o.companion];
@@ -196,11 +208,12 @@ export default function (piBase: ExtensionAPI) {
     if (Date.now() - (memo().lastOverseerMs ?? 0) < o.minIntervalMin * 60_000) return;
     setMemo({ lastOverseerMs: Date.now() });
     const recent = readEvents(cfg.stateDir).slice(-12).map(formatEvent);
-    const prep = await prepare(defaultRunner, cfg, ledger, c, { name: c.name, question: overseerQuestion(ev, recent) });
+    const prep = await prepared(c, { name: c.name, question: overseerQuestion(ev, recent) });
+    if (!prep) return;
     if (prep.cached !== undefined) return applyOverseer(prep.cached);
     saveBrief(prep);
     const req = path.join(cfg.stateDir, "companion", `${prep.id}.req.json`);
-    fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id }));
+    fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id, ...(prep.companion.run ? { companion: prep.companion } : {}) }));
     const name = `supervise-overseer-${prep.id.slice(0, 6)}`;
     store.start({ name, cmd: `node --disable-warning=ExperimentalWarning "${HARNESS_ROOT}/scripts/companion-run.mjs" "${req}"`, cwd: cfg.workspace });
     jobs.set(name, { kind: "overseer", file: prep.file });
@@ -226,11 +239,12 @@ export default function (piBase: ExtensionAPI) {
     setMemo({ lastRankMs: now, rankChampion: champion, ...(plan.full ? { lastFullRankMs: now } : {}), rankTried: tried.slice(-2000) });
     traceEmit("ranker", { phase: "plan", full: plan.full, why: plan.why, candidates: cands.length });
     const question = rankerQuestion(cfg, ledger, opportunityMap(cfg, ledger), cands, calibration(ledger, cfg.stateDir));
-    const prep = await prepare(defaultRunner, cfg, ledger, c, { name: c.name, question });
+    const prep = await prepared(c, { name: c.name, question });
+    if (!prep) return;
     if (prep.cached !== undefined) return applyRanking(prep.cached, cands.map((x) => x.id));
     saveBrief(prep);
     const req = path.join(cfg.stateDir, "companion", `${prep.id}.req.json`);
-    fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id }));
+    fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id, ...(prep.companion.run ? { companion: prep.companion } : {}) }));
     const name = `supervise-ranker-${prep.id.slice(0, 6)}`;
     store.start({ name, cmd: `node --disable-warning=ExperimentalWarning "${HARNESS_ROOT}/scripts/companion-run.mjs" "${req}"`, cwd: cfg.workspace });
     jobs.set(name, { kind: "ranker", file: prep.file, ids: cands.map((x) => x.id) });

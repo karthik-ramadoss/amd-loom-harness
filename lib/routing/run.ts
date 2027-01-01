@@ -131,8 +131,8 @@ export function route(d: RunDeps, req: Omit<Request, "id" | "ts"> & { id?: strin
 
 export interface Used {
   requests?: Tokens[];
-  /** A cost the CLI itself reported, when its tokens are not known. */
-  usd?: number;
+  /** A cost the CLI itself reported, or one already on record: taken over the price of the tokens. */
+  cost?: Cost;
   wallMinutes?: number;
   gpuMinutes?: number;
   experiments?: number;
@@ -149,7 +149,7 @@ const total = (ts: Tokens[]): Tokens => ts.reduce((a, t) => ({ input: a.input + 
 export function finish(d: RunDeps, decision: Decision, u: Used): Outcome {
   const ts = (d.now?.() ?? new Date()).toISOString();
   const dir = d.budgetDir ?? routingDir();
-  const cost: Cost = decision.action === "tool" ? { usd: 0, kind: "billed" } : u.requests ? costOf(prices(d)(decision.model!), u.requests) : u.usd !== undefined ? { usd: u.usd, kind: "estimated" } : { usd: null, kind: "unknown" };
+  const cost: Cost = decision.action === "tool" ? { usd: 0, kind: "billed" } : (u.cost ?? (u.requests ? costOf(prices(d)(decision.model!), u.requests) : { usd: null, kind: "unknown" }));
   const tokens = u.requests ? total(u.requests) : undefined;
   const amounts: Amounts = { ...(cost.usd !== null ? { usd: cost.usd } : {}), ...(tokens ? { inputTokens: tokens.input + (tokens.cacheRead ?? 0) + (tokens.cacheWrite ?? 0), outputTokens: tokens.output } : {}), ...(u.gpuMinutes !== undefined ? { gpuMinutes: u.gpuMinutes } : {}), ...(u.wallMinutes !== undefined ? { wallMinutes: u.wallMinutes } : {}), ...(u.experiments !== undefined ? { experiments: u.experiments } : {}), ...(u.quota !== undefined ? { quota: u.quota } : {}), ...(decision.escalation ? { escalations: 1 } : {}), ...(decision.model && budgetPolicy(d.ctx).frontier.includes(decision.model) ? { specialists: 1 } : {}) };
   const unknown: BudgetKey[] = [...(cost.usd === null ? (["usd"] as const) : []), ...(u.gpuMinutes === undefined ? (["gpuMinutes"] as const) : []), ...(u.experiments === undefined ? (["experiments"] as const) : []), ...(u.wallMinutes === undefined ? (["wallMinutes"] as const) : [])];

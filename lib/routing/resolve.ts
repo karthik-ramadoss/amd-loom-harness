@@ -158,7 +158,7 @@ export function runtimeFromEnv(env: NodeJS.ProcessEnv): RuntimeRouting {
 /** `--role-model ROLE=MODEL[:EFFORT][@CLI]` into the runtime overrides. */
 export function parseRoleModel(text: string): Record<string, RoleOverride> {
   const m = /^([a-z][a-z0-9-]*)=([a-z][a-z0-9-]*)(?::([a-z]+))?(?:@([a-z]+))?$/.exec(text.trim());
-  if (!m) throw new Error(`--role-model is ROLE=MODEL[:EFFORT][@CLI], e.g. overseer=astra or implementation=neon:xhigh@agy, not ${JSON.stringify(text)}`);
+  if (!m) throw new Error(`--role-model is ROLE=MODEL[:EFFORT][@CLI], e.g. overseer=astra or implementation=strategist:xhigh@agy, not ${JSON.stringify(text)}`);
   const [, role, model, effort, backend] = m;
   if (backend && !(BACKENDS as readonly string[]).includes(backend)) throw new Error(`--role-model ${text}: ${backend} is not a CLI (${BACKENDS.join(", ")})`);
   return { [role]: { model, ...(effort ? { effort: effort as EffortSpec } : {}), ...(backend ? { backend: backend as Backend } : {}) } };
@@ -230,10 +230,10 @@ export class RouteError extends Error {
 
 const tierRank = (t: string) => (TIERS as readonly string[]).indexOf(t);
 
-/** Why a model cannot run on a CLI here, or undefined when it can. */
 /** A model the shipped registry names by its part only (worker, strategist) until a machine binds it. */
 export const unbound = (alias: string) => `${alias} is not bound to a model on this machine: give it prefer and backends in ~/.config/loom-harness/models.json (docs/routing.md "Binding a model")`;
 
+/** Why a model cannot run on a CLI here, or undefined when it can. */
 export function unavailable(ctx: Pick<RoutingContext, "probe">, alias: string, m: ModelEntry, backend: Backend): string | undefined {
   if (m.available === false) return `${alias} is switched off in the registry${m.reason ? `: ${m.reason}` : ""}`;
   const b = m.backends[backend];

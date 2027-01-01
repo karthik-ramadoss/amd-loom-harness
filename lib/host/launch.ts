@@ -123,30 +123,76 @@ const skillText = (dir: string) => fs.readFileSync(path.join(dir, "SKILL.md"), "
 
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
-/** The host's socket: short (a unix socket path is at most 107 bytes), private, one per launcher. */
-export function hostSocket(stateDir: string, env: NodeJS.ProcessEnv, pid = process.pid): string {
+/** The host's socket: short (a unix socket path is at most 107 bytes), private, one per launcher (or one-shot run). */
+export function hostSocket(stateDir: string, env: NodeJS.ProcessEnv, pid: number | string = process.pid): string {
   const dir = env.XDG_RUNTIME_DIR ? path.join(env.XDG_RUNTIME_DIR, "loom-host") : path.join(os.tmpdir(), `loom-host-${os.userInfo().uid}`);
   return path.join(dir, `${createHash("sha256").update(stateDir).digest("hex").slice(0, 10)}-${pid}.sock`);
 }
 
+/** The command a CLI's hook or MCP server runs: scripts/host-client.mjs with these arguments. */
+const clientOf = (root: string, node: string) => {
+  const client = path.join(root, "scripts", "host-client.mjs");
+  return {
+    run: (...a: string[]) => [sq(node), "--disable-warning=ExperimentalWarning", sq(client), ...a].join(" "),
+    mcp: { command: node, args: ["--disable-warning=ExperimentalWarning", client, "mcp"] },
+  };
+};
+
+const json = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
+
+/** Claude Code's hooks for these events, each calling the host (settings.json's `hooks`). */
+export function claudeHooks(root: string, node: string, events: string[]): Record<string, unknown> {
+  const { run } = clientOf(root, node);
+  return Object.fromEntries(events.map((e) => [e, [{ hooks: [{ type: "command", command: run("hook", "claude", e), timeout: 120 }] }]]));
+}
+
+/**
+ * Codex's connection to a host, as -c overrides: the MCP server (the socket in its own environment: Codex gives an MCP
+ * server only a few variables of its own, 0.180.0; job_status waits up to an hour, its limit per call is a minute) and
+ * the hooks, which run without a trust review because they are given here.
+ */
+export function codexOverrides(root: string, node: string, socket: string): string[] {
+  const { run, mcp } = clientOf(root, node);
+  // Interrupt's hook may take at most 3 s.
+  const hook = (event: string) => ({ type: "command", command: run("hook", "codex", event), timeout: event === "Interrupt" ? 3 : 120 });
+  const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreModelRequest", "PermissionRequest", "Stop", "Interrupt"];
+  const hooks = Object.fromEntries(events.map((e) => [e, [{ hooks: [hook(e)] }]]));
+  const server = { ...mcp, env: { LOOM_HOST_SOCKET: socket }, startup_timeout_sec: 60, tool_timeout_sec: 7200, required: true };
+  return ["-c", `mcp_servers.${SERVER}=${toml(server)}`, "-c", `hooks=${toml(hooks)}`, "--dangerously-bypass-hook-trust"];
+}
+
+/**
+ * The part of agy's workspace plugin that connects any agy session in the folder to the host its own LOOM_HOST_SOCKET
+ * names: manifest, hooks and MCP server (a lane's plugin adds its skills and rules).
+ */
+export function agyPluginCore(workspace: string, root: string, node: string): Record<string, string> {
+  const { run, mcp } = clientOf(root, node);
+  const dir = path.join(workspace, ".agents", "plugins", PLUGIN);
+  const hook = (event: string) => ({ type: "command", command: run("hook", "agy", event), timeout: 120 });
+  const flat = (event: string) => [hook(event)];
+  const perTool = (event: string) => [{ matcher: "*", hooks: [hook(event)] }];
+  return {
+    [path.join(dir, "plugin.json")]: json({ name: PLUGIN }),
+    [path.join(dir, "hooks.json")]: json({ loom: { PreInvocation: flat("PreInvocation"), Stop: flat("Stop"), PreToolUse: perTool("PreToolUse"), PostToolUse: perTool("PostToolUse") } }),
+    // agy stops a tool call after 3 minutes otherwise; job_status waits up to an hour.
+    [path.join(dir, "mcp_config.json")]: json({ mcpServers: { [SERVER]: { ...mcp, timeoutSeconds: 7200 } } }),
+  };
+}
+
 export function hostedPlan(o: HostedInput): HostedPlan {
   const node = o.node ?? process.execPath;
-  const client = path.join(o.root, "scripts", "host-client.mjs");
-  const run = (...a: string[]) => [sq(node), "--disable-warning=ExperimentalWarning", sq(client), ...a].join(" ");
+  const { run, mcp } = clientOf(o.root, node);
   const socket = hostSocket(o.stateDir, o.env, o.pid);
   // Codex's resume is a subcommand, so it goes in front of the configured model and effort.
   const args = o.cli === "codex" ? resumeArgs("codex", withDefaults("codex", o.agents, o.args), o.stateDir) : withDefaults(o.cli, o.agents, resumeArgs(o.cli, o.args, o.stateDir));
-  const mcp = { command: node, args: ["--disable-warning=ExperimentalWarning", client, "mcp"] };
-  const json = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
   if (o.cli === "claude") {
     if (has(args, "--settings")) throw new Error("a lane's hooks are in its own --settings: put yours in .claude/settings.local.json of the lane's folder instead");
     const dir = path.join(o.stateDir, "host", "claude");
     const promptFile = path.join(dir, "prompt.md");
-    const hook = (event: string) => ({ type: "command", command: run("hook", "claude", event), timeout: 120 });
     // Waits as long as the session is idle; a week, because Claude Code does enforce a timeout on it.
     const waiter = { type: "command", command: run("wait"), asyncRewake: true, timeout: 604_800 };
-    const events = ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "PermissionRequest", "StopFailure"];
-    const hooks = { ...Object.fromEntries(events.map((e) => [e, [{ hooks: [hook(e)] }]])), SessionStart: [{ hooks: [hook("SessionStart"), waiter] }], Stop: [{ hooks: [hook("Stop"), waiter] }] };
+    const own = claudeHooks(o.root, node, ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "PermissionRequest", "StopFailure", "SessionStart", "Stop"]) as Record<string, any>;
+    const hooks = { ...own, SessionStart: [{ hooks: [...own.SessionStart[0].hooks, waiter] }], Stop: [{ hooks: [...own.Stop[0].hooks, waiter] }] };
     const plugin = path.join(dir, "plugin");
     const env: Record<string, string> = {
       LOOM_HOST_SOCKET: socket,
@@ -169,14 +215,7 @@ export function hostedPlan(o: HostedInput): HostedPlan {
   }
   if (o.cli === "codex") {
     const dir = path.join(o.stateDir, "host", "codex");
-    // Interrupt's hook may take at most 3 s.
-    const hook = (event: string) => ({ type: "command", command: run("hook", "codex", event), timeout: event === "Interrupt" ? 3 : 120 });
-    const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreModelRequest", "PermissionRequest", "Stop", "Interrupt"];
-    const hooks = Object.fromEntries(events.map((e) => [e, [{ hooks: [hook(e)] }]]));
-    // job_status waits up to an hour: Codex's own limit per MCP call is a minute. Codex gives an MCP server only a few
-    // variables of its environment (0.180.0), so the socket is named in the server's own.
-    const server = { ...mcp, env: { LOOM_HOST_SOCKET: socket }, startup_timeout_sec: 60, tool_timeout_sec: 7200, required: true };
-    const own = ["-c", `mcp_servers.${SERVER}=${toml(server)}`, "-c", `hooks=${toml(hooks)}`, "--dangerously-bypass-hook-trust", ...(args.some((a) => a.startsWith("projects=")) ? [] : codexTrust(o.workspace))];
+    const own = [...codexOverrides(o.root, node, socket), ...(args.some((a) => a.startsWith("projects=")) ? [] : codexTrust(o.workspace))];
     // `resume ID` (or `resume --last`) is a subcommand: it comes first.
     const sub = args.slice(0, codexLead(args));
     const skills = o.skills.map((s) => `- ${path.basename(s)}: ${path.join(s, "SKILL.md")}`);
@@ -194,9 +233,6 @@ export function hostedPlan(o: HostedInput): HostedPlan {
     };
   }
   const dir = path.join(o.workspace, ".agents", "plugins", PLUGIN);
-  const hook = (event: string) => ({ type: "command", command: run("hook", "agy", event), timeout: 120 });
-  const flat = (event: string) => [hook(event)];
-  const perTool = (event: string) => [{ matcher: "*", hooks: [hook(event)] }];
   const opens = !["-p", "--print", "--prompt", "-i", "--prompt-interactive"].some((f) => has(args, f));
   const s = o.agySettings ?? {};
   const settings = {
@@ -215,10 +251,7 @@ export function hostedPlan(o: HostedInput): HostedPlan {
     args: ["--no-server", ...(has(args, "--settings") ? [] : ["--settings", JSON.stringify(settings)]), ...(opens ? ["-i", OPENING] : []), ...args],
     env: { LOOM_HOST_SOCKET: socket, ...(opens ? { LOOM_HOST_OPENING: "1" } : {}) },
     files: {
-      [path.join(dir, "plugin.json")]: json({ name: PLUGIN }),
-      [path.join(dir, "hooks.json")]: json({ loom: { PreInvocation: flat("PreInvocation"), Stop: flat("Stop"), PreToolUse: perTool("PreToolUse"), PostToolUse: perTool("PostToolUse") } }),
-      // agy stops a tool call after 3 minutes otherwise; job_status waits up to an hour.
-      [path.join(dir, "mcp_config.json")]: json({ mcpServers: { [SERVER]: { ...mcp, timeoutSeconds: 7200 } } }),
+      ...agyPluginCore(o.workspace, o.root, node),
       ...Object.fromEntries(o.skills.map((k) => [path.join(dir, "skills", path.basename(k), "SKILL.md"), skillText(k)])),
       // A rule file by another name than AGENTS.md is only read with this trigger.
       ...Object.fromEntries((o.rules ?? []).map((f, i) => [path.join(dir, "rules", `above-${i + 1}.md`), `---\ntrigger: always_on\n---\n# From ${f}\n\n${fs.readFileSync(f, "utf-8")}`])),

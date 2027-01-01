@@ -207,6 +207,8 @@ test("headless without a task is a clear error", () => {
 test("--companion defines a companion for this run and reaches the config through the environment", async () => {
   assert.deepEqual(parseCompanion("designer=claude:opus:max"), { designer: { kind: "claude", model: "opus", effort: "max" } });
   assert.deepEqual(parseCompanion("scout=pi:gw/deepseek:high"), { scout: { kind: "pi", model: "gw/deepseek", effort: "high" } });
+  assert.deepEqual(parseCompanion("reviewer=codex:gpt-x:xhigh"), { reviewer: { kind: "codex", model: "gpt-x", effort: "xhigh" } });
+  assert.deepEqual(parseCompanion("implementer=agy:gemini-x"), { implementer: { kind: "agy", model: "gemini-x" } });
   assert.throws(() => parseCompanion("designer=opus"), /--companion must look like/);
   assert.throws(() => parseCompanion("x=rm:-rf"), /--companion must look like/);
   const o = parseArgs(["--companion", "designer=claude:fable:xhigh", "--companion", "scout=pi:m:low"]);

@@ -49,6 +49,11 @@ export interface HostOptions {
   onSession?: (id: string) => void;
   log?: (line: string) => void;
   now?: () => number;
+  /**
+   * A one-shot's tools (lib/host/oneshot.ts), by pi's names: any other tool of the CLI's own is refused. The harness's
+   * tools this host serves are always allowed. Unset: every tool.
+   */
+  allow?: string[];
 }
 
 const textOf = (content: any): string => (Array.isArray(content) ? content : []).map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("\n");
@@ -364,6 +369,7 @@ export class AgentHost {
   /** Before a tool call, the CLI's own or the harness's: a refusal, or the input when a handler rewrote it. */
   async toolCall(id: string, name: string, input: any): Promise<{ block?: string; input?: any }> {
     await this.alive();
+    if (this.o.allow && !this.o.allow.includes(name) && !this.tools.has(name)) return { block: `this run has no ${name} tool: it may use ${this.o.allow.join(", ") || "none of the CLI's own tools"}` };
     const before = JSON.stringify(input);
     this.calls.set(id, name);
     await this.emit("tool_execution_start", { toolCallId: id, toolName: name, args: input });

@@ -199,7 +199,7 @@ options:
   --cli pi|claude|agy|codex   the agent CLI this lane runs on (default agents.cli in loom-distro.json, else pi)
   --agent remote|local        where the agent model runs (local shares GPU memory with the model under test)
   --companion NAME=KIND:MODEL[:EFFORT]
-                              define or change a companion for this run (repeatable), e.g.
+                              define or change a companion for this run (repeatable; KIND claude, pi, agy or codex), e.g.
                               --companion designer=claude:opus:max --companion scout=pi:gw/deepseek:high
   --budget 3h | 90m           start the optimization budget clock
   --targets k=v,k=v           progress targets, e.g. dec_tps=56,pf8k_tps=2000
@@ -253,10 +253,10 @@ export function parseArgs(argv) {
   return out;
 }
 
-/** `designer=claude:opus:xhigh` or `scout=pi:gw/deepseek:high` -> {designer: {kind, model, effort}}. */
+/** `designer=claude:opus:xhigh` or `scout=pi:gw/deepseek:high` -> {designer: {kind, model, effort}}; agy and codex too. */
 export function parseCompanion(text) {
-  const m = /^([\w-]{1,32})=(claude|pi):([^:]+)(?::(\w+))?$/.exec(text);
-  if (!m) throw new Error(`--companion must look like name=claude:opus:xhigh or name=pi:provider/model:high, got ${JSON.stringify(text)}`);
+  const m = /^([\w-]{1,32})=(claude|pi|agy|codex):([^:]+)(?::(\w+))?$/.exec(text);
+  if (!m) throw new Error(`--companion must look like name=claude:opus:xhigh or name=pi:provider/model:high (kinds: claude, pi, agy, codex), got ${JSON.stringify(text)}`);
   const [, name, kind, model, effort] = m;
   return { [name]: { kind, model, ...(effort ? { effort } : {}) } };
 }

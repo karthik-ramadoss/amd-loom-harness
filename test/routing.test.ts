@@ -50,7 +50,7 @@ test("the shipped registry, roles and presets are valid, and the published schem
   const { registry } = loadRegistry({ root: ROOT, env, home: "/h" });
   const roles = loadRoles({ root: ROOT });
   assert.deepEqual(Object.keys(registry.models).sort(), ["astra", "opus", "strategist", "worker"]);
-  for (const name of ["lite", "premium"]) assert.deepEqual(checkPreset(loadPreset(name, { root: ROOT, env, home: "/h" }), registry, roles), { errors: [], warnings: [] }, name);
+  for (const name of ["lite", "balanced", "premium"]) assert.deepEqual(checkPreset(loadPreset(name, { root: ROOT, env, home: "/h" }), registry, roles), { errors: [], warnings: [] }, name);
   assert.equal(fs.readFileSync(path.join(ROOT, "config", "routing.schema.json"), "utf-8"), schemaText(), "loom-pi presets schema --write");
   const out: string[] = [];
   assert.equal(presetsCmd(["validate"], { root: ROOT, env: userDir({ overlay: MACHINE }), home: "/h", out: (s) => out.push(s) }), 0, out.join("\n"));
@@ -66,6 +66,20 @@ test("the presets route every role as the tables in the design say", () => {
   assert.deepEqual([r.cliModel, r.bin, r.args, r.effort, r.effortPassed, r.chain], ["gpt-6.3-astra", "codex", ["--profile", "gateway"], "xhigh", true, ["astra", "opus"]]);
   const h = resolveRoute(ctxOf(), { role: "records" });
   assert.deepEqual([h.cliModel, h.bin, h.effort, h.effortPassed], ["example-worker-xhigh", "agy-xhigh", "xhigh", false], "agy's effort is in the identifier");
+});
+
+test("balanced: the strategist oversees, the worker executes, Astra and Opus are called directly for hard discovery and review", () => {
+  const rows = resolveAll(ctxOf({ preset: "balanced" }));
+  const by = Object.fromEntries(rows.map((r) => [r.role, r.route!]));
+  const count = (m: string) => rows.filter((r) => r.route!.model === m).length;
+  assert.deepEqual([count("worker"), count("strategist"), count("astra"), count("opus")], [11, 8, 7, 2]);
+  assert.deepEqual([by.overseer.model, by.overseer.chain], ["strategist", ["strategist", "astra"]]);
+  assert.deepEqual([by["mechanism-discovery"].model, by["mechanism-discovery"].effort], ["astra", "max"], "the highest effort Codex takes, for hard discovery");
+  assert.deepEqual([by["assumption-review"].model, by["assumption-review"].effort, by["kernel-implementation-complex"].chain], ["opus", "xhigh", ["strategist", "opus"]]);
+  // No worker has to fail first: open-ended implementation goes straight to the strategist.
+  assert.equal(resolveRoute(ctxOf({ preset: "balanced" }), { role: "kernel-implementation", coverage: "C" }).model, "strategist");
+  const p = loadPreset("balanced", { root: ROOT, env: userDir(), home: "/h" });
+  assert.deepEqual([p.mix, p.concurrency], [{ worker: 0.6, strategist: 0.25, astra: 0.1, opus: 0.05 }, { overseers: 1, workers: 7, perModel: { worker: 4, strategist: 2, astra: 1, opus: 1 } }]);
 });
 
 test("layers: the command line over the workspace over the preset over the registry, each field on its own", () => {
@@ -154,7 +168,7 @@ test("presets: extends per role, user presets by name, a cycle or a wrong name r
   assert.throws(() => loadPreset("a", { root: ROOT, env, home: "/h" }), /circle \(a -> b -> a\)/);
   assert.throws(() => loadPreset("c", { root: ROOT, env, home: "/h" }), /its name is "wrong"/);
   assert.throws(() => loadPreset("nope", { root: ROOT, env, home: "/h" }), /no preset nope/);
-  assert.deepEqual(listPresets({ root: ROOT, env, home: "/h" }).map((f) => `${f.name}:${f.source}`), ["a:user", "b:user", "c:user", "lite:shipped", "lite-astra:user", "premium:shipped"]);
+  assert.deepEqual(listPresets({ root: ROOT, env, home: "/h" }).map((f) => `${f.name}:${f.source}`), ["a:user", "b:user", "balanced:shipped", "c:user", "lite:shipped", "lite-astra:user", "premium:shipped"]);
   const { registry } = loadRegistry({ root: ROOT, env, home: "/h" });
   const bad = checkPreset({ ...p, roles: { ...p.roles, records: { model: "worker", effort: "low", escalate: ["worker"] } } } as any, registry, loadRoles({ root: ROOT }));
   assert.deepEqual(bad.errors, ["roles.records.escalate: escalates to its own model worker", "roles.records.effort: worker on agy takes xhigh, not low"]);

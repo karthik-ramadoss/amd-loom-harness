@@ -133,6 +133,33 @@ Going back is the same with `"cli": "pi"`; `-- --continue` on `pane new` then pi
 Use this version's `loom-pi` for such lanes. An older checkout's `tell`, `mail` and `digest` reach them, but its `pane`
 commands misread agy's screen and cannot start them again.
 
+## One-shots: companions and the implementer on Claude Code, agy and Codex
+
+A companion (`companions.NAME`, lib/companion.ts) has a `kind`: `pi` and `claude` as before, or `agy` and `codex`, with
+`bin` for a wrapper and `args` for the route's own flags (a Codex profile). It runs in the CLI's print mode
+(lib/host/oneshot.ts), with an agent host of its own when it needs one:
+
+| | host | its tools | the brief | the answer |
+|---|---|---|---|---|
+| Claude Code, reading | none | `--tools` | stdin | stdout |
+| Claude Code, editing | yes | `--tools`, the host refuses others | stdin | stdout |
+| Codex, reading | none | `--sandbox read-only` | stdin | `--output-last-message` |
+| Codex, editing | yes | the host refuses others (and allows `apply_patch` for edit) | stdin | `--output-last-message` |
+| agy | always | the host refuses others (agy takes no list of tools) | a file it is told to read | stdout |
+
+That host loads only the companion's `extensions` (the implementer's guard, spill, edit tools and wrap-up, as pi loads
+them with `-e`), serves their tools over MCP and never wakes anything through a pane. So the implementer on any of these
+CLIs refuses what it refuses on pi: a long sleep, an edit to a protected file, a command that would disturb a timed
+run. As on pi, a shell command that writes a protected file is not seen by the guard; the fingerprint check before the
+next trial is (`loom-pi bless`).
+
+agy reads the plugin and rules of the folder it runs in, a lane's too: neither a session setting nor `--add-dir` keeps
+them out (1.6.4). The plugin's hooks reach the host that the process's own socket names, so a lane's plugin serves a
+one-shot as well; an agy lane's rules begin by saying that a task marked `[loom one-shot]` is not the lane's.
+
+Checked live on 2027-01-01: the implementer on agy and on Codex refused `sleep 3600` and an edit to a
+protected file and made an ordinary edit; a read-only Codex reviewer answered.
+
 ## What differs from a pi lane
 
 - Compaction is the CLI's own (above): the harness neither asks for a checkpoint first nor chooses the moment, and the
@@ -141,8 +168,8 @@ commands misread agy's screen and cannot start them again.
 - agy and Codex need herdr or tmux: outside them nothing can wake them, and messages wait for their next turn.
 - A background command of the CLI's own is not a job of the harness. The lane is not taken as out of work while one runs,
   for at most 10 minutes; `job_start` has no such limit, and the lane is told to use it.
-- `loom-pi headless`, companions, the implementer and the research rounds run on pi or `claude -p` as before, whatever the
-  lane runs on.
+- `loom-pi headless` and the research rounds run on pi or `claude -p` as before, whatever the lane runs on. Companions
+  and the implementer run on whatever their own `kind` says (below).
 
 Checked against Claude Code 2.1.308 and agy 1.6.4 (2026-12-25), in lanes of both that ran for a day, and Codex 0.180.0
 (2027-01-01) in short runs of its hooks and MCP server. Not yet seen in real use: agy or Codex compacting, a watchdog

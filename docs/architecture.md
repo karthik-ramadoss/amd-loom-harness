@@ -37,7 +37,7 @@ which idea gets tried next, so the helpers feed one ranked queue, and that queue
 
 ## The parts
 
-**Worker.** The agent (pi, or Claude Code or agy: docs/agents.md) that writes kernels and runs trials (`loom_try`,
+**Worker.** The agent (pi, or Claude Code, agy or Codex: docs/agents.md) that writes kernels and runs trials (`loom_try`,
 `loom_profile`, `loom_lead`, `loom_note`). It stays the author of its changes; the rest of the system only decides
 what it sees first. Its own ideas come first on a hot spot until it is stuck (docs/creativity.md).
 
@@ -56,6 +56,9 @@ report ends with what it cost (requests, tokens, $ at pi's prices) and `<id>.usa
 2026-11-29, each carrying a ~335k context they do not need; the week replayed with them on the implementer model cost 20-26% less
 (docs/cost-analysis-2026-12.md). Its effect on kept wins is unmeasured: compare workspaces with `implement.enabled`
 on and off on kept wins and trials to target, not on tokens alone.
+With `companions.implementer.kind` agy, codex or claude (and `bin`, `args` for a wrapper or a Codex profile) it runs in
+that CLI's print mode beside an agent host of its own, which loads the same guard, spill, edit tools and wrap-up and
+refuses any tool the implementer was not given (docs/agents.md, "One-shots").
 
 **Tracks** (lib/tracks.ts, `tracks` in loom-distro.json: name -> lane directory). One main agent drives several lane
 workspaces instead of one agent per lane. Each lane keeps its clone, branch, ledger and job store; the main's

@@ -31,6 +31,9 @@ export function agentsCfg(raw: any): AgentsCfg {
 
 export const has = (args: string[], flag: string) => args.some((a) => a === flag || a.startsWith(`${flag}=`));
 
+/** Codex's trust of a folder, for this session only (its trust dialog would block a start in herdr): a config override. */
+export const codexTrust = (dir: string): string[] => ["-c", `projects={${JSON.stringify(dir)}={trust_level="trusted"}}`];
+
 /** How many of Codex's arguments are its resume subcommand (`resume ID`, `resume --last`, `resume`): they come first. */
 export const codexLead = (args: string[]): number => (args[0] !== "resume" ? 0 : args[1] && (!args[1].startsWith("-") || args[1] === "--last") ? 2 : 1);
 

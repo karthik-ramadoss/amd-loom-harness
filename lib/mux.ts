@@ -15,14 +15,33 @@ import * as path from "node:path";
 /** agy's status line, under its input box. */
 const AGY_FOOTER = /^\s*(?:\? for shortcuts|esc to cancel|Press up to edit queued messages)/m;
 
+/** Codex's status line under its input box (0.180.0), and what its empty box shows. */
+const CODEX_FOOTER = /\? for shortcuts|esc to interrupt/;
+const CODEX_PLACEHOLDERS = new Set(["Ask Codex to do anything", "Ask a follow-up question"]);
+
+/** Codex's input box: the last line starting with › a few lines above its status line; a placeholder is an empty box. */
+export function codexDraft(screen: string): string | undefined {
+  const lines = screen.replace(/\n+$/, "").split("\n");
+  const foot = lines.findLastIndex((l) => CODEX_FOOTER.test(l));
+  if (foot < 0) return undefined;
+  for (let i = foot - 1; i >= Math.max(0, foot - 6); i--) {
+    const m = /^\s*›(?:\s(.*))?$/.exec(lines[i]);
+    if (!m) continue;
+    const text = (m[1] ?? "").trim();
+    return CODEX_PLACEHOLDERS.has(text) ? "" : text;
+  }
+  return undefined;
+}
+
 /**
- * The editor box of a pi, Claude or agy pane: the text between the last two rule lines (empty when nothing is typed).
- * agy lists its running background tasks in one more ruled block under the box: there it is the last one with a prompt.
+ * The editor box of a pi, Claude, agy or Codex pane: the text between the last two rule lines (empty when nothing is
+ * typed), or Codex's prompt line. agy lists its running background tasks in one more ruled block under the box: there
+ * it is the last one with a prompt.
  */
 export function paneDraft(screen: string): string | undefined {
   const lines = screen.split("\n");
   const rules = lines.map((l, i) => (/^\s*─{10,}/.test(l) ? i : -1)).filter((i) => i >= 0);
-  if (rules.length < 2) return undefined;
+  if (rules.length < 2) return codexDraft(screen);
   let [a, b] = rules.slice(-2);
   if (AGY_FOOTER.test(lines.slice(b).join("\n"))) for (let i = rules.length - 2; i >= 0; i--) if (/^\s*>(?:\s|$)/.test(lines[rules[i] + 1])) {
     [a, b] = [rules[i], rules[i + 1]];
@@ -137,6 +156,8 @@ async function herdrPing(target: string, text: string, o: PingOpts): Promise<Pin
     const draft = paneDraft(screen);
     // pi draws no input box mid-turn (24 "no input box" errors in overseer transcripts, 12-07..12-10): busy, not broken.
     if (draft === undefined && (BUSY.test(screen) || info?.agent_status === "working")) return { sent: false, busy: true };
+    // Codex keeps its box while it works, and a line typed there steers the run: it waits like the others.
+    if (codexDraft(screen) !== undefined && info?.agent_status === "working") return { sent: false, busy: true };
     if (draft === undefined) return { sent: false, error: `pane ${target}: no input box found, not typing into it` };
     if (draft) return { sent: false, error: `pane ${target} has a draft (${draft.slice(0, 60)}), not typing over it` };
     await herdrCall("pane.send_text", { pane_id: pane, text }, socket);

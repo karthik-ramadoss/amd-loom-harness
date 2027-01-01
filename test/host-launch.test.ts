@@ -135,7 +135,7 @@ test("Codex: hooks and the MCP server as config overrides, its effort as a confi
   assert.deepEqual(p.env, { LOOM_HOST_SOCKET: p.socket });
   const at = (key: string) => p.args[p.args.findIndex((a) => a.startsWith(`${key}=`))];
   const server = at("mcp_servers.loom");
-  assert.match(server, /^mcp_servers\.loom=\{command="\/usr\/bin\/node",args=\[.*"mcp"\],startup_timeout_sec=60,tool_timeout_sec=7200,required=true\}$/);
+  assert.match(server, /^mcp_servers\.loom=\{command="\/usr\/bin\/node",args=\[.*"mcp"\],env=\{LOOM_HOST_SOCKET="[^"]+\.sock"\},startup_timeout_sec=60,tool_timeout_sec=7200,required=true\}$/);
   const hooks = at("hooks");
   for (const e of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreModelRequest", "PermissionRequest", "Stop", "Interrupt"]) assert.match(hooks, new RegExp(`${e}=\\[\\{hooks=\\[\\{type="command",command=".*hook codex ${e}",timeout=${e === "Interrupt" ? 3 : 120}\\}\\]\\}\\]`), e);
   assert.ok(p.args.includes("--dangerously-bypass-hook-trust"), "the harness's own hooks, given on its command line");

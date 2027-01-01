@@ -133,6 +133,12 @@ test("paneDraft: the text in a pane's input box; environmental failures", () => 
   assert.equal(paneDraft(`out\n${rule}\n❯ half a sentence\n${rule}\n  status`), "half a sentence");
   assert.equal(paneDraft(`${rule}\n\n${rule}\n~/dir (main)`), "");
   assert.equal(paneDraft("no box here"), undefined);
+  // Codex 0.180.0 as herdr read it: no rules, a prompt line over its status line; an empty box shows a placeholder.
+  const codex = (box: string) => `• The harness reports no champion.\n\n\n› ${box}\n\n  GPT-6 Luna low · ~/w/lane\n  ← for agents · ? for shortcuts                ⚠ 3 warnings · f2 to view\n`;
+  assert.equal(paneDraft(codex("Ask Codex to do anything")), "");
+  assert.equal(paneDraft(codex("Ask a follow-up question")), "");
+  assert.equal(paneDraft(codex("run the tests")), "run the tests");
+  assert.equal(paneDraft("› an old prompt\n• answer\n"), undefined, "a prompt in the history is not the box");
   assert.equal(environmental("ConnectionRefusedError: [Errno 111] Connection refused"), true);
   assert.equal(environmental("hf_push_dev: REFUSED: package was built with environment generator choices"), false);
   assert.equal(environmental("GATES FAIL level=full golden"), false);

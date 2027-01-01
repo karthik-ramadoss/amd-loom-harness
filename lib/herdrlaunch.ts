@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentCli, type AgentsCfg, codexLead, has, noModel } from "./host/agentscfg.ts";
+import { type AgentCli, type AgentsCfg, codexLead, codexTrust, has, noModel } from "./host/agentscfg.ts";
 
 /** Runs `herdr ARGS` and returns its parsed `result`; throws with herdr's message otherwise. */
 export type Herdr = (args: string[]) => any;
@@ -91,9 +91,6 @@ export function agyTrust(settingsFile: string, dir: string): string {
   return JSON.stringify({ trustedWorkspaces: [...new Set([...trusted, path.resolve(dir)])] });
 }
 
-/** Codex's trust of a folder, for this session only (its trust dialog would block a start in herdr): a config override. */
-export const codexTrust = (dir: string): string[] => ["-c", `projects={${JSON.stringify(path.resolve(dir))}={trust_level="trusted"}}`];
-
 const flagIn = (args: string[], ...flags: string[]) => args.some((a) => flags.includes(a) || flags.some((f) => f.startsWith("--") && a.startsWith(`${f}=`)));
 
 /**
@@ -109,7 +106,7 @@ export function agentArgs(o: { kind: "loom-pi" | "claude" | "agy" | "codex"; cli
   if (o.kind === "codex") {
     if (args.some((a) => a.startsWith("projects="))) return { args };
     const at = codexLead(args);
-    return { args: [...args.slice(0, at), ...codexTrust(o.dir), ...args.slice(at)] };
+    return { args: [...args.slice(0, at), ...codexTrust(path.resolve(o.dir)), ...args.slice(at)] };
   }
   if (o.kind === "loom-pi" && o.cli && o.cli !== "pi") {
     const why = o.agents && noModel(o.cli, o.agents, args, o.dir);

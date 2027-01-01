@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SERVER } from "./adapter.ts";
-import { type AgentsCfg, type HostedCli, codexLead, has, withDefaults } from "./agentscfg.ts";
+import { type AgentsCfg, type HostedCli, codexLead, codexTrust, has, withDefaults } from "./agentscfg.ts";
 import { AGY_SERVER, OPENING, PLUGIN } from "./agy.ts";
 
 /** The host's exit code that asks to be started again on the code now on disk. */
@@ -173,9 +173,10 @@ export function hostedPlan(o: HostedInput): HostedPlan {
     const hook = (event: string) => ({ type: "command", command: run("hook", "codex", event), timeout: event === "Interrupt" ? 3 : 120 });
     const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreModelRequest", "PermissionRequest", "Stop", "Interrupt"];
     const hooks = Object.fromEntries(events.map((e) => [e, [{ hooks: [hook(e)] }]]));
-    // job_status waits up to an hour: Codex's own limit per MCP call is a minute.
-    const server = { ...mcp, startup_timeout_sec: 60, tool_timeout_sec: 7200, required: true };
-    const own = ["-c", `mcp_servers.${SERVER}=${toml(server)}`, "-c", `hooks=${toml(hooks)}`, "--dangerously-bypass-hook-trust"];
+    // job_status waits up to an hour: Codex's own limit per MCP call is a minute. Codex gives an MCP server only a few
+    // variables of its environment (0.180.0), so the socket is named in the server's own.
+    const server = { ...mcp, env: { LOOM_HOST_SOCKET: socket }, startup_timeout_sec: 60, tool_timeout_sec: 7200, required: true };
+    const own = ["-c", `mcp_servers.${SERVER}=${toml(server)}`, "-c", `hooks=${toml(hooks)}`, "--dangerously-bypass-hook-trust", ...(args.some((a) => a.startsWith("projects=")) ? [] : codexTrust(o.workspace))];
     // `resume ID` (or `resume --last`) is a subcommand: it comes first.
     const sub = args.slice(0, codexLead(args));
     const skills = o.skills.map((s) => `- ${path.basename(s)}: ${path.join(s, "SKILL.md")}`);

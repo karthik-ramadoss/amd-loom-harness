@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { execute, isOneShot, prepare, resolveCompanions } from "../lib/companion.ts";
 import { resolveConfig } from "../lib/config.ts";
 import { type Runner, defaultRunner } from "../lib/exec.ts";
-import { ONE_SHOT_MARK, needsHost, oneShotCommand, startOneShotHost } from "../lib/host/oneshot.ts";
+import { ONE_SHOT_MARK, allowedTools, needsHost, oneShotCommand, startOneShotHost } from "../lib/host/oneshot.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { tmp } from "./helpers.ts";
 
@@ -28,6 +28,9 @@ test("which one-shots get a host: agy always, Claude Code and Codex only when th
   assert.equal(isOneShot({ kind: "claude", tools: ["read"] }), false, "a read-only claude companion runs as before");
   assert.equal(isOneShot({ kind: "pi", tools: ["edit"] }), false);
   assert.equal(isOneShot({ kind: "codex", tools: ["read"] }), true);
+  assert.deepEqual(allowedTools("codex", ["Read", "Edit", "Bash"]), ["read", "edit", "bash", "apply_patch"], "Codex edits with patches (found live)");
+  assert.deepEqual(allowedTools("codex", ["read"]), ["read"]);
+  assert.deepEqual(allowedTools("agy", ["read"]), ["read", "update_steps"]);
 });
 
 test("Codex: exec with the brief on stdin and its last message in a file; read-only in its sandbox, else its host and guard", () => {
@@ -108,7 +111,7 @@ test("a one-shot's host refuses tools the run lacks and guards protected files, 
   fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: ".", protect: ["golden.json"], supervise: { keepFed: false } }));
   const cfg = resolveConfig({ workspace: ".", protect: ["golden.json"] }, { cwd: ws });
   const guard = path.join(ROOT, "extensions", "loom-guard.ts");
-  const host = await startOneShotHost({ root: ROOT, workspace: ws, stateDir: cfg.stateDir, cli: "codex", id: "t1", extensions: [guard], allow: ["read", "edit", "apply_patch"], env: { ...process.env, XDG_RUNTIME_DIR: ws } });
+  const host = await startOneShotHost({ root: ROOT, workspace: ws, stateDir: cfg.stateDir, cli: "codex", id: "t1", extensions: [guard], allow: ["read", "edit"], env: { ...process.env, XDG_RUNTIME_DIR: ws } });
   try {
     const hook = (payload: any) => {
       const r = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(ROOT, "scripts", "host-client.mjs"), "hook", "codex", "PreToolUse"], { input: JSON.stringify({ session_id: "s", cwd: ws, hook_event_name: "PreToolUse", ...payload }), env: { ...process.env, LOOM_HOST_SOCKET: host.socket }, encoding: "utf-8" });

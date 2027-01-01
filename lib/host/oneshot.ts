@@ -36,6 +36,15 @@ const ACTING = new Set(["edit", "write", "bash", "apply_patch"]);
 
 export const piTools = (tools: string[] | undefined): string[] => [...new Set((tools ?? []).map((t) => PI_NAMES[t] ?? t))];
 
+/**
+ * The CLI's own tools a run may use, by pi's names, for its host: its tools, Codex's apply_patch where it may edit,
+ * and agy's plan of steps (update_steps, which only draws its progress).
+ */
+export function allowedTools(cli: OneShotCli, tools: string[] | undefined): string[] {
+  const t = piTools(tools);
+  return [...t, ...(cli === "codex" && (t.includes("edit") || t.includes("write")) ? ["apply_patch"] : []), ...(cli === "agy" ? ["update_steps"] : [])];
+}
+
 /** Whether a one-shot on this CLI needs a host of its own (see the top of this file). */
 export function needsHost(cli: OneShotCli, tools: string[] | undefined): boolean {
   return cli === "agy" || piTools(tools).some((t) => ACTING.has(t));
@@ -138,7 +147,7 @@ export function startOneShotHost(o: { root: string; workspace: string; stateDir:
   const fd = fs.openSync(log, "a");
   const child: ChildProcess = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(o.root, "scripts", "agent-host.mjs"), o.workspace, o.cli, socket, path.join(o.stateDir, "host", `oneshot-${o.id}.prompt.md`)], {
     cwd: o.workspace,
-    env: { ...env, LOOM_HOSTED: "1", LOOM_HOST_ONESHOT: JSON.stringify({ extensions: o.extensions, allow: piTools(o.allow) }) },
+    env: { ...env, LOOM_HOSTED: "1", LOOM_HOST_ONESHOT: JSON.stringify({ extensions: o.extensions, allow: allowedTools(o.cli, o.allow) }) },
     stdio: ["ignore", fd, fd, "ipc"],
   });
   fs.closeSync(fd);

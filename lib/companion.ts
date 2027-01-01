@@ -405,7 +405,7 @@ async function runOneShot(run: Runner, cfg: LoomConfig, p: Prepared, t0: number,
   if (needsHost(cli, tools)) {
     // extensions/wrapup.ts runs in the host: told to report at 75% of the time limit, before it is killed.
     const env = { ...process.env, ...(c.extensions.some((e) => e.endsWith("wrapup.ts")) ? { LOOM_WRAPUP_AT: String(t0 + c.timeoutS * 750) } : {}) };
-    host = await (deps.startHost ?? startOneShotHost)({ root: ROOT, workspace: cfg.workspace, stateDir: cfg.stateDir, cli, id: p.id, extensions: c.extensions, allow: cli === "agy" ? [...tools, "update_steps"] : tools, env });
+    host = await (deps.startHost ?? startOneShotHost)({ root: ROOT, workspace: cfg.workspace, stateDir: cfg.stateDir, cli, id: p.id, extensions: c.extensions, allow: tools, env });
   }
   try {
     const spec = oneShotCommand({ cli, bin: c.bin ?? cli, model: c.model, effort: c.effort, args: c.args, role: c.role, tools, cwd: cfg.workspace, briefFile, outFile, root: ROOT, socket: host?.socket, agySettings: cli === "agy" ? (deps.agySettings ?? readAgySettings()) : undefined });

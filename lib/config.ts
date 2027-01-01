@@ -672,9 +672,9 @@ export interface LoomConfig {
     maxLeadStreak: number;
     /** Consecutive non-improving trials on a hot spot, bottleneck unchanged, after which its leads open regardless. */
     stuckAfter: number;
-    /** ... and after which it is closed (masked) until a new champion. */
+    /** ... and after which it counts for half in the ranking, until a new champion. */
     closeAfter: number;
-    /** A hot spot at this percent of its bandwidth roofline is masked in the ranking. */
+    /** A hot spot at this percent of its bandwidth roofline is ranked with a note on what its roof does not bound. */
     saturatedPct: number;
     /** A hot spot measured (loom_note kind ceiling) at this percent of its hardware ceiling or more is closed. */
     closedAtCeilingPct: number;

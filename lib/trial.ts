@@ -779,7 +779,7 @@ function withLeads(d: TrialDeps, input: TryInput, result: TryReport): TryReport 
   }
   // Pull: nothing pushed; after a keep or on a streak, the next candidates by expected gain (titles and scores only).
   if (!(result.status === "kept" || currentStreak(d.ledger).count >= 2)) return result;
-  const cs = rankCandidates(dir, d.ledger, d.cfg, champ).filter((c) => !c.masked).slice(0, 3);
+  const cs = rankCandidates(dir, d.ledger, d.cfg, champ).slice(0, 3);
   if (!cs.length) return result;
   return { ...result, summary: `${result.summary}\n${formatCandidates(cs, 3)}\n(leads: loom_lead <id>; your ideas: loom_try with idea: <id>)` };
 }

@@ -22,12 +22,13 @@ literature reviews (run by the Inkling supervisor session, approved by the user)
    or an open lead) scores share of GPU time of its hot spot x its gap to the bandwidth roofline x P(success).
    P starts at 0.3; a lead's is scaled by its fit and measured evidence, divided by (1 + its failures here) and
    multiplied by (1 + its wins); an untried own idea gets +0.1 for exploration. A hot spot at `leads.saturatedPct`
-   (85%) of its roofline is masked. `loom_lead` with no arguments lists the candidates in this order; after a keep or
+   (85%) of its roofline counts for little, and is listed with what its roof does not bound (fewer bytes, fusion,
+   another unit). A tried lead stays on the list at its discount; an idea whose trial decided nothing is still untried. `loom_lead` with no arguments lists the candidates in this order; after a keep or
    on a streak, a trial result shows the top three.
 2. **Own ideas first, until stuck.** A hot spot's leads open after the agent records `leads.ownIdeasFirst` (2) ideas
    for it, or after `leads.stuckAfter` (3) consecutive non-improving trials on it with the compile-report bottleneck
-   unchanged. A locked lead shows neither its id nor its title. After `leads.closeAfter` (6) misses the hot spot is
-   closed (masked) until a new champion changes the profile.
+   unchanged. A locked lead shows neither its id nor its title. After `leads.closeAfter` (6) misses the hot spot
+   counts for half until a new champion: it needs another kind of change.
 3. **Diversity guard.** At most `leads.maxLeadStreak` (2) lead trials in a row, then an own idea. A trial whose
    change is `leads.novelty` (95%) similar to a recent unkept trial with the same env is refused (a parameter sweep
    belongs in env knobs).

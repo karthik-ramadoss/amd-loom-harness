@@ -237,7 +237,7 @@ export default function (piBase: ExtensionAPI) {
 
   const applyRanking = (answer: string, ids: string[]) => {
     const r = storeForecasts(cfg.stateDir, answer, new Set(ids));
-    const top = rankCandidates(cfg.stateDir, ledger, cfg, readState(cfg.stateDir).champion?.label).filter((c) => !c.masked).slice(0, 3);
+    const top = rankCandidates(cfg.stateDir, ledger, cfg, readState(cfg.stateDir).champion?.label).slice(0, 3);
     emitEvent(cfg, "ranked", `forecast ${r.stored.length} of ${ids.length} candidates${r.refused.length ? ` (${r.refused.length} refused)` : ""}; top: ${top.map((c) => `${c.id} ${c.score.toFixed(3)}`).join(", ")}`, { stored: r.stored.length, refused: r.refused });
   };
 
@@ -414,7 +414,7 @@ export default function (piBase: ExtensionAPI) {
       knownLeads = new Set(states.keys());
     }
     if (fresh.length && cfg.leads.announce) {
-      const ranked = rankCandidates(cfg.stateDir, ledger, cfg, readState(cfg.stateDir).champion?.label).filter((c) => !c.masked && !c.locked);
+      const ranked = rankCandidates(cfg.stateDir, ledger, cfg, readState(cfg.stateDir).champion?.label).filter((c) => !c.locked);
       for (const id of fresh) {
         const s = states.get(id)!;
         const top = ranked[0]?.id === id;

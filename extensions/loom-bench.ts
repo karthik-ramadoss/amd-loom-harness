@@ -320,7 +320,6 @@ export default function (piBase: ExtensionAPI) {
       const activeItem = q.find((x) => x.status === "active");
       const ranked = cfg.closedDoors.enabled
         ? rankCandidates(cfg.stateDir, ledger, cfg, st.champion?.label)
-            .filter((c) => !c.masked)
             .slice(0, 5)
             .map((c) => `${c.locked ? "lead (locked)" : `${c.kind} ${c.id}`}: ${c.locked ? "" : c.title.slice(0, 60)} (${c.score.toFixed(3)})${!c.locked && c.priorTrials?.length ? ` [prior: ${c.priorTrials.join(", ")}]` : ""}`)
         : [];

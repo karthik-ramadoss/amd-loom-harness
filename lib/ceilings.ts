@@ -9,11 +9,21 @@ import type { Ledger, LedgerEntry } from "./ledger.ts";
 
 type Family = NonNullable<LedgerEntry["profileFamilies"]>[number] & { ceilingMeasured?: boolean };
 
-/** The latest measured ceiling per target. */
+/**
+ * The latest measured ceiling per target, while it is of the code that runs: a change kept since to that kernel (or to
+ * one of the family, when the note names a family) made another kernel of it, whose ceiling nobody has measured.
+ */
 export function measuredCeilings(ledger: Ledger): Map<string, { pct: number; id: string }> {
   const out = new Map<string, { pct: number; id: string }>();
   // notes() is newest first: the first one per target wins.
-  for (const n of ledger.notes(["ceiling"])) if (n.target && n.ceilingPct !== undefined && !out.has(n.target)) out.set(n.target, { pct: n.ceilingPct, id: n.id });
+  const kept = ledger.query({ kind: "variant" }).filter((r) => /^better/.test(r.verdict ?? "") && r.kernels?.length);
+  const seen = new Set<string>();
+  for (const n of ledger.notes(["ceiling"])) {
+    if (!n.target || n.ceilingPct === undefined || seen.has(n.target)) continue;
+    seen.add(n.target);
+    const t = n.target;
+    if (!kept.some((r) => r.ts > n.ts && r.kernels!.some((k) => k === t || k.startsWith(t) || t.startsWith(k)))) out.set(t, { pct: n.ceilingPct, id: n.id });
+  }
   return out;
 }
 

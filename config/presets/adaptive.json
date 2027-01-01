@@ -16,7 +16,7 @@
     "stability": { "minAssignmentsBeforeReturn": 2, "maxTransitionsPerDay": 8, "maxSameTrigger": 2, "maxSpecialistAssignments": 2, "maxDiscoverRounds": 3, "discrepancySigmas": 3, "blockedRecheckMinutes": 60 },
     "deterministic": { "kinds": ["proof-check", "admission", "constraint-solve", "static-analysis", "isa-inspection", "parameter-enumeration", "benchmark-run", "statistics", "duplicate-check", "ledger-query", "accounting", "mechanical-transform"] },
     "budgets": { "campaign": { "usd": null, "gpuMinutes": null, "wallMinutes": null, "experiments": null } },
-    "frontier": { "models": ["astra", "opus"], "reserveFraction": 0.2, "requireEscalationReason": true },
+    "frontier": { "models": ["astra", "opus"], "reserveFraction": 0.2, "requireEscalationReason": true, "leverage": ["campaign-definition", "target-decomposition", "performance-bound", "execution-strategy", "cross-device", "eliminating-assumption", "plateau-alternatives"] },
     "exploration": { "enabled": true, "budgetFraction": 0.05 },
     "learning": { "enabled": true, "mode": "shadow", "minimumObservations": 30 }
   },

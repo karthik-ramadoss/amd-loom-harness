@@ -1832,7 +1832,8 @@
               "required": [
                 "models",
                 "reserveFraction",
-                "requireEscalationReason"
+                "requireEscalationReason",
+                "leverage"
               ],
               "properties": {
                 "models": {
@@ -1851,6 +1852,14 @@
                 },
                 "requireEscalationReason": {
                   "type": "boolean"
+                },
+                "leverage": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                  },
+                  "description": "Kinds of work where a wrong direction costs more than a strong model: with a proactive preference they run under the discover policy at once."
                 }
               },
               "additionalProperties": false

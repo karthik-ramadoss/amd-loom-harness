@@ -245,6 +245,7 @@ export const AdaptiveSchema = Type.Object(
         models: Type.Array(Slug, { description: "The specialists whose assignments count against the reserve." }),
         reserveFraction: Type.Number({ minimum: 0, maximum: 1, description: "Kept for frontier work: other work may not spend it. Not a target to spend." }),
         requireEscalationReason: Type.Boolean(),
+        leverage: Type.Array(Slug, { description: "Kinds of work where a wrong direction costs more than a strong model: with a proactive preference they run under the discover policy at once." }),
       },
       { additionalProperties: false },
     ),

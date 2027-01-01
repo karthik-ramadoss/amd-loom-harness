@@ -79,6 +79,15 @@ test("relaunch arguments: its own less session flags; --resume continues pi, and
   assert.deepEqual(relaunchArgs(entry({ cli: "claude", sessionId: "s-1", args: [] }), true), ["--continue"], "a lane's own session: its launcher knows it");
 });
 
+test("relaunch arguments for Codex: -c is its config, and it resumes with the subcommand in front", () => {
+  const trust = ["-c", 'projects={"/w"={trust_level="trusted"}}'];
+  const plain = entry({ kind: "codex", args: ["resume", "old-id", ...trust, "--profile", "gw"], sessionId: "s-3" });
+  assert.deepEqual(relaunchArgs(plain, false), [...trust, "--profile", "gw"]);
+  assert.deepEqual(relaunchArgs(plain, true), ["resume", "s-3", ...trust, "--profile", "gw"]);
+  assert.deepEqual(relaunchArgs(entry({ kind: "codex", args: ["resume", "--last", "-m", "x"] }), true), ["resume", "--last", "-m", "x"], "no id known");
+  assert.deepEqual(relaunchArgs(entry({ cli: "codex", args: ["-c", "model_reasoning_effort=high", "--continue"] }), true), ["-c", "model_reasoning_effort=high", "--continue"], "a lane: its launcher resumes its own session");
+});
+
 test("a lane keeps its CLI: herdr's unnamed agent of that kind is its own, one of another kind is not", () => {
   const e = entry({ cli: "agy" });
   const v = (agent: string) => view([{ name: null, agent, pane_id: "w1:p4", workspace_id: "w1", cwd: e.dir }]);

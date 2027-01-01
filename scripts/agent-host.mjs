@@ -1,4 +1,4 @@
-// The agent host of one lane session on Claude Code or agy (lib/host/host.ts), started and supervised by the launcher
+// The agent host of one lane session on Claude Code, agy or Codex (lib/host/host.ts), started and supervised by the launcher
 // (lib/host/launch.ts): node agent-host.mjs WORKSPACE CLI SOCKET PROMPT_FILE. It writes the lane's prompt to PROMPT_FILE,
 // says {ready} on its IPC channel, and exits 75 when the harness asks for a reload: the launcher starts it again on the
 // new code. Its output is the log (STATE/host/host.log).
@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { loadConfig } from "../lib/config.ts";
 import { agy } from "../lib/host/agy.ts";
 import { claude } from "../lib/host/claude.ts";
+import { codex } from "../lib/host/codex.ts";
 import { AgentHost, WAKE_LINE } from "../lib/host/host.ts";
 import { RELOAD_EXIT, hostedExtensions, sessionFile } from "../lib/host/launch.ts";
 import { serveHost } from "../lib/host/server.ts";
@@ -14,7 +15,7 @@ import { paneStatus, ping } from "../lib/mux.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const [workspace, cli, socket, promptFile] = process.argv.slice(2);
-const adapter = { claude, agy }[cli];
+const adapter = { claude, agy, codex }[cli];
 if (!adapter) throw new Error(`agent-host: no adapter for ${cli}`);
 const log = (l) => console.error(`${new Date().toISOString()} ${l}`);
 process.on("uncaughtException", (e) => log(`uncaught: ${e?.stack ?? e}`));

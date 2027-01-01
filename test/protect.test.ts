@@ -110,4 +110,6 @@ test("hidden paths: the agent's read tools and shell commands cannot reach the h
   assert.equal(hiddenHit(h, cwd, "write", { path: "/p/loom/heldout/heldout_prompts.json" }), h[0], "nor overwrite them");
   assert.equal(hiddenHit(h, cwd, "read", { path: "loom-distro.json" }), undefined);
   assert.equal(hiddenHit([], cwd, "bash", { command: "cat heldout_prompts.json" }), undefined, "nothing hidden: nothing refused");
+  assert.equal(hiddenHit(h, cwd, "apply_patch", { command: "", paths: ["kit/a.py", "../../heldout/heldout_prompts.json"] }), h[0], "a Codex patch names its files");
+  assert.equal(hiddenHit(h, cwd, "apply_patch", { command: "", paths: ["kit/a.py"] }), undefined);
 });

@@ -3,6 +3,7 @@
  *   - pi: `.loom-distro/trace/events-*.jsonl` and `~/.pi/agent/sessions/<encoded>/*.jsonl`
  *   - Claude Code: `~/.claude/projects/<encoded>/*.jsonl` and `<session>/subagents/*.jsonl`
  *   - agy: `~/.gemini/antigravity-cli/conversation_summaries.db` + `brain/<id>/.system_generated/logs/transcript.jsonl`
+ *   - Codex: `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl` (default `~/.codex`), the workspace's by `session_meta.cwd`
  *
  * Strictly read-only, error-swallowing (never throws on missing/corrupt files), and privacy-safe:
  * no prompt text, assistant answer text, thinking text, or raw tool outputs are returned.
@@ -12,7 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-export type SessionCli = "pi" | "claude" | "agy";
+export type SessionCli = "pi" | "claude" | "agy" | "codex";
 
 export type KnowledgeKind =
   | "knowledge_doc"
@@ -45,7 +46,7 @@ export interface UsageTurn {
   durationMs?: number;
   /** True for compaction / checkpoint summarization turns. */
   compaction?: boolean;
-  /** True for subagent sessions (Claude subagents or agy child conversations). */
+  /** True for subagent sessions (Claude subagents, agy child conversations, Codex subagent threads). */
   subagent?: boolean;
 }
 
@@ -65,6 +66,8 @@ export interface SessionRoots {
   claudeProjectsDir?: string | null;
   /** Override `~/.gemini/antigravity-cli` (pass `null` to skip). */
   agyDir?: string | null;
+  /** Override Codex's `sessions` folder, `$CODEX_HOME/sessions` (pass `null` to skip). */
+  codexSessionsDir?: string | null;
 }
 
 export interface SessionActivity {
@@ -78,14 +81,16 @@ export interface SessionActivity {
     claudeSessions: number;
     claudeSubagents: number;
     agyConversations: number;
+    codexSessions: number;
   };
   warnings: string[];
 }
 
-export const defaultSessionRoots = (home = os.homedir()): Required<SessionRoots> => ({
+export const defaultSessionRoots = (home = os.homedir(), env: NodeJS.ProcessEnv = process.env): Required<SessionRoots> => ({
   piSessionsDir: path.join(home, ".pi", "agent", "sessions"),
   claudeProjectsDir: path.join(home, ".claude", "projects"),
   agyDir: path.join(home, ".gemini", "antigravity-cli"),
+  codexSessionsDir: path.join(env.CODEX_HOME || path.join(home, ".codex"), "sessions"),
 });
 
 function resolvePathVariants(p: string): string[] {
@@ -592,6 +597,86 @@ async function loadAgySessions(
 /* ------------------------------------------------------------------------------------------ */
 /* Public entry point                                                                          */
 
+/**
+ * Codex's rollouts of this workspace (their first line, `session_meta`, names the folder it ran in): one turn per
+ * `token_usage_record`, a request, taken once by its response id. Codex's input_tokens hold the cached and the newly
+ * cached tokens; output_tokens hold the reasoning.
+ */
+function loadCodexSessions(wsVariants: string[], sessionsDir: string, turns: UsageTurn[], warnings: string[]): number {
+  const files: string[] = [];
+  const walk = (d: string, depth: number) => {
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      if (e.isDirectory() && depth < 3) walk(path.join(d, e.name), depth + 1);
+      else if (e.isFile() && /^rollout-.*\.jsonl$/.test(e.name)) files.push(path.join(d, e.name));
+    }
+  };
+  walk(sessionsDir, 0);
+  const mine = (cwd: unknown) => typeof cwd === "string" && wsVariants.some((w) => path.resolve(cwd) === w);
+  const seen = new Set<string>();
+  let sessions = 0;
+  for (const file of files) {
+    let first = "";
+    try {
+      const fd = fs.openSync(file, "r");
+      try {
+        const buf = Buffer.alloc(65_536);
+        first = buf.toString("utf-8", 0, fs.readSync(fd, buf, 0, buf.length, 0)).split("\n")[0];
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      continue;
+    }
+    let meta: any;
+    try {
+      meta = JSON.parse(first);
+    } catch {
+      // the first line is longer than the buffer: its instructions; the cwd comes before them
+      meta = { type: "session_meta", payload: { cwd: /"cwd":\s*"((?:[^"\\]|\\.)*)"/.exec(first)?.[1], session_id: /"session_id":\s*"([^"]+)"/.exec(first)?.[1] } };
+    }
+    if (meta?.type !== "session_meta" || !mine(meta.payload?.cwd)) continue;
+    sessions++;
+    const session = String(meta.payload?.session_id ?? meta.payload?.id ?? path.basename(file, ".jsonl"));
+    const subagent = !!meta.payload?.parent_thread_id || meta.payload?.thread_source === "subagent";
+    readJsonlLines(
+      file,
+      (l) => l.includes('"token_usage_record"'),
+      (r) => {
+        if (r.type !== "token_usage_record") return;
+        const p = r.payload ?? {};
+        const u = p.usage ?? {};
+        const key = String(p.response_id ?? `${session}:${r.ordinal ?? r.timestamp}`);
+        if (seen.has(key)) return;
+        seen.add(key);
+        const tsMs = parseMs(r.timestamp);
+        if (!Number.isFinite(tsMs)) return;
+        const cacheRead = Number(u.cached_input_tokens ?? 0);
+        const cacheWrite = Number(u.cache_write_input_tokens ?? 0);
+        turns.push({
+          tsMs,
+          ts: r.timestamp,
+          cli: "codex",
+          session,
+          ...(p.model ? { model: String(p.model) } : {}),
+          input: Math.max(0, Number(u.input_tokens ?? 0) - cacheRead - cacheWrite),
+          cacheRead,
+          cacheWrite,
+          output: Number(u.output_tokens ?? 0),
+          ...(subagent ? { subagent } : {}),
+        });
+      },
+      warnings,
+    );
+  }
+  return sessions;
+}
+
 export async function loadSessionActivity(
   stateDir: string,
   roots: SessionRoots = defaultSessionRoots(),
@@ -641,6 +726,7 @@ export async function loadSessionActivity(
       : { main: 0, subagents: 0 };
   const agyConversations =
     roots.agyDir ? await loadAgySessions(wsVariants, roots.agyDir, turns, knowledge, hasTraceKnowledge, warnings) : 0;
+  const codexSessions = roots.codexSessionsDir ? loadCodexSessions(wsVariants, roots.codexSessionsDir, turns, warnings) : 0;
 
   turns.sort((a, b) => a.tsMs - b.tsMs);
   knowledge.sort((a, b) => a.tsMs - b.tsMs);
@@ -657,6 +743,7 @@ export async function loadSessionActivity(
       claudeSessions: claude.main,
       claudeSubagents: claude.subagents,
       agyConversations,
+      codexSessions,
     },
     warnings,
   };

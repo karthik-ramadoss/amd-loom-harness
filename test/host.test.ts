@@ -1,6 +1,6 @@
-// The agent host (lib/host/host.ts): pi's extension API for a lane on Claude Code or agy. A toy extension shows the
-// message rules; then the real supervise, jobs, guard and mail extensions run on it through both CLIs' adapters, fed
-// hook payloads as Claude Code 2.1.308 and agy 1.6.4 sent them. No CLI, no model; timers are mocked.
+// The agent host (lib/host/host.ts): pi's extension API for a lane on Claude Code, agy or Codex. A toy extension shows the
+// message rules; then the real supervise, jobs, guard and mail extensions run on it through the CLIs' adapters, fed
+// hook payloads as Claude Code 2.1.308, agy 1.6.4 and Codex 0.180.0 sent them. No CLI, no model; timers are mocked.
 //
 //   node --test test/host.test.ts
 
@@ -16,6 +16,7 @@ import supervise from "../extensions/supervise.ts";
 import { readEvents } from "../lib/events.ts";
 import { OPENING, agy, lastText } from "../lib/host/agy.ts";
 import { claude } from "../lib/host/claude.ts";
+import { codex, patchPaths } from "../lib/host/codex.ts";
 import { AgentHost, WAKE_LINE } from "../lib/host/host.ts";
 import { isForeign, serveHost } from "../lib/host/server.ts";
 import { addRule, post } from "../lib/inbox.ts";
@@ -155,26 +156,33 @@ test("a tool call a handler refuses ends there; one still open when the run stop
 /* the real extensions, through the adapters                                                    */
 
 /** A lane: the harness's extensions on a host, and `hook` as the CLI would call it. */
-async function lane(cli: "claude" | "agy", config: Record<string, unknown> = {}, extensions = [jobs, guard, supervise, mail]) {
+async function lane(cli: "claude" | "agy" | "codex", config: Record<string, unknown> = {}, extensions = [jobs, guard, supervise, mail]) {
   const ws = tmp("lane-");
   fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: ".", supervise: { keepFed: false, neverPark: { enabled: false } }, ...config }));
   const stateDir = path.join(ws, ".loom-distro");
   let wakes = 0;
   const host = new AgentHost({ cwd: ws, stateDir, extensions: extensions as any, wake: () => (wakes++, true) });
   await host.start();
-  const adapter = { claude, agy }[cli];
+  const adapter = { claude, agy, codex }[cli];
   const transcript = path.join(ws, "transcript.jsonl");
-  const base = cli === "claude" ? { session_id: "s-1", transcript_path: transcript, cwd: ws, permission_mode: "default" } : { conversationId: "c-1", rootConversationId: "c-1", workspacePaths: [ws], transcriptPath: transcript, modelName: "gemini", cwd: ws };
+  const base =
+    cli === "claude" ? { session_id: "s-1", transcript_path: transcript, cwd: ws, permission_mode: "default" }
+    : cli === "codex" ? { session_id: "s-1", turn_id: "t-1", transcript_path: transcript, cwd: ws, model: "gpt", permission_mode: "bypassPermissions" }
+    : { conversationId: "c-1", rootConversationId: "c-1", workspacePaths: [ws], transcriptPath: transcript, modelName: "gemini", cwd: ws };
   const hook = (event: string, p: any = {}) => adapter.hook(host, event, { ...base, ...p }) as Promise<any>;
-  /** What each CLI sends for the same moment. */
+  const patch = (file: string) => `*** Begin Patch\n*** Update File: ${file}\n@@\n-a\n+b\n*** End Patch`;
+  /** What each CLI sends for the same moment. Codex hands steers over with a tool's result. */
   const says = {
-    prompt: (text: string) => (cli === "claude" ? hook("UserPromptSubmit", { prompt: text }) : hook("PreInvocation", { invocationNum: 0, lastUserInput: text })),
-    next: () => (cli === "claude" ? hook("PostToolBatch", { tool_calls: [] }) : hook("PreInvocation", { invocationNum: 1, lastUserInput: "x" })),
-    bash: (id: string, command: string) => (cli === "claude" ? hook("PreToolUse", { tool_name: "Bash", tool_input: { command, description: "d" }, tool_use_id: id }) : hook("PreToolUse", { toolCall: { id, name: "run_command", args: { CommandLine: command, WaitMsBeforeAsync: 5000 } }, stepIdx: 2 })),
-    edit: (id: string, file: string) => (cli === "claude" ? hook("PreToolUse", { tool_name: "Edit", tool_input: { file_path: file, old_string: "a", new_string: "b" }, tool_use_id: id }) : hook("PreToolUse", { toolCall: { id, name: "edit_file", args: { Path: file, Target: "a", Replacement: "b" } } })),
+    prompt: (text: string) => (cli === "agy" ? hook("PreInvocation", { invocationNum: 0, lastUserInput: text }) : hook("UserPromptSubmit", { prompt: text })),
+    next: () => (cli === "claude" ? hook("PostToolBatch", { tool_calls: [] }) : cli === "codex" ? hook("PostToolUse", { tool_name: "Bash", tool_input: { command: "true" }, tool_response: "", tool_use_id: "n" }) : hook("PreInvocation", { invocationNum: 1, lastUserInput: "x" })),
+    bash: (id: string, command: string) => (cli === "agy" ? hook("PreToolUse", { toolCall: { id, name: "run_command", args: { CommandLine: command, WaitMsBeforeAsync: 5000 } }, stepIdx: 2 }) : hook("PreToolUse", { tool_name: "Bash", tool_input: cli === "claude" ? { command, description: "d" } : { command }, tool_use_id: id })),
+    edit: (id: string, file: string) =>
+      cli === "claude" ? hook("PreToolUse", { tool_name: "Edit", tool_input: { file_path: file, old_string: "a", new_string: "b" }, tool_use_id: id })
+      : cli === "codex" ? hook("PreToolUse", { tool_name: "apply_patch", tool_input: { command: patch(file) }, tool_use_id: id })
+      : hook("PreToolUse", { toolCall: { id, name: "edit_file", args: { Path: file, Target: "a", Replacement: "b" } } }),
     stop: (text: string) => {
       fs.writeFileSync(transcript, `${JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: text })}\n`);
-      return cli === "claude" ? hook("Stop", { stop_hook_active: false, last_assistant_message: text }) : hook("Stop", { executionNum: 0, terminationReason: "NO_TOOL_CALL", error: "", fullyIdle: true });
+      return cli === "agy" ? hook("Stop", { executionNum: 0, terminationReason: "NO_TOOL_CALL", error: "", fullyIdle: true }) : hook("Stop", { stop_hook_active: false, last_assistant_message: text });
     },
   };
   /** The text a hook's answer puts before the model. */
@@ -183,7 +191,7 @@ async function lane(cli: "claude" | "agy", config: Record<string, unknown> = {},
   return { ws, stateDir, host, hook, says, told, refused, wakes: () => wakes, events: () => readEvents(stateDir).map((e) => e.type) };
 }
 
-for (const cli of ["claude", "agy"] as const) {
+for (const cli of ["claude", "agy", "codex"] as const) {
   test(`${cli}: loom-pi tell reaches a working lane at its next request, and wakes an idle one`, async () => {
     mock.timers.enable({ apis: ["setInterval"] });
     try {
@@ -213,6 +221,7 @@ for (const cli of ["claude", "agy"] as const) {
       await l.says.prompt("start");
       const out = await l.says.stop("I looked around.");
       if (cli === "agy") assert.equal(out.decision, "continue");
+      if (cli === "codex") assert.equal(out.decision, "block", "Codex goes on with the reason as its next prompt");
       assert.match(l.told(out), /q1/);
       assert.equal((await l.host.callTool("c", "loom_ask_user", { question: "tiles of 64 or 128?" })).isError, false);
       assert.deepEqual((await l.says.stop("Waiting.")) ?? {}, {}, "nothing continues a lane that asked");
@@ -421,4 +430,44 @@ test("agy's opening turn is not the lane's: messages wait for its end, then the 
   await t.host.tick();
   assert.equal(woken, 1);
   assert.deepEqual(await agy.hook(t.host, "PreInvocation", { invocationNum: 0, lastUserInput: WAKE_LINE }), { injectSteps: [{ userMessage: "your handoff: ..." }] });
+});
+
+test("Codex: an interrupt has its own hook, a spilled result replaces the shell's, and a tool batch is one turn", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const seen: string[] = [];
+    const ext = (pi: any) => {
+      for (const e of ["turn_start", "turn_end", "agent_settled"]) pi.on(e, () => void seen.push(e));
+      pi.on("tool_result", (e: any) => (e.toolName === "bash" && e.input.command === "make" ? { content: [{ type: "text", text: "short" }] } : undefined));
+    };
+    const l = await lane("codex", {}, [ext as any]);
+    await l.says.prompt("start");
+    assert.deepEqual(await l.hook("PostToolUse", { tool_name: "Bash", tool_input: { command: "make" }, tool_response: "long", tool_use_id: "1" }), { decision: "block", reason: "short" });
+    await l.hook("PostToolUse", { tool_name: "Bash", tool_input: { command: "ls" }, tool_response: "a", tool_use_id: "2" });
+    seen.length = 0;
+    await l.hook("PreModelRequest", { turn_id: "t-1" });
+    await l.hook("PreModelRequest", { turn_id: "t-1" });
+    assert.deepEqual(seen, ["turn_end", "turn_start"], "one turn per request after tools, none for a request without them");
+    assert.equal(await l.hook("Interrupt", { turn_id: "t-1" }), undefined);
+    assert.equal(l.host.running, false);
+    assert.ok(seen.includes("agent_settled"));
+    assert.equal(codex.interrupted("anything"), false, "the transcript is not needed for it");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("Codex: a subagent's tools are guarded, its turns are not the lane's; a patch's files are read from its headers", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const l = await lane("codex", { protect: ["bench/golden*.json"] });
+    await l.says.prompt("start");
+    const sub = { agent_id: "a-1", agent_type: "worker" };
+    assert.match(l.refused(await l.hook("PreToolUse", { ...sub, tool_name: "apply_patch", tool_input: { command: `*** Begin Patch\n*** Add File: ${path.join(l.ws, "bench", "golden.json")}\n+{}\n*** End Patch` }, tool_use_id: "s1" })), /protected/);
+    assert.equal(await l.hook("Stop", { ...sub, last_assistant_message: "done" }), undefined, "a subagent's stop is not the lane's");
+    assert.equal(l.host.running, true);
+    assert.deepEqual(patchPaths("*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n@@\n-x\n+y\n*** Delete File: c.py\n*** Add File: d/e.py\n+z\n*** End Patch"), ["a.py", "b.py", "c.py", "d/e.py"]);
+  } finally {
+    mock.timers.reset();
+  }
 });

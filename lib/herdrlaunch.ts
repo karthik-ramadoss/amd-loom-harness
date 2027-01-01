@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentCli, type AgentsCfg, has, noModel } from "./host/agentscfg.ts";
+import { type AgentCli, type AgentsCfg, codexLead, has, noModel } from "./host/agentscfg.ts";
 
 /** Runs `herdr ARGS` and returns its parsed `result`; throws with herdr's message otherwise. */
 export type Herdr = (args: string[]) => any;
@@ -91,6 +91,9 @@ export function agyTrust(settingsFile: string, dir: string): string {
   return JSON.stringify({ trustedWorkspaces: [...new Set([...trusted, path.resolve(dir)])] });
 }
 
+/** Codex's trust of a folder, for this session only (its trust dialog would block a start in herdr): a config override. */
+export const codexTrust = (dir: string): string[] => ["-c", `projects={${JSON.stringify(path.resolve(dir))}={trust_level="trusted"}}`];
+
 const flagIn = (args: string[], ...flags: string[]) => args.some((a) => flags.includes(a) || flags.some((f) => f.startsWith("--") && a.startsWith(`${f}=`)));
 
 /**
@@ -98,11 +101,16 @@ const flagIn = (args: string[], ...flags: string[]) => args.some((a) => flags.in
  * loom-distro.json unless given; throws when no model is given or configured (pi would start on its global default).
  * Claude: a fresh `--session-id` unless a session is named, so relaunch --resume finds this session even when several
  * overseers share a folder. A lane on Claude Code or agy (`cli`): as given, the launcher adds its configured model;
- * throws when there is none. Plain agy: its folder trusted for this session.
+ * throws when there is none. Plain agy and Codex: the folder trusted for this session.
  */
-export function agentArgs(o: { kind: "loom-pi" | "claude" | "agy"; cli?: AgentCli; agents?: AgentsCfg; args?: string[]; piModel?: string; thinking?: string; dir: string; agySettings?: string; uuid?: () => string }): { args: string[]; sessionId?: string } {
+export function agentArgs(o: { kind: "loom-pi" | "claude" | "agy" | "codex"; cli?: AgentCli; agents?: AgentsCfg; args?: string[]; piModel?: string; thinking?: string; dir: string; agySettings?: string; uuid?: () => string }): { args: string[]; sessionId?: string } {
   const args = [...(o.args ?? [])];
   if (o.kind === "agy") return { args: o.agySettings && !has(args, "--settings") ? ["--settings", agyTrust(o.agySettings, o.dir), ...args] : args };
+  if (o.kind === "codex") {
+    if (args.some((a) => a.startsWith("projects="))) return { args };
+    const at = codexLead(args);
+    return { args: [...args.slice(0, at), ...codexTrust(o.dir), ...args.slice(at)] };
+  }
   if (o.kind === "loom-pi" && o.cli && o.cli !== "pi") {
     const why = o.agents && noModel(o.cli, o.agents, args, o.dir);
     if (why) throw new Error(why);
@@ -128,11 +136,11 @@ const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /**
  * Open the tab and start the agent; returns its pane id. kind "loom-pi" (default): `loomPi DIR -- piArgs`, named once
- * herdr sees it (nameAgent), with `--cli` when one is given. kind "claude" or "agy": herdr starts that CLI in the tab with
+ * herdr sees it (nameAgent), with `--cli` when one is given. kind "claude", "agy" or "codex": herdr starts that CLI in the tab with
  * `piArgs` as its arguments and names it itself (`herdr agent start --kind claude`), e.g. a project's overseer beside its
  * agents.
  */
-export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy"; cli?: AgentCli; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
+export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy" | "codex"; cli?: AgentCli; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
   const herdr = o.herdr ?? herdrCli;
   // herdr's own rule for agent names (herdr --skill): lowercase, unique among live agents.
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(o.name)) throw new Error(`agent name must match [a-z][a-z0-9_-]{0,31} (herdr's rule): ${o.name}`);

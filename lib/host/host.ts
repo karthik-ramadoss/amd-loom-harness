@@ -252,13 +252,22 @@ export class AgentHost {
     this.wokenAt = 0;
   }
 
-  /** The current tool calls are done and the model is asked again: returns the steers for it. */
-  async nextRequest(): Promise<string | undefined> {
+  /**
+   * The current tool calls are done and the model is asked again: returns the steers for it. `deliver` false: only the
+   * turn is counted, for a CLI that hands the steers over with each tool's result (steers).
+   */
+  async nextRequest(deliver = true): Promise<string | undefined> {
     await this.alive();
     await this.closeTurn();
-    const inject = this.take(["steer"]);
+    const inject = deliver ? this.take(["steer"]) : undefined;
     await this.openTurn();
     return inject;
+  }
+
+  /** The steers waiting now, for a tool's result (Codex: no hook between its tools and the next request adds context). */
+  async steers(): Promise<string | undefined> {
+    await this.alive();
+    return this.take(["steer"]);
   }
 
   /**

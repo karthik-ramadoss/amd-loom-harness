@@ -462,3 +462,26 @@ test("T4 shared config/claude-prices.json: exact matching, 1h cache writes, haik
   const text = formatDecisionsReport(rep);
   assert.ok(text.includes("unpriced models: claude-opus-4-9 (5.0k tok), gw-anth/Claude-Opus-9.9 (2.5k tok)"));
 });
+
+test("T4 Codex session: rollouts of this workspace by their cwd, one turn per response, cached tokens split out, no invented price", async () => {
+  const { loadSessionActivity } = await import("../lib/session-usage.ts");
+  const { ws, stateDir, roots, base } = mkEnv("ws-codex-demo");
+  const codexDir = path.join(base, "codex-sessions");
+  const meta = (cwd: string, id: string) => ({ timestamp: "2026-04-03T12:00:00.000Z", type: "session_meta", payload: { session_id: id, id, cwd, originator: "codex_tui", base_instructions: { text: "You are Codex." } } });
+  const usage = (ts: string, resp: string, u: Record<string, number>) => ({ timestamp: ts, type: "token_usage_record", payload: { session_id: "x1", response_id: resp, model: "demo-astra", usage: u } });
+  writeJsonl(path.join(codexDir, "2026", "04", "03", "rollout-2026-04-03T12-00-00-x1.jsonl"), [
+    meta(ws, "x1"),
+    { timestamp: "2026-04-03T12:01:00.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "SECRET PROMPT" }] } },
+    usage("2026-04-03T12:01:05.000Z", "resp_1", { input_tokens: 8554, cached_input_tokens: 8412, cache_write_input_tokens: 139, output_tokens: 26, reasoning_output_tokens: 10 }),
+    usage("2026-04-03T12:01:05.000Z", "resp_1", { input_tokens: 8554, cached_input_tokens: 8412, cache_write_input_tokens: 139, output_tokens: 26, reasoning_output_tokens: 10 }),
+    usage("2026-04-03T12:02:00.000Z", "resp_2", { input_tokens: 9000, cached_input_tokens: 8551, cache_write_input_tokens: 0, output_tokens: 300 }),
+  ]);
+  writeJsonl(path.join(codexDir, "2026", "04", "03", "rollout-2026-04-03T12-00-00-other.jsonl"), [meta(path.join(base, "elsewhere"), "o1"), usage("2026-04-03T12:03:00.000Z", "resp_9", { input_tokens: 5, output_tokens: 5 })]);
+  const act = await loadSessionActivity(stateDir, { ...roots, codexSessionsDir: codexDir });
+  assert.equal(act.sources.codexSessions, 1);
+  assert.deepEqual(act.turns.map((t) => [t.cli, t.session, t.model, t.input, t.cacheRead, t.cacheWrite, t.output]), [["codex", "x1", "demo-astra", 3, 8412, 139, 26], ["codex", "x1", "demo-astra", 449, 8551, 0, 300]]);
+  assert.ok(!JSON.stringify(act).includes("SECRET PROMPT"));
+  const rep = await buildDecisionsReport([stateDir], { roots: { ...roots, codexSessionsDir: codexDir } });
+  assert.equal(rep.workspaces[0].sources.codexSessions, 1);
+  assert.ok(rep.workspaces[0].unpricedByModel["demo-astra"] > 0, "a model without a dated price stays unpriced");
+});

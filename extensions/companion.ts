@@ -77,10 +77,11 @@ export default function (piBase: ExtensionAPI) {
   // While an implementer works on a tree, the main agent neither edits that tree nor freezes it into a trial. With
   // tracks, only the track the edit lands in is locked: the others stay free.
   pi.on("tool_call", (event: any, ctx: any) => {
-    if (!cfg || !["edit", "write", "replace_range", "clone_block", "loom_try", "loom_submit"].includes(event.toolName)) return undefined;
+    if (!cfg || !["edit", "write", "apply_patch", "replace_range", "clone_block", "loom_try", "loom_submit"].includes(event.toolName)) return undefined;
     // A loom_submit of a given commit freezes nothing from the work tree.
     if (event.toolName === "loom_submit" && event.input?.commit) return undefined;
-    const target = event.toolName === "clone_block" ? event.input?.to?.path : event.input?.path;
+    // A Codex patch (lib/host/codex.ts) may touch several files: its first one decides the track.
+    const target = event.toolName === "clone_block" ? event.input?.to?.path : event.toolName === "apply_patch" ? event.input?.paths?.[0] : event.input?.path;
     const t = event.toolName === "loom_try" || event.toolName === "loom_submit" || typeof target !== "string" ? undefined : trackOf(cfg, ctx?.cwd ?? cfg.workspace, target);
     const j = implementing(t?.cfg ?? cfg);
     if (!j) return undefined;

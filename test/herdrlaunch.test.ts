@@ -161,3 +161,17 @@ test("the compact window: flag over config over 200000; k and M suffixes as Clau
   assert.throws(() => compactWindow("2M"), /100000 to 1000000/);
   assert.throws(() => compactWindow("lots"), /a token count/);
 });
+
+test("--kind codex: plain Codex, started by herdr, its folder trusted for the session; a lane on Codex needs a model", () => {
+  const trust = ["-c", 'projects={"/w/a"={trust_level="trusted"}}'];
+  assert.deepEqual(agentArgs({ kind: "codex", dir: "/w/a", args: ["--profile", "gw"] }).args, [...trust, "--profile", "gw"]);
+  assert.deepEqual(agentArgs({ kind: "codex", dir: "/w/a", args: ["resume", "s-1", "--profile", "gw"] }).args, ["resume", "s-1", ...trust, "--profile", "gw"], "after its subcommand");
+  assert.deepEqual(agentArgs({ kind: "codex", dir: "/w/a", args: [...trust, "-m", "x"] }).args, [...trust, "-m", "x"], "trusted once");
+  const f = fakeHerdr({ workspaces: [{ label: "p", workspace_id: "w1" }] });
+  assert.equal(startInHerdr({ name: "astra", dir: "/w/a", label: "p", loomPi: "l", kind: "codex", piArgs: ["-m", "x"], herdr: f.herdr }).named, true);
+  assert.deepEqual(f.calls.at(-1).slice(0, 5), ["agent", "start", "astra", "--kind", "codex"]);
+  const agents = agentsCfg({ codex: { model: "gpt-x" } });
+  assert.deepEqual(agentArgs({ kind: "loom-pi", cli: "codex", agents, dir: "/w" }), { args: [] });
+  assert.throws(() => agentArgs({ kind: "loom-pi", cli: "codex", agents: agentsCfg({}), dir: "/w/lane" }), /no model for codex in \/w\/lane: set agents.codex.model/);
+  assert.deepEqual(agentArgs({ kind: "loom-pi", cli: "codex", agents: agentsCfg({}), dir: "/w", args: ["-m", "gpt-y"] }).args, ["-m", "gpt-y"], "its short -m counts");
+});

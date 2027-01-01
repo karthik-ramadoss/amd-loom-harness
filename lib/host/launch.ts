@@ -1,8 +1,8 @@
 /**
- * Starting a lane on Claude Code or agy (docs/agents.md): the command, environment and files that connect the CLI to its
- * agent host, and running both. `hostedPlan` is pure; `runHosted` does it. The user's own configuration of either CLI is
- * read (agy's trusted folders and permissions), never written: Claude Code takes everything on its command line, agy a
- * session-only --settings and a plugin in the lane's folder.
+ * Starting a lane on Claude Code, agy or Codex (docs/agents.md): the command, environment and files that connect the CLI
+ * to its agent host, and running both. `hostedPlan` is pure; `runHosted` does it. The user's own configuration of these
+ * CLIs is read (agy's trusted folders and permissions), never written: Claude Code and Codex take everything on their
+ * command line, agy a session-only --settings and a plugin in the lane's folder.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SERVER } from "./adapter.ts";
-import { type AgentsCfg, has, withDefaults } from "./agentscfg.ts";
+import { type AgentsCfg, type HostedCli, codexLead, has, withDefaults } from "./agentscfg.ts";
 import { AGY_SERVER, OPENING, PLUGIN } from "./agy.ts";
 
 /** The host's exit code that asks to be started again on the code now on disk. */
@@ -29,17 +29,35 @@ export function hostedExtensions(root: string): string[] {
 /** The session a lane's host last saw, so --continue resumes that one and not another in the same folder. */
 export const sessionFile = (stateDir: string) => path.join(stateDir, "host", "session.json");
 
-/** `args` with --continue turned into a resume of the lane's own last session on this CLI, when it is known. */
-export function resumeArgs(cli: string, args: string[], stateDir: string): string[] {
-  const i = args.findIndex((a) => a === "--continue" || a === "-c");
-  if (i < 0) return args;
+/** The lane's last session on this CLI, when its host saw one. */
+function lastSession(cli: string, stateDir: string): string | undefined {
   try {
     const s = JSON.parse(fs.readFileSync(sessionFile(stateDir), "utf-8"));
-    if (s.cli === cli && typeof s.id === "string") return ["--resume", s.id, ...args.slice(0, i), ...args.slice(i + 1)];
+    if (s.cli === cli && typeof s.id === "string") return s.id;
   } catch {
-    // no session yet: the CLI's own latest
+    // no session yet
   }
-  return args;
+  return undefined;
+}
+
+/**
+ * `args` with --continue turned into a resume of the lane's own last session on this CLI, when it is known. Codex
+ * resumes with a subcommand (`resume ID`, else `resume --last`), and its -c is --config, not --continue.
+ */
+export function resumeArgs(cli: string, args: string[], stateDir: string): string[] {
+  const i = args.findIndex((a) => a === "--continue" || (a === "-c" && cli !== "codex"));
+  if (i < 0) return args;
+  const id = lastSession(cli, stateDir);
+  const rest = [...args.slice(0, i), ...args.slice(i + 1)];
+  if (cli === "codex") return ["resume", id ?? "--last", ...rest];
+  return id ? ["--resume", id, ...rest] : args;
+}
+
+/** A value in TOML, for Codex's -c key=value: strings as JSON writes them (valid TOML), tables inline. */
+export function toml(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(toml).join(",")}]`;
+  if (v && typeof v === "object") return `{${Object.entries(v as Record<string, unknown>).map(([k, x]) => `${/^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k)}=${toml(x)}`).join(",")}}`;
+  return typeof v === "string" ? JSON.stringify(v) : String(v);
 }
 
 export interface HostedPlan {
@@ -53,10 +71,17 @@ export interface HostedPlan {
   socket: string;
   /** Where the host writes the lane's prompt: Claude Code's appended system prompt, agy's plugin rules. */
   promptFile: string;
+  /**
+   * Codex: the config key the prompt goes into, as `-c KEY=TEXT` after the host has written it (promptArgs), with the
+   * rules of the folders above the lane's repository that Codex does not read.
+   */
+  promptKey?: string;
+  /** Text put before the prompt in promptKey. */
+  promptPrefix?: string;
 }
 
 export interface HostedInput {
-  cli: "claude" | "agy";
+  cli: HostedCli;
   /** The CLI's binary. */
   bin: string;
   root: string;
@@ -66,7 +91,7 @@ export interface HostedInput {
   args: string[];
   /** Skill folders the lane gets: the harness's own and the workspace's skillsDir (the ones the CLI does not find itself). */
   skills: string[];
-  /** Instruction files above the lane that agy does not read (unseenByAgy). */
+  /** Instruction files above the lane that agy and Codex do not read (unseenByAgy). */
   rules?: string[];
   env: NodeJS.ProcessEnv;
   home?: string;
@@ -109,7 +134,8 @@ export function hostedPlan(o: HostedInput): HostedPlan {
   const client = path.join(o.root, "scripts", "host-client.mjs");
   const run = (...a: string[]) => [sq(node), "--disable-warning=ExperimentalWarning", sq(client), ...a].join(" ");
   const socket = hostSocket(o.stateDir, o.env, o.pid);
-  const args = withDefaults(o.cli, o.agents, resumeArgs(o.cli, o.args, o.stateDir));
+  // Codex's resume is a subcommand, so it goes in front of the configured model and effort.
+  const args = o.cli === "codex" ? resumeArgs("codex", withDefaults("codex", o.agents, o.args), o.stateDir) : withDefaults(o.cli, o.agents, resumeArgs(o.cli, o.args, o.stateDir));
   const mcp = { command: node, args: ["--disable-warning=ExperimentalWarning", client, "mcp"] };
   const json = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
   if (o.cli === "claude") {
@@ -139,6 +165,31 @@ export function hostedPlan(o: HostedInput): HostedPlan {
       links: Object.fromEntries(o.skills.map((s) => [path.join(plugin, "skills", path.basename(s)), s])),
       socket,
       promptFile,
+    };
+  }
+  if (o.cli === "codex") {
+    const dir = path.join(o.stateDir, "host", "codex");
+    // Interrupt's hook may take at most 3 s.
+    const hook = (event: string) => ({ type: "command", command: run("hook", "codex", event), timeout: event === "Interrupt" ? 3 : 120 });
+    const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreModelRequest", "PermissionRequest", "Stop", "Interrupt"];
+    const hooks = Object.fromEntries(events.map((e) => [e, [{ hooks: [hook(e)] }]]));
+    // job_status waits up to an hour: Codex's own limit per MCP call is a minute.
+    const server = { ...mcp, startup_timeout_sec: 60, tool_timeout_sec: 7200, required: true };
+    const own = ["-c", `mcp_servers.${SERVER}=${toml(server)}`, "-c", `hooks=${toml(hooks)}`, "--dangerously-bypass-hook-trust"];
+    // `resume ID` (or `resume --last`) is a subcommand: it comes first.
+    const sub = args.slice(0, codexLead(args));
+    const skills = o.skills.map((s) => `- ${path.basename(s)}: ${path.join(s, "SKILL.md")}`);
+    const above = (o.rules ?? []).map((f) => `# From ${f}\n\n${fs.readFileSync(f, "utf-8").trim()}`);
+    return {
+      cmd: o.bin,
+      args: [...sub, ...own, ...args.slice(sub.length)],
+      env: { LOOM_HOST_SOCKET: socket },
+      files: {},
+      links: {},
+      socket,
+      promptFile: path.join(dir, "prompt.md"),
+      promptKey: "developer_instructions",
+      promptPrefix: [...above, ...(skills.length ? [`# Skills of this lane\n\nRead a skill's SKILL.md when its task comes up:\n${skills.join("\n")}`] : [])].join("\n\n"),
     };
   }
   const dir = path.join(o.workspace, ".agents", "plugins", PLUGIN);
@@ -175,6 +226,18 @@ export function hostedPlan(o: HostedInput): HostedPlan {
     socket,
     promptFile: path.join(dir, "rules", "AGENTS.md"),
   };
+}
+
+/**
+ * The CLI's arguments with the lane's prompt, for a CLI that takes it as a config value (Codex: `-c
+ * developer_instructions=...`), put after its subcommand. The others read the prompt file themselves.
+ */
+export function promptArgs(p: Pick<HostedPlan, "args" | "promptKey" | "promptPrefix">, prompt: string): string[] {
+  if (!p.promptKey) return p.args;
+  const text = [p.promptPrefix, prompt.trim()].filter(Boolean).join("\n\n");
+  if (!text) return p.args;
+  const at = codexLead(p.args);
+  return [...p.args.slice(0, at), "-c", `${p.promptKey}=${toml(text)}`, ...p.args.slice(at)];
 }
 
 /** Write the plan's files and links; agy's plugin is written whole, so a skill or rule that is gone goes there too. */
@@ -231,7 +294,13 @@ export async function runHosted(p: HostedPlan, o: { root: string; workspace: str
   // ctrl+c is for the CLI, which has the terminal.
   const ignore = () => {};
   process.on("SIGINT", ignore);
-  cli = spawn(p.cmd, p.args, { cwd: o.workspace, env: { ...o.env, ...p.env }, stdio: "inherit" });
+  let prompt = "";
+  try {
+    prompt = p.promptKey ? fs.readFileSync(p.promptFile, "utf-8") : "";
+  } catch {
+    // the host wrote none
+  }
+  cli = spawn(p.cmd, promptArgs(p, prompt), { cwd: o.workspace, env: { ...o.env, ...p.env }, stdio: "inherit" });
   if (cli.pid) host!.send({ cliPid: cli.pid });
   const code = await new Promise<number>((resolve) => {
     cli!.on("exit", (c, sig) => resolve(c ?? (sig ? 1 : 0)));

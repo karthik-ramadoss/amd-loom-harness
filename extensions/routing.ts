@@ -13,6 +13,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Companion, prepareRun, resolveCompanions, saveBrief } from "../lib/companion.ts";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
 import { defaultRunner } from "../lib/exec.ts";
+import { Git } from "../lib/git.ts";
 import { sessionFile } from "../lib/host/launch.ts";
 import { post } from "../lib/inbox.ts";
 import { JobStore } from "../lib/jobs.ts";
@@ -21,6 +22,7 @@ import { pauseRun } from "../lib/pause.ts";
 import { DIRECTIONS } from "../lib/routing/adaptive.ts";
 import { type Handoff, formatHandoff, handoffErrors } from "../lib/routing/handoff.ts";
 import { type LaneSession, chargeLane, transitionText } from "../lib/routing/lanerun.ts";
+import { VERDICT_LINE, recordReview, reviewRefusal, trustedChanges } from "../lib/routing/review.ts";
 import { openRound, startRound } from "../lib/routing/rounds.ts";
 import { COVERAGE } from "../lib/routing/schema.ts";
 import { RUN_ENV, SlotRefused, slotRouting } from "../lib/routing/slots.ts";
@@ -94,6 +96,12 @@ export default function (pi: ExtensionAPI) {
     piId = ctx.sessionManager?.getSessionId?.();
     lastMs = 0;
   });
+  // A change to what trust rests on is reviewed by another model before it is measured (docs/routing.md "Review").
+  pi.on("tool_call", async (event: any) => {
+    if (!cfg || !["loom_try", "loom_submit"].includes(event.toolName)) return undefined;
+    const reason = reviewRefusal(cfg.stateDir, await trustedChanges(cfg, new Git(defaultRunner, cfg.workspace)));
+    return reason ? { block: true, reason } : undefined;
+  });
   pi.on("turn_end", () => charge());
   pi.on("session_shutdown", () => charge(true));
 
@@ -135,6 +143,7 @@ export default function (pi: ExtensionAPI) {
       if (!r) return text(`no role ${role}; roles: ${Object.keys(s.d.ctx.roles.roles).join(", ")}`, { status: "refused" });
       if (r.kind === "pane") return text(`${role} is a pane's role: ask the overseer by mail`, { status: "refused" });
       if (coverage && !(COVERAGE as readonly string[]).includes(coverage)) return text(`coverage is ${COVERAGE.join(", ")}`, { status: "refused" });
+      if (r.review && sheet.deliverable) sheet.deliverable = `${sheet.deliverable}. ${VERDICT_LINE}`;
       const bad = handoffErrors(sheet as Partial<Handoff>);
       if (bad.length) return text(`the sheet is not ready:\n- ${bad.join("\n- ")}`, { status: "refused" });
       const base: Companion = resolveCompanions(cfg)[RUNNER(!!r.review)];
@@ -153,6 +162,10 @@ export default function (pi: ExtensionAPI) {
       fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id, companion: c }));
       const job = `companion-${role.slice(0, 20)}-${prep.id.slice(0, 6)}`;
       new JobStore(path.join(cfg.stateDir, "jobs")).start({ name: job, cmd: `node --disable-warning=ExperimentalWarning "${HARNESS_ROOT}/scripts/companion-run.mjs" "${req}"`, cwd: cfg.workspace });
+      if (r.review) {
+        const files = (await trustedChanges(cfg, new Git(defaultRunner, cfg.workspace))).filter((t) => sheet.sources?.some((x: string) => x.includes(t.file)));
+        if (files.length) recordReview(cfg.stateDir, { ts: new Date().toISOString(), decision: d.id, model: d.model!, answer: prep.file, files });
+      }
       new Ledger(cfg.ledgerPath).append({ kind: "consult", label: `${role}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, verdict: "started" });
       return text(`${d.id}: ${d.role} on ${d.model} (${d.backend}, ${d.effort}${d.level ? `, escalation level ${d.level}` : ""}) is working on it in the background (job ${job}): ${d.reasons.join("; ")}. Its answer arrives as a message and is saved to ${prep.file}; do not poll.`, { job, decision: d.id, id: prep.id });
     },

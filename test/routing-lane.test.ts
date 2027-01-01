@@ -12,12 +12,15 @@ import { test } from "node:test";
 import routingExt from "../extensions/routing.ts";
 import { recordAgent } from "../lib/agents.ts";
 import { type LoomConfig, loadConfig } from "../lib/config.ts";
+import { defaultRunner } from "../lib/exec.ts";
+import { Git } from "../lib/git.ts";
 import { pending } from "../lib/inbox.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { readPause } from "../lib/pause.ts";
 import { entries, readRows } from "../lib/routing/budget.ts";
 import { newAgentRouting, paneArgs } from "../lib/routing/lane.ts";
 import { chargeLane, laneRefusal, startLane, transitionText } from "../lib/routing/lanerun.ts";
+import { type Trusted, recordReview, reviewRefusal, trustedChanges, verdictOf } from "../lib/routing/review.ts";
 import { laneState } from "../lib/routing/run.ts";
 import { type SlotIo, slotRouting } from "../lib/routing/slots.ts";
 import { readDecisionRows } from "../lib/routing/store.ts";
@@ -157,7 +160,7 @@ test("loom-pi routing on another lane: --lane by name or folder, explain in the 
 });
 
 /** The extension on a fake pi, in an environment of its own. */
-async function session(w: ReturnType<typeof world>, env: Record<string, string>, body: (h: { tool: any; tools: Record<string, any>; active: () => string[]; emit: (e: string) => Promise<void> }) => Promise<void>) {
+async function session(w: ReturnType<typeof world>, env: Record<string, string>, body: (h: { tool: any; tools: Record<string, any>; active: () => string[]; emit: (e: string) => Promise<void>; call: (tool: string) => Promise<any> }) => Promise<void>) {
   const all = { XDG_CONFIG_HOME: w.xdg, LOOM_ROUTING_DIR: w.io.budgetDir!, PATH: path.join(w.base, "bin"), LOOM_HOSTED: undefined, LOOM_ROUTING: undefined, LOOM_ROUTING_RUN: undefined, ...env };
   const saved = Object.fromEntries(Object.keys(all).map((k) => [k, process.env[k]]));
   const put = (o: Record<string, string | undefined>) => Object.entries(o).forEach(([k, v]) => (v === undefined ? delete process.env[k] : (process.env[k] = v)));
@@ -174,7 +177,8 @@ async function session(w: ReturnType<typeof world>, env: Record<string, string>,
       for (const f of on.get(e) ?? []) await f({}, ctx);
     };
     await emit("session_start");
-    await body({ tool: tools.loom_handoff, tools, active: () => active, emit });
+    const call = async (toolName: string) => (await Promise.all((on.get("tool_call") ?? []).map((f) => f({ toolName, input: {} }, ctx)))).find(Boolean) as any;
+    await body({ tool: tools.loom_handoff, tools, active: () => active, emit, call });
   } finally {
     put(saved);
   }
@@ -227,4 +231,41 @@ test("loom_handoff: a sheet that is not ready, an unknown role and an escalation
   });
   assert.ok(!fs.existsSync(path.join(w.cfg.stateDir, "jobs")), "no job");
   assert.deepEqual(w.spent(), []);
+});
+
+test("a trusted file that changed is not measured until another model admitted exactly these bytes", async () => {
+  const w = world({ preset: "balanced", review: { paths: { "tolerance-weakening": ["gates/**"] } } });
+  const git = (...a: string[]) => execFileSync("git", ["-C", w.ws, "-c", "user.name=t", "-c", "user.email=t@example.org", ...a]);
+  fs.mkdirSync(path.join(w.ws, "gates"));
+  const put = (f: string, t: string) => fs.writeFileSync(path.join(w.ws, f), t);
+  put("gates/tol.json", "1e-5");
+  put("kernel.loom", "a");
+  git("init", "-q");
+  git("add", "-A");
+  git("commit", "-qm", "start");
+  const changed = () => trustedChanges(w.cfg, new Git(defaultRunner, w.ws));
+  put("kernel.loom", "b");
+  assert.deepEqual(await changed(), [], "ordinary work is not held");
+  put("gates/tol.json", "1e-3");
+  const [t] = await changed();
+  assert.deepEqual([t.kind, t.file], ["tolerance-weakening", "gates/tol.json"]);
+  const why = async () => reviewRefusal(w.cfg.stateDir, await changed());
+  assert.match((await why())!, /gates\/tol\.json \(tolerance-weakening\): not reviewed[\s\S]*loom_handoff, role assumption-review/);
+
+  const answer = path.join(w.base, "answer.md");
+  const review = (files: Trusted[]) => recordReview(w.cfg.stateDir, { ts: "", decision: "r1", model: "opus", answer, files });
+  review([t]);
+  assert.match((await why())!, /its review by opus \(r1\) is not finished/);
+  fs.writeFileSync(answer, "It hides an error.\n\nVERDICT: object: 1e-3 passes a wrong token");
+  assert.match((await why())!, /opus objects/);
+  fs.writeFileSync(answer, "The bound allows it.\n**VERDICT: admit**");
+  assert.equal(await why(), undefined);
+  put("gates/tol.json", "1e-2");
+  assert.match((await why())!, /changed since its review/);
+  // The extension holds the trial, and only the trial.
+  await session(w, { PATH: `${path.join(w.base, "bin")}:${process.env.PATH}` }, async (h) => {
+    assert.match((await h.call("loom_try")).reason, /need an independent review first/);
+    assert.equal(await h.call("loom_profile"), undefined);
+  });
+  assert.equal(verdictOf("no line"), undefined);
 });

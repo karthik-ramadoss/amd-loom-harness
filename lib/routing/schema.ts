@@ -26,7 +26,7 @@ export type Coverage = (typeof COVERAGE)[number];
 export const REVIEW_KINDS = ["verification-assumptions", "correctness-meaning", "trusted-boundary", "acceptance-criteria", "tolerance-weakening", "hardware-model", "inconclusive-to-rejection"] as const;
 export type ReviewKind = (typeof REVIEW_KINDS)[number];
 
-/** Where an escalation trigger's evidence comes from (lib/routing/escalation.ts). */
+/** Where an escalation trigger's evidence comes from (lib/routing/signals.ts, a review, the operator). */
 export const SIGNALS = ["streak", "family-rejects", "bound-contradiction", "composition-regression", "review", "request"] as const;
 
 /**
@@ -233,7 +233,7 @@ export const AdaptiveSchema = Type.Object(
       {
         minAssignmentsBeforeReturn: Type.Integer({ minimum: 0, description: "Hysteresis: runs finished in a state before going back up to the costlier one it came from. Going down is never held." }),
         maxTransitionsPerDay: Type.Integer({ minimum: 1, description: "Moves to a costlier state per scope and day." }),
-        maxSameTrigger: Type.Integer({ minimum: 1, description: "Escalations for one rule and cause before it counts as a circle and the scope is blocked." }),
+        maxSameTrigger: Type.Integer({ minimum: 1, description: "Escalations for one rule and cause before it counts as a circle and the scope pauses." }),
         maxSpecialistAssignments: Type.Integer({ minimum: 1, description: "Assignments a stronger model gets per escalation before the work is handed back." }),
         maxDiscoverRounds: Type.Integer({ minimum: 1, description: "DISCOVER rounds since the last accepted improvement before the scope pauses; each after the first needs new evidence or asks another question." }),
         saturationAttempts: Type.Integer({ minimum: 1, description: "Distinct approaches without an accepted one before the search is reassessed (INVESTIGATE). Never a reason to stop." }),
@@ -312,7 +312,7 @@ export const ProjectRoutingSchema = Type.Object(
     models: Type.Optional(Type.Record(Type.String(), Type.Any())),
     budgets: Type.Optional(BudgetsSchema),
     slots: Type.Optional(Type.Record(Type.String(), Slug)),
-    review: Type.Optional(Type.Object({ paths: Type.Optional(Type.Record(Type.String(), Type.Array(Type.String()))) }, { additionalProperties: false })),
+    review: Type.Optional(Type.Object({ paths: Type.Optional(Type.Partial(Type.Object(Object.fromEntries(REVIEW_KINDS.map((k) => [k, Type.Array(Type.String())])) as Record<ReviewKind, any>, { additionalProperties: false }))) }, { additionalProperties: false, description: "Files whose change needs an independent review before it is measured or submitted, as globs by kind." })),
   },
   { additionalProperties: false },
 );

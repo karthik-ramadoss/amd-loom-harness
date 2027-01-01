@@ -1079,7 +1079,7 @@
                 "maxSameTrigger": {
                   "type": "integer",
                   "minimum": 1,
-                  "description": "Escalations for one rule and cause before it counts as a circle and the scope is blocked."
+                  "description": "Escalations for one rule and cause before it counts as a circle and the scope pauses."
                 },
                 "maxSpecialistAssignments": {
                   "type": "integer",
@@ -3845,8 +3845,44 @@
           "properties": {
             "paths": {
               "type": "object",
-              "patternProperties": {
-                "^.*$": {
+              "properties": {
+                "verification-assumptions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "correctness-meaning": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "trusted-boundary": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "acceptance-criteria": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "tolerance-weakening": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "hardware-model": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "inconclusive-to-rejection": {
                   "type": "array",
                   "items": {
                     "type": "string"
@@ -3855,7 +3891,8 @@
               }
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "description": "Files whose change needs an independent review before it is measured or submitted, as globs by kind."
         }
       },
       "additionalProperties": false

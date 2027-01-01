@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 import { laneArgs, laneCfg, laneConflicts, laneSettings } from "../lib/laneisolation.ts";
 import { readConfigRaw } from "../lib/config.ts";
 import { AGENT_CLIS } from "../lib/host/agentscfg.ts";
+import { laneRouting, routedAgents, routedPiArgs } from "../lib/routing/lane.ts";
+import { parseRoleModel } from "../lib/routing/resolve.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -194,9 +196,24 @@ usage:
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
   loom-pi wait-ready URL [--pid PID] [--timeout S] [--log FILE]   wait for loom-serve (0 ready, 3 failed, 4 gone, 5 timeout)
+  loom-pi presets list | show NAME | validate [NAME...] | schema [--write]
+                              execution presets (docs/routing.md): which model, on which CLI, at which effort, does each
+                              role; validate checks every preset against the registry and roles, and says what cannot
+                              run on this machine; schema prints config/routing.schema.json (--write: rewrite it)
+  loom-pi routing explain --role ROLE | --slot SLOT [--coverage A|B|C] [--level N] [--json] | routing roles
+                              one route and every decision behind it (preset, workspace and command-line layers,
+                              coverage, escalation level, fallbacks, the command); roles lists the roles and slots
 
 options:
   --cli pi|claude|agy|codex   the agent CLI this lane runs on (default agents.cli in loom-distro.json, else pi)
+  --preset NAME               route this lane by an execution preset (docs/routing.md; default routing.preset in
+                              loom-distro.json; none: not routed); the lane's role decides its CLI, model and effort
+  --role ROLE                 this lane's role (default routing.role); with --role overseer, pane new starts a plain
+                              pane on the overseer's route
+  --role-model ROLE=MODEL[:EFFORT][@CLI]
+                              override one role's route for this run and the lane's own companions (repeatable), e.g.
+                              --role-model overseer=astra or --role-model kernel-implementation=neon@agy
+  --coverage A|B|C            how much of this lane's work machine checks constrain (A fully, B partly, C open-ended)
   --agent remote|local        where the agent model runs (local shares GPU memory with the model under test)
   --companion NAME=KIND:MODEL[:EFFORT]
                               define or change a companion for this run (repeatable; KIND claude, pi, agy or codex), e.g.
@@ -213,7 +230,7 @@ Everything after -- goes to the agent's CLI unchanged, e.g.  loom-pi -- --model 
 
 /** Parse launcher arguments. Anything after `--` belongs to pi. */
 export function parseArgs(argv) {
-  const out = { cmd: "run", dir: undefined, companions: {}, agent: undefined, cli: undefined, budget: undefined, targets: undefined, excludeTools: undefined, noAgentsAddendum: false, isolated: false, copyModels: false, dryRun: false, git: false, help: false, rest: [], piArgs: [] };
+  const out = { cmd: "run", dir: undefined, companions: {}, agent: undefined, cli: undefined, budget: undefined, targets: undefined, excludeTools: undefined, noAgentsAddendum: false, isolated: false, copyModels: false, dryRun: false, git: false, help: false, rest: [], piArgs: [], routing: undefined };
   const args = [...argv];
   const dd = args.indexOf("--");
   if (dd >= 0) {
@@ -221,7 +238,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -232,7 +249,15 @@ export function parseArgs(argv) {
       if (v === undefined) throw new Error(`${a} needs a value`);
       return v;
     };
-    if (a === "--agent") out.agent = val();
+    // Routing (docs/routing.md), for a lane, pane new and the routing commands alike.
+    const routing = () => (out.routing ??= {});
+    if (a === "--preset") routing().preset = val();
+    else if (a === "--role") routing().role = val();
+    else if (a === "--coverage") {
+      routing().coverage = val();
+      if (!["A", "B", "C"].includes(out.routing.coverage)) throw new Error("--coverage is A, B or C");
+    } else if (a === "--role-model") routing().roles = { ...(out.routing.roles ?? {}), ...parseRoleModel(val()) };
+    else if (a === "--agent") out.agent = val();
     else if (a === "--cli") out.cli = val();
     else if (a === "--companion") Object.assign(out.companions, parseCompanion(val()));
     else if (a === "--budget") out.budget = val();
@@ -329,15 +354,21 @@ export function plan(opts, env, cwd, { exists = fs.existsSync, home = os.homedir
       if (/extends/.test(e.message)) throw e;
     }
   }
-  const cli = opts.cli ?? rawCfg?.agents?.cli ?? "pi";
-  const pi = cli === "pi" ? resolvePi(env, exists, home) : resolveCli(cli, env, exists, rawCfg?.agents?.[cli]?.bin);
-  if (!pi) throw new Error(cli === "pi" ? "pi was not found on PATH (set LOOM_PI_BIN, or install pi)" : `${rawCfg?.agents?.[cli]?.bin ?? cli} was not found on PATH (set LOOM_${cli.toUpperCase()}_BIN, or install it)`);
+  // A routed lane (a preset, and its role): the route decides its CLI, model and effort (lib/routing/lane.ts).
+  const routed = laneRouting({ root: ROOT, rawCfg, flags: opts.routing, cli: opts.cli, env, home, exists, read });
+  const route = routed?.route;
+  if (route) notes.push(`routed: ${route.role} -> ${route.model}@${route.backend} (${route.cliModel}, ${route.effort}), preset ${route.preset} v${route.presetVersion}, configuration ${route.configHash}${route.fallback ? `; FALLBACK ${route.fallback.from} -> ${route.fallback.to}: ${route.fallback.reason}` : ""}`);
+  else if (opts.routing?.preset || rawCfg?.routing?.preset) notes.push("a preset is selected, but this lane has no role (--role, or routing.role): not routed");
+  const cli = route ? route.backend : (opts.cli ?? rawCfg?.agents?.cli ?? "pi");
+  const bin = route ? route.bin : rawCfg?.agents?.[cli]?.bin;
+  const pi = cli === "pi" ? resolvePi(env, exists, home) : resolveCli(cli, env, exists, bin);
+  if (!pi) throw new Error(cli === "pi" ? "pi was not found on PATH (set LOOM_PI_BIN, or install pi)" : `${bin ?? cli} was not found on PATH (set LOOM_${cli.toUpperCase()}_BIN, or install it)`);
   if (rawCfg?.prompt?.appendAgentsLoom === false) appendAgentsLoom = false;
   // lane.globalExtensions "none": -ne, then only the harness and the allowed paths (lib/laneisolation.ts).
   const args = [...laneArgs(laneCfg(rawCfg.lane), workspace, home), "-e", ROOT, ...(appendAgentsLoom ? ["--append-system-prompt", path.join(ROOT, "config", "AGENTS.loom.md")] : [])];
   const skills = path.join(ROOT, "skills");
   if (exists(skills)) args.push("--skill", skills);
-  const runEnv = { LOOM_DISTRO_ROOT: ROOT };
+  const runEnv = { LOOM_DISTRO_ROOT: ROOT, ...(routed ? routed.env : {}) };
   if (opts.excludeTools) runEnv.LOOM_EXCLUDE_TOOLS = opts.excludeTools;
   if (opts.agent) runEnv.LOOM_DISTRO_AGENT = opts.agent;
   if (Object.keys(opts.companions ?? {}).length) runEnv.LOOM_DISTRO_COMPANIONS = JSON.stringify(opts.companions);
@@ -363,7 +394,8 @@ export function plan(opts, env, cwd, { exists = fs.existsSync, home = os.homedir
   if (opts.budget) state.budgetMin = parseBudget(opts.budget);
   if (opts.targets) state.targets = parseTargets(opts.targets);
   // Another CLI gets the harness from its agent host: its arguments are lib/host/launch.ts's (hostedPlan).
-  return { cli, cmd: pi, args: cli === "pi" ? [...args, ...opts.piArgs] : opts.piArgs, env: runEnv, cwd: workspace, state, notes, isolatedDir: runEnv.PI_CODING_AGENT_DIR };
+  const piOwn = cli === "pi" && route ? routedPiArgs(route, opts.piArgs) : [];
+  return { cli, cmd: pi, args: cli === "pi" ? [...args, ...piOwn, ...opts.piArgs] : opts.piArgs, env: runEnv, cwd: workspace, state, notes, isolatedDir: runEnv.PI_CODING_AGENT_DIR, ...(route ? { route } : {}) };
 }
 
 /** The settings a distro-owned pi config directory starts with. Existing keys are kept. */
@@ -1099,7 +1131,7 @@ async function hostedFor(p) {
   // agy and Codex read AGENTS.md no higher than the lane's repository.
   const above = p.cli === "agy" || p.cli === "codex" ? unseenByAgy(p.cwd, cfg.skillsDir) : undefined;
   return hostedPlan({
-    cli: p.cli, bin: p.cmd, root: ROOT, workspace: p.cwd, stateDir: cfg.stateDir, agents: cfg.agents, args: p.args, env: { ...process.env, ...p.env }, agySettings,
+    cli: p.cli, bin: p.cmd, root: ROOT, workspace: p.cwd, stateDir: cfg.stateDir, agents: p.route ? routedAgents(cfg.agents, p.route) : cfg.agents, args: p.args, env: { ...process.env, ...p.env }, agySettings,
     // Claude Code does not look in .agents/skills; agy does, but not above the lane's repository.
     skills: [...sub(path.join(ROOT, "skills")), ...(!above || above.skills ? sub(cfg.skillsDir) : [])],
     rules: above?.rules,
@@ -1477,6 +1509,19 @@ export async function main(argv) {
       return void console.log(`recorded ${id}: publishing ${commit} with recipe ${recipe} is approved; run the release again (loom-pi submit release ${recipe} --commit ${commit})`);
     }
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
+  }
+  if (opts.cmd === "presets" || opts.cmd === "routing") {
+    // Execution presets and routes (lib/routing/, docs/routing.md): read-only, nothing is started.
+    const { presetsCmd, routingCmd } = await import("../lib/routing/cli.ts");
+    const cfgFile = path.join(findWorkspace(cwd), "loom-distro.json");
+    const rawCfg = fs.existsSync(cfgFile) ? readConfigRaw(cfgFile) : undefined;
+    const io = { root: ROOT, rawCfg, flags: opts.routing, out: (s) => console.log(s) };
+    if (opts.cmd === "presets") process.exitCode = presetsCmd(opts.rest, io);
+    else {
+      const o = options(opts.rest, ["--slot", "--level"], ["--json"]);
+      process.exitCode = routingCmd(o._, { ...io, json: !!o["--json"], slot: o["--slot"]?.[0], ...(o["--level"] ? { level: Number(o["--level"][0]) } : {}) });
+    }
+    return;
   }
   if (opts.cmd === "thread" || opts.cmd === "forecasts" || opts.cmd === "decisions") {
     const o = options(opts.rest, ["--dirs", "--by", "--limit", "--sort", "--since", "--until"], ["--gaps", "--json"]);

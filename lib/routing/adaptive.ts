@@ -212,7 +212,7 @@ export const isDiscrepancy = (e: Evidence, sigmas: number): boolean => e.kind ==
 /** The rule that the evidence since the state was entered meets, if any (docs/routing.md lists them by state). */
 function fired(s: Scope, c: ControllerCfg): Fired | undefined {
   const last = (...kinds: EvidenceKind[]) => s.open.findLast((e) => kinds.includes(e.kind));
-  const on = (e: Evidence | undefined, to: AdaptiveState, rule: string, reason: string): Fired | undefined => (e ? { to, rule, reason: e.text ? `${reason}: ${e.text}` : reason, evidence: [e.id], cause: e.cause } : undefined);
+  const on = (e: Evidence | undefined, to: AdaptiveState, rule: string, reason: string): Fired | undefined => (e ? { to, rule, reason: e.text && !reason.includes(e.text) ? `${reason}: ${e.text}` : reason, evidence: [e.id], cause: e.cause } : undefined);
 
   const opt = last("optimal");
   if (opt) return on(opt, "optimal", "proven-optimal", "proven optimal in its scope");

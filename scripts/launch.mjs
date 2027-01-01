@@ -14,8 +14,8 @@ import { fileURLToPath } from "node:url";
 import { laneArgs, laneCfg, laneConflicts, laneSettings } from "../lib/laneisolation.ts";
 import { readConfigRaw } from "../lib/config.ts";
 import { AGENT_CLIS } from "../lib/host/agentscfg.ts";
-import { laneRouting, routedAgents, routedPiArgs } from "../lib/routing/lane.ts";
-import { parseRoleModel } from "../lib/routing/resolve.ts";
+import { workspaceTag } from "../lib/lockroot.ts";
+import { laneRouting, routedAgents, routedPiArgs, routingFlag } from "../lib/routing/lane.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -203,6 +203,12 @@ usage:
   loom-pi routing explain --role ROLE | --slot SLOT [--coverage A|B|C] [--level N] [--json] | routing roles
                               one route and every decision behind it (preset, workspace and command-line layers,
                               coverage, escalation level, fallbacks, the command); roles lists the roles and slots
+  loom-pi routing status | review | next | history | show ID | simulate [--sim-preference P] [--sim-preset NAME] | decide ...
+                              this lane's adaptive state, what keeps it from being faster, what was decided and why, and
+                              a replay of recorded decisions under another configuration (no model, no GPU);
+                              \`loom-pi routing help\` lists the commands that add evidence, bounds and opportunities
+  loom-pi stats --group-by model|role|preset|state|lane|backend | --economics [--dirs DIR,...] [--json]
+                              routed runs, their outcomes and costs; without these options: one pi session, as before
 
 options:
   --cli pi|claude|agy|codex   the agent CLI this lane runs on (default agents.cli in loom-distro.json, else pi)
@@ -213,6 +219,15 @@ options:
   --role-model ROLE=MODEL[:EFFORT][@CLI]
                               override one role's route for this run and the lane's own companions (repeatable), e.g.
                               --role-model overseer=astra or --role-model kernel-implementation=neon@agy
+  --preference economy|balanced|performance
+                              an adaptive preset's economic preference (docs/routing.md)
+  --api-budget-usd N, --gpu-budget-minutes N, --wall-budget-minutes N, --max-experiments N, --deadline 8h|TIME
+                              limits for this campaign: they only narrow what is set already; a spent one pauses the
+                              work where it is
+  --checkpoint TEXT, --target-improvement 5%
+                              a point on the way ("+5% decode_tps", "ttft_ms<=300", "beat NAME"): recorded when reached;
+                              no target ends the work
+  --campaign NAME             the lanes that share those limits
   --coverage A|B|C            how much of this lane's work machine checks constrain (A fully, B partly, C open-ended)
   --agent remote|local        where the agent model runs (local shares GPU memory with the model under test)
   --companion NAME=KIND:MODEL[:EFFORT]
@@ -250,13 +265,8 @@ export function parseArgs(argv) {
       return v;
     };
     // Routing (docs/routing.md), for a lane, pane new and the routing commands alike.
-    const routing = () => (out.routing ??= {});
-    if (a === "--preset") routing().preset = val();
-    else if (a === "--role") routing().role = val();
-    else if (a === "--coverage") {
-      routing().coverage = val();
-      if (!["A", "B", "C"].includes(out.routing.coverage)) throw new Error("--coverage is A, B or C");
-    } else if (a === "--role-model") routing().roles = { ...(out.routing.roles ?? {}), ...parseRoleModel(val()) };
+    const routing = out.routing ?? {};
+    if (routingFlag(a, val, routing)) out.routing = routing;
     else if (a === "--agent") out.agent = val();
     else if (a === "--cli") out.cli = val();
     else if (a === "--companion") Object.assign(out.companions, parseCompanion(val()));
@@ -355,7 +365,7 @@ export function plan(opts, env, cwd, { exists = fs.existsSync, home = os.homedir
     }
   }
   // A routed lane (a preset, and its role): the route decides its CLI, model and effort (lib/routing/lane.ts).
-  const routed = laneRouting({ root: ROOT, rawCfg, flags: opts.routing, cli: opts.cli, env, home, exists, read });
+  const routed = laneRouting({ root: ROOT, rawCfg, flags: opts.routing, cli: opts.cli, stateDir: path.join(workspace, ".loom-distro"), lane: workspaceTag(workspace), env, home, exists, read });
   const route = routed?.route;
   if (route) notes.push(`routed: ${route.role} -> ${route.model}@${route.backend} (${route.cliModel}, ${route.effort}), preset ${route.preset} v${route.presetVersion}, configuration ${route.configHash}${route.fallback ? `; FALLBACK ${route.fallback.from} -> ${route.fallback.to}: ${route.fallback.reason}` : ""}`);
   else if (opts.routing?.preset || rawCfg?.routing?.preset) notes.push("a preset is selected, but this lane has no role (--role, or routing.role): not routed");
@@ -523,6 +533,23 @@ async function doScout(opts, cwd) {
   console.log(`${r.sources} sources, ${r.added.length} leads added, ${r.dropped.length} dropped${r.errors.length ? `, ${r.errors.length} errors:` : ""}`);
   for (const e of r.errors) console.log(`  ${e}`);
   process.exitCode = r.errors.length && !r.added.length ? 1 : 0;
+}
+
+/** What the routing commands work on: this lane's routing, state directory, prices and trace (docs/routing.md). */
+async function routingIo(cwd, rawCfg, flags) {
+  const lib = await loadLib();
+  const cfg = lib.loadConfig(findWorkspace(cwd));
+  const { runtimeRouting } = await import("../lib/routing/lane.ts");
+  const { routingContext } = await import("../lib/routing/resolve.ts");
+  const at = (over = {}) => {
+    const ctx = routingContext({ root: ROOT, project: rawCfg?.routing, runtime: { ...runtimeRouting(flags, process.env), ...over } });
+    if (!ctx) throw new Error("no preset selected: pass --preset NAME or set routing.preset in loom-distro.json");
+    return ctx;
+  };
+  // A model's own shell has LOOM_DISTRO_ROOT from the launcher: what it says needs refs, and it cannot pause the lane.
+  const by = process.env.LOOM_DISTRO_ROOT ? "agent" : "user";
+  const { Trace } = await import("../lib/trace.ts");
+  return { ctx: at(), stateDir: cfg.stateDir, lane: workspaceTag(cfg.workspace), project: path.basename(path.dirname(cfg.workspace)), trace: new Trace(cfg.traceDir, { session: "routing" }), by, out: (s) => console.log(s), other: (o) => at(Object.fromEntries(Object.entries(o).filter(([, v]) => v))) };
 }
 
 /** Pull `--flag VALUE` and bare `--flag` options out of the rest arguments. */
@@ -1517,9 +1544,15 @@ export async function main(argv) {
     const rawCfg = fs.existsSync(cfgFile) ? readConfigRaw(cfgFile) : undefined;
     const io = { root: ROOT, rawCfg, flags: opts.routing, out: (s) => console.log(s) };
     if (opts.cmd === "presets") process.exitCode = presetsCmd(opts.rest, io);
-    else {
+    else if (["explain", "roles", undefined].includes(opts.rest[0]) ) {
       const o = options(opts.rest, ["--slot", "--level"], ["--json"]);
       process.exitCode = routingCmd(o._, { ...io, json: !!o["--json"], slot: o["--slot"]?.[0], ...(o["--level"] ? { level: Number(o["--level"][0]) } : {}) });
+    } else {
+      const C = await import("../lib/routing/commands.ts");
+      const [sub, ...rest] = opts.rest;
+      if (sub === "demo") return void (await import("../lib/routing/demo.ts")).playDemos(rest, (s) => console.log(s));
+      if (!C.COMMANDS.includes(sub)) return void console.log(C.USAGE);
+      process.exitCode = C.routingCommand(sub, options(rest, C.VALUED, C.BARE), await routingIo(cwd, rawCfg, opts.routing));
     }
     return;
   }
@@ -1973,6 +2006,14 @@ export async function main(argv) {
     if (opts.cmd === "trace") {
       const r = spawnSync("python3", ["-I", path.join(ROOT, "tools", "trace.py"), "--dir", cfg.traceDir, ...opts.rest], { stdio: "inherit" });
       process.exitCode = r.status ?? 1;
+    } else if (opts.rest.some((a) => a === "--group-by" || a === "--economics")) {
+      // Routed runs (lib/routing/commands.ts); without these options, one pi session as before.
+      const o = options(opts.rest, ["--group-by", "--dirs"], ["--economics", "--json"]);
+      const C = await import("../lib/routing/commands.ts");
+      const cfgFile = path.join(cfg.workspace, "loom-distro.json");
+      const io = await routingIo(cwd, fs.existsSync(cfgFile) ? readConfigRaw(cfgFile) : undefined, opts.routing);
+      const dirs = o["--dirs"]?.flatMap((v) => v.split(",")).filter(Boolean).map((d) => path.join(path.resolve(cwd, d), ".loom-distro"));
+      process.exitCode = C.statsCommand({ by: o["--group-by"]?.[0], economics: !!o["--economics"], json: !!o["--json"] }, { ...io, ...(dirs ? { stateDirs: dirs } : {}) });
     } else {
       const session = opts.rest[0] ?? latestSession(cwd);
       if (!session) throw new Error("no session file found; pass one");

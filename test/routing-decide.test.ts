@@ -223,7 +223,7 @@ test("shadow learning is written down and changes nothing; empirical follows it,
   const l = lane();
   l.exploit();
   both.forEach((o, i) => {
-    appendRow(l.d.stateDir, { type: "decision", id: `p${i}`, ts: "2027-01-01T09:00:00.000Z", lane: "lane", scope: "lane", action: "run", reasons: [], role: o.role, task: "", taskKey: `k${i}`, model: o.model, coverage: o.coverage, state: o.state, alternatives: [], remaining: [], config: "x" });
+    appendRow(l.d.stateDir, { type: "decision", id: `p${i}`, ts: "2027-01-01T09:00:00.000Z", lane: "lane", scope: "lane", action: "run", reasons: [], role: o.role, task: "", taskKey: `k${i}`, model: o.model, coverage: o.coverage, state: o.state, alternatives: [], remaining: [], config: "x", request: { id: `p${i}`, ts: "2027-01-01T09:00:00.000Z", lane: "lane", task: "" } });
     appendRow(l.d.stateDir, { type: "outcome", id: `p${i}`, ts: "2027-01-01T09:00:00.000Z", result: o.useful ? "useful" : "not-useful", usd: o.usd });
   });
   const d = l.ask({ role: "profiling" });

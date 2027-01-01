@@ -6,8 +6,9 @@
 
 import * as path from "node:path";
 import type { AgentsCfg } from "../host/agentscfg.ts";
-import { type Probe, type Route, type RoutingContext, type RuntimeRouting, resolveRoute, routingContext, runtimeFromEnv } from "./resolve.ts";
-import type { Backend, Coverage } from "./schema.ts";
+import { scopeKey } from "./adaptive.ts";
+import { type Probe, type Route, type RoutingContext, type RuntimeRouting, inState, parseRoleModel, resolveRoute, routingContext, runtimeFromEnv } from "./resolve.ts";
+import { type Backend, type BudgetKey, type Coverage, POLICY_STATES, PREFERENCES, type PolicyState, type Preference } from "./schema.ts";
 
 /** A probe from injected file access, for the launcher's pure plan (scripts/launch.mjs plan). */
 export function probeFrom(o: { env: NodeJS.ProcessEnv; home: string; exists: (f: string) => boolean; read: (f: string) => string }): Probe {
@@ -35,6 +36,12 @@ export function runtimeRouting(flags: RuntimeRouting | undefined, env: NodeJS.Pr
     ...(f.preset ? { preset: f.preset } : {}),
     ...(f.role ? { role: f.role } : {}),
     ...(f.coverage ? { coverage: f.coverage } : {}),
+    ...(f.preference ? { preference: f.preference } : {}),
+    ...(f.campaign ? { campaign: f.campaign } : {}),
+    ...(f.deadline ? { deadline: f.deadline } : {}),
+    ...(f.checkpoints ? { checkpoints: f.checkpoints } : {}),
+    // A child's own budget narrows what it inherits key by key; it never replaces it with a larger one.
+    ...(f.budgets || inherited.budgets ? { budgets: narrower(inherited.budgets, f.budgets) } : {}),
     roles: { ...(inherited.roles ?? {}), ...(f.roles ?? {}) },
   };
 }
@@ -51,17 +58,29 @@ export interface LaneRouting {
  * The route of a lane (its role: --role, else routing.role) or of a plain pane (role overseer). `cli`: an explicit
  * --cli, taken as the role's CLI. Undefined when no preset is selected, or a lane has no role.
  */
-export function laneRouting(o: { root: string; rawCfg: any; flags?: RuntimeRouting; cli?: Backend; pane?: boolean; env: NodeJS.ProcessEnv; home: string; exists: (f: string) => boolean; read: (f: string) => string; list?: (d: string) => string[] }): LaneRouting | undefined {
+export function laneRouting(o: { root: string; rawCfg: any; flags?: RuntimeRouting; cli?: Backend; pane?: boolean; stateDir?: string; lane?: string; env: NodeJS.ProcessEnv; home: string; exists: (f: string) => boolean; read: (f: string) => string; list?: (d: string) => string[] }): LaneRouting | undefined {
   const runtime = runtimeRouting(o.flags, o.env);
   const project = o.rawCfg?.routing ?? {};
   const role = runtime.role ?? project.role;
   const ctx = routingContext({ root: o.root, project, runtime, env: o.env, home: o.home, read: o.read, exists: o.exists, list: o.list, probe: probeFrom(o) });
   if (!ctx || !role) return undefined;
   if (o.pane && ctx.roles.roles[role]?.kind !== "pane") throw new Error(`--role ${role} is not a pane's role: a plain pane plays ${Object.entries(ctx.roles.roles).filter(([, r]) => r.kind === "pane").map(([k]) => k).join(", ")}; start a lane for ${role}`);
+  // Under an adaptive preset a lane starts in the state it is in (triage when it has none).
+  if (ctx.adaptive && !o.pane && o.stateDir) runtime.state = laneStateOf(o, o.lane ?? path.basename(path.dirname(o.stateDir)));
   if (o.cli) runtime.roles = { ...runtime.roles, [role]: { ...(runtime.roles?.[role] ?? {}), backend: o.cli } };
-  const c2 = o.cli ? { ...ctx, runtime } : ctx;
+  const c2 = { ...(runtime.state ? inState(ctx, runtime.state) : ctx), runtime };
   const route = resolveRoute(c2, { role, slot: o.pane ? "pane:overseer" : "lane" });
   return { ctx: c2, route, runtime: { ...runtime, role }, env: { LOOM_ROUTING: JSON.stringify({ ...runtime, role }) } };
+}
+
+/** The state of a lane from its file, when it is one that runs something. */
+function laneStateOf(o: { stateDir?: string; read: (f: string) => string }, lane: string): PolicyState | undefined {
+  try {
+    const s = JSON.parse(o.read(path.join(o.stateDir!, "routing", "scopes", `${encodeURIComponent(scopeKey(lane))}.json`))).state;
+    return (POLICY_STATES as readonly string[]).includes(s) ? s : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** A hosted lane's CLI settings from its route; the workspace's own arguments for that CLI (permissions) are kept. */
@@ -85,10 +104,38 @@ export function paneArgs(r: Route): string[] {
   throw new Error(`a plain pane runs on claude, agy or codex, not ${r.backend}`);
 }
 
-/** The launcher's routing flags for a child lane (`pane new` passes them on, relaunch keeps them). */
-export function routingFlags(f: RuntimeRouting | undefined): string[] {
-  if (!f) return [];
-  return [...(f.preset ? ["--preset", f.preset] : []), ...(f.role ? ["--role", f.role] : []), ...(f.coverage ? ["--coverage", f.coverage] : []), ...Object.entries(f.roles ?? {}).flatMap(([role, r]) => (r.model ? ["--role-model", `${role}=${r.model}${r.effort ? `:${r.effort}` : ""}${r.backend ? `@${r.backend}` : ""}`] : []))];
+const BUDGET_FLAGS: Record<string, BudgetKey> = { "--api-budget-usd": "usd", "--gpu-budget-minutes": "gpuMinutes", "--wall-budget-minutes": "wallMinutes", "--max-experiments": "experiments" };
+
+/** One routing flag of the launcher into `r`; false when it is not one. */
+export function routingFlag(a: string, val: () => string, r: RuntimeRouting): boolean {
+  if (a === "--preset") r.preset = val();
+  else if (a === "--role") r.role = val();
+  else if (a === "--preference") {
+    r.preference = val() as Preference;
+    if (!(PREFERENCES as readonly string[]).includes(r.preference)) throw new Error(`--preference is ${PREFERENCES.join(", ")}`);
+  } else if (a === "--coverage") {
+    r.coverage = val() as Coverage;
+    if (!["A", "B", "C"].includes(r.coverage)) throw new Error("--coverage is A, B or C");
+  } else if (a === "--role-model") r.roles = { ...(r.roles ?? {}), ...parseRoleModel(val()) };
+  else if (a === "--campaign") r.campaign = val();
+  else if (a === "--deadline") r.deadline = val();
+  else if (a === "--checkpoint") r.checkpoints = [...(r.checkpoints ?? []), val()];
+  else if (a === "--target-improvement") {
+    // A point on the way like any other: the work goes on past it.
+    const v = val();
+    if (!/^\+?\d+(\.\d+)?%$/.test(v)) throw new Error(`--target-improvement is a percentage such as 5%, not ${v}`);
+    r.checkpoints = [...(r.checkpoints ?? []), `+${v.replace(/^\+/, "")}`];
+  } else if (a in BUDGET_FLAGS) {
+    const v = Number(val());
+    if (!(v >= 0)) throw new Error(`${a} needs a number`);
+    r.budgets = { ...(r.budgets ?? {}), campaign: { ...(r.budgets?.campaign ?? {}), [BUDGET_FLAGS[a]]: v } };
+  } else return false;
+  return true;
 }
 
-export const isCoverageArg = (v: string): v is Coverage => v === "A" || v === "B" || v === "C";
+/** The narrower of two budgets at every level and key. */
+export function narrower(a: RuntimeRouting["budgets"], b: RuntimeRouting["budgets"]): NonNullable<RuntimeRouting["budgets"]> {
+  const out: Record<string, Record<string, number>> = {};
+  for (const x of [a ?? {}, b ?? {}]) for (const [level, l] of Object.entries(x)) for (const [k, v] of Object.entries(l ?? {})) if (typeof v === "number") (out[level] ??= {})[k] = Math.min(out[level]?.[k] ?? Infinity, v);
+  return out;
+}

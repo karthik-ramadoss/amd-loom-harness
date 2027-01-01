@@ -87,6 +87,8 @@ export interface Decision {
   refusals?: Refusal[];
   config: string;
   route?: Route;
+  /** What was asked, so that a replay can ask it again. */
+  request: Request;
 }
 
 export interface DecideDeps {
@@ -156,6 +158,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     alternatives: [],
     remaining: remaining(d.entries, owner, bp.limits, new Date(q.ts)),
     config: d.ctx.hash,
+    request: q,
   };
   const done = (o: Partial<Decision>, ask?: Ask) => ({ decision: { ...base, ...o }, ...(ask ? { ask } : {}), limits: bp.limits, policy: bp.policy });
   const refuse = (...reasons: string[]) => done({ action: "refuse", reasons });
@@ -167,7 +170,13 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   if (a && s && resting(s.state)) return refuse(`${s.state}${s.rest?.reason ? ` (${s.rest.reason})` : ""} since ${s.rest?.since}: ${s.rest?.condition}`);
 
   // 2. A tool that can answer comes before any model.
-  if (a?.routing.deterministicFirst && q.kind && a.deterministic.kinds.includes(q.kind)) return done({ action: "tool", tier: 0, tool: q.kind, reasons: [`${q.kind} is answered by a harness tool: no model is needed`, ...why] }, { id: q.id, ts: q.ts, owner, amounts: { ...(q.needs ?? {}) } });
+  if (a?.routing.deterministicFirst && q.kind && a.deterministic.kinds.includes(q.kind)) {
+    const ask: Ask = { id: q.id, ts: q.ts, owner, amounts: { ...(q.needs ?? {}) } };
+    const no = check(d.entries, ask, bp.limits);
+    const out: Partial<Decision> = { tier: 0, tool: q.kind };
+    if (no.length) return done({ ...out, action: "refuse", reasons: no.map((r) => r.why), refusals: no });
+    return done({ ...out, action: "tool", reasons: [`${q.kind} is answered by a harness tool: no model is needed`, ...why] }, ask);
+  }
 
   // 3. What already failed is not paid for again, unless something material changed.
   const failed = q.approach ? s?.failed.filter((f) => f.approach === q.approach) : undefined;

@@ -160,5 +160,5 @@ export function deadlineAt(text: string | undefined, start: string): string | un
 }
 
 export const levelName = (l: Level) => `L${l} ${LEVELS[l]}`;
-export const metricText = (metric: string, ms: number) => `${fromMs(metric, ms).toPrecision(4)} ${metric}`;
+export const metricText = (metric: string, ms: number) => fromMs(metric, ms).toPrecision(4);
 export { mismatch };

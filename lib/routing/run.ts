@@ -6,9 +6,9 @@
 
 import * as fs from "node:fs";
 import type { Trace } from "../trace.ts";
-import { type ControllerCfg, type Evidence, type Scope, type StepResult, controllerCfg, resting } from "./adaptive.ts";
+import { type ControllerCfg, type Evidence, type Scope, type StepResult, controllerCfg, resting, step } from "./adaptive.ts";
 import { campaignEvidence, deadlineAt } from "./campaign.ts";
-import { type Amounts, check, entries, readRows, release, reserve, routingDir, settle } from "./budget.ts";
+import { type Amounts, type Ask, type Entry, check, entries, readRows, release, reserve, routingDir, settle } from "./budget.ts";
 import { type Decision, type Request, budgetPolicy, decide } from "./decide.ts";
 import { type Cost, type PricedModel, type Tokens, costOf, estimateRun, pricingFor } from "./economics.ts";
 import type { Observation } from "./learn.ts";
@@ -56,49 +56,77 @@ export function laneState(d: RunDeps, lane: string, family?: string, extra?: Evi
   return sync(d.stateDir, { lane, family, cfg, now, extra: [...own, ...(extra ?? [])], config: d.ctx.hash, ledgerFile: d.ledgerFile });
 }
 
+/** What a decision is made from: read from the store for a live one, rebuilt in memory for a replay. */
+export interface Memory {
+  scope?: Scope;
+  past: Decision[];
+  observations: Observation[];
+  entries: Entry[];
+}
+
+/**
+ * The decision with what the budget does to the lane: a pure function, so that `route` and a replay cannot differ.
+ * `evidence`: the pauses and resumptions it caused, already in the returned scope.
+ */
+export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => PricedModel | undefined }, m: Memory, q: Request): { decision: Decision; ask?: Ask; scope?: Scope; evidence: Evidence[] } {
+  const bp = budgetPolicy(o.ctx);
+  const cfg = controllerOf(o.ctx);
+  const evidence: Evidence[] = [];
+  let scope = m.scope;
+  // Does any model's run still fit, each with the shares it may use? A lane pauses on its budget only when none does.
+  const fits = (): string | undefined => {
+    let first: string | undefined;
+    for (const [k, x] of Object.entries(o.ctx.registry.models)) {
+      const cost = x.prefer.length ? estimateRun(k, "", x, o.prices(k), m.observations).usd : null;
+      if (cost === null) continue;
+      const no = check(m.entries, { id: q.id, ts: q.ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { usd: cost, ...(q.needs ?? {}) }, frontier: bp.frontier.includes(k), discovery: true }, bp.limits, { reserveFraction: bp.policy.reserveFraction });
+      if (!no.length) return undefined;
+      first ??= no[0].why;
+    }
+    return first;
+  };
+  const say = (kind: "paused" | "resumed", text: string): void => {
+    const e: Evidence = { id: `${kind}:${q.id}`, ts: q.ts, kind, by: "harness", cause: text, text };
+    evidence.push(e);
+    scope = step(scope!, [e], cfg!).scope;
+  };
+  const due = deadlineAt(o.ctx.runtime.deadline ?? o.ctx.project.deadline, scope?.createdAt ?? q.ts);
+  const late = due && q.ts >= due ? `the deadline ${due} has passed` : undefined;
+  // A spent budget pauses the lane with everything it knows; it goes on by itself when there is room, and only then.
+  if (scope?.state === "paused" && scope.rest?.reason === "budget" && !late && !fits()) say("resumed", "the budget has room again");
+  if (late && scope && !resting(scope.state)) say("paused", `${BUDGET_PAUSE}${late}`);
+  const { decision, ask } = decide({ ctx: o.ctx, scope, past: m.past, observations: m.observations, entries: m.entries, prices: o.prices }, q);
+  if (decision.refusals?.length && scope && !resting(scope.state)) {
+    const why = fits();
+    if (why) say("paused", `${BUDGET_PAUSE}${why}`);
+  }
+  return { decision, ask, scope, evidence };
+}
+
 /** Decide one assignment and, when it may run, hold its budget. The caller runs it and then calls `finish`. */
 export function route(d: RunDeps, req: Omit<Request, "id" | "ts"> & { id?: string }): Decision {
   const now = d.now?.() ?? new Date();
   const ts = now.toISOString();
-  const q: Request = { ...req, campaign: req.campaign ?? d.ctx.runtime.campaign ?? d.ctx.project.campaign, id: req.id ?? d.newId?.() ?? defaultId(now), ts };
+  const campaign = req.campaign ?? d.ctx.runtime.campaign ?? d.ctx.project.campaign;
+  const q: Request = { ...req, ...(campaign ? { campaign } : {}), id: req.id ?? d.newId?.() ?? defaultId(now), ts };
   const dir = d.budgetDir ?? routingDir();
   const rows = readDecisionRows(d.stateDir);
   const past = rows.flatMap((r) => (r.type === "decision" ? [r as Decision] : []));
   const observations = observationsOf(rows);
-  const price = prices(d);
   const bp = budgetPolicy(d.ctx);
-  let scope: Scope | undefined = laneState(d, q.lane, q.family)?.scope;
-
-  // Does even the cheapest run fit? A lane pauses on its budget only when nothing does.
-  const fits = (): string | undefined => {
-    const costs = Object.entries(d.ctx.registry.models).filter(([, m]) => m.prefer.length).map(([k, m]) => estimateRun(k, "", m, price(k), observations).usd).filter((x): x is number => x !== null);
-    const least: Amounts = costs.length ? { usd: Math.min(...costs) } : {};
-    const no = check(entries(readRows(dir), now), { id: q.id, ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { ...least, ...(q.needs ?? {}) }, frontier: true, discovery: true }, bp.limits);
-    return no[0]?.why;
-  };
-  const evidence = (kind: "paused" | "resumed", text: string): void => {
-    scope = laneState(d, q.lane, q.family, [{ id: `${kind}:${q.id}`, ts, kind, by: "harness", cause: text, text }])?.scope;
-  };
-  const due = deadlineAt(d.ctx.runtime.deadline ?? d.ctx.project.deadline, scope?.createdAt ?? ts);
-  const late = due && ts >= due ? `the deadline ${due} has passed` : undefined;
-  // A spent budget pauses the lane with everything it knows; it goes on by itself when there is room, and only then.
-  if (scope?.state === "paused" && scope.rest?.reason === "budget" && !late && !fits()) evidence("resumed", "the budget has room again");
-  if (late && scope && !resting(scope.state)) evidence("paused", `${BUDGET_PAUSE}${late}`);
-
-  let { decision, ask } = decide({ ctx: d.ctx, scope, past, observations, entries: entries(readRows(dir), now), prices: price }, q);
-  if (ask) {
-    // Checked again under the lock: another lane may have taken the last of it since.
-    const no = reserve(dir, ask, bp.limits, bp.policy);
-    if (no.length) decision = { ...decision, action: "refuse", reasons: [...no.map((r) => r.why), ...decision.reasons], refusals: no };
+  const scope = laneState(d, q.lane, q.family)?.scope;
+  const attempt = () => decideIn({ ctx: d.ctx, prices: prices(d) }, { scope, past, observations, entries: entries(readRows(dir), now) }, q);
+  let r = attempt();
+  // Checked again under the lock: another lane may have taken the last of the budget since, and then it decides anew.
+  if (r.ask && reserve(dir, r.ask, bp.limits, r.ask.model ? bp.policy : {}).length) {
+    r = attempt();
+    if (r.ask && reserve(dir, r.ask, bp.limits, r.ask.model ? bp.policy : {}).length) throw new Error(`${q.id}: the budget changed twice while this run was being decided; ask again`);
   }
-  if (decision.refusals?.length && scope && !resting(scope.state)) {
-    const why = fits();
-    if (why) evidence("paused", `${BUDGET_PAUSE}${why}`);
-  }
-  appendRow(d.stateDir, { type: "decision", ...decision });
-  const { route: _r, remaining: _m, alternatives: _a, ...short } = decision;
+  if (r.evidence.length) laneState(d, q.lane, q.family, r.evidence);
+  appendRow(d.stateDir, { type: "decision", ...r.decision });
+  const { route: _r, remaining: _m, alternatives: _a, request: _q, ...short } = r.decision;
   d.trace?.emit("routing", short);
-  return decision;
+  return r.decision;
 }
 
 export interface Used {

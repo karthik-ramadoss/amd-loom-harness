@@ -207,3 +207,12 @@ test("no preset, nothing routed: the launcher's plan is the same as before", () 
   files["/w/loom-distro.json"] = JSON.stringify({ piModel: "gw/strategist", routing: { preset: "none" } });
   assert.ok(!at(["--role", "records"]).route, "preset none: not routed");
 });
+
+test("the documented examples are valid and set no limits", () => {
+  for (const f of ["routing-balanced", "routing-adaptive"]) {
+    const { routing } = JSON.parse(fs.readFileSync(path.join(ROOT, "config", "examples", `${f}.json`), "utf-8"));
+    const ctx = ctxOf({ project: routing, runtime: { preset: routing.preset }, env: userDir({ overlay: MACHINE }) })!;
+    assert.ok(resolveRoute(ctx, { role: routing.role, slot: "lane" }).model, f);
+    for (const level of Object.values(routing.budgets)) assert.ok(Object.values(level as object).every((v) => v === null), "an example authorizes nothing");
+  }
+});

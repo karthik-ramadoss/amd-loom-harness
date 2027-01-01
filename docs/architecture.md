@@ -169,11 +169,11 @@ class of lever, computed from the champion's own numbers:
 | lever | bound |
 | --- | --- |
 | kernel family | its share of GPU time x its gap to the bandwidth roofline (undrafted profiles only; half the share when unknown) |
-| acceptance | tokens per verify step at the target draft acceptance vs now, at the same step time |
+| acceptance | tokens per verify step with half of what draft acceptance still lacks to 1, or at its target if that is further, at the same step time |
 | overhead | the share of a decode request's wall time the GPU is idle |
-| prefill | the gap of prefill throughput to its target |
+| prefill | its profiled kernel families together; without a prefill profile, not known |
 
-These are bounds, not forecasts. They tell research where to look and cap what a forecast may claim.
+A target that is met takes no lever off the map. These are bounds, not forecasts. They tell research where to look and cap what a forecast may claim.
 
 **Research planner** (lib/research.ts). Before each scheduled scout run (`loom-pi scout --plan`, which the
 supervisor uses), a built-in internal companion (Opus, high effort, read-only) reads the run. It sees:
@@ -673,6 +673,10 @@ host beside the CLI. `agents.cli` (default pi) and `agents.claude` / `agents.agy
   time estimates and recent events.
 
 ## Configuration
+
+Which model does what can come from one setting instead of one per part: `routing` names an execution preset for the lane
+and every model run of the harness, with budgets and a record of each decision (docs/routing.md). Without it each part
+keeps its own setting, as below.
 
 ```json
 "ranker":      { "enabled": true, "everyH": 4, "minIntervalMin": 30, "maxCandidates": 25, "explore": 0.5 },

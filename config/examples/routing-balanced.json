@@ -1,0 +1,9 @@
+{
+  "routing": {
+    "preset": "balanced",
+    "role": "kernel-implementation",
+    "roles": { "correctness-investigation": { "model": "strategist" } },
+    "budgets": { "day": { "usd": null }, "lane": { "usd": null, "gpuMinutes": null } },
+    "review": { "paths": { "tolerance-weakening": ["gates/tolerances.json"], "acceptance-criteria": ["gates/*.py"] } }
+  }
+}

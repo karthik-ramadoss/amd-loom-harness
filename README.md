@@ -31,8 +31,9 @@ What keeps the fleet working without a person:
   a long tool call or a dialog, and not otherwise. A lane repeating the same failing step is told so.
 - **Dead ends stay closed while their reason holds.** A change that measured worse becomes a closed door that its kernel
   family is reminded of, and may be tried again on a new champion or SDK. Kernels near the hardware's limit get a
-  warning before a build, and changes that worked become recipes other
-  projects see.
+  warning before a build, and changes that worked become recipes other projects see.
+- **The right model for each part.** With an execution preset, each kind of work runs on the model it needs, stronger
+  ones only where the evidence says they pay, within budgets that pause the work instead of losing it.
 - **GPUs stay busy and fair.** One lock per GPU, a cap on each lane's queued runs, short runs ahead of long sweeps,
   and a quick reject-only speed check before the full correctness checks.
 - **The fleet survives trouble.** Lanes load only the harness's own extensions and answer known foreign dialogs
@@ -78,6 +79,7 @@ Each workspace has a `loom-distro.json`; start from `config/loom-distro.example.
 - `piModel` (pi `provider/id`) and `thinking`: the model the lane runs on. There is no default; `loom-pi pane new`
   refuses a workspace without one.
 - `agents`: the CLI the lane runs on when it is not pi (`claude` or `agy`), with its model (`docs/agents.md`).
+- `routing`: an execution preset for the lane and every model the harness runs, with its budgets (`docs/routing.md`).
 - `boxes`: the lab machines a lane may use, with their GPUs (`devices`).
 - `extends`: a lane's file can take its project's settings (`"extends": "../loom-distro.json"`) and override only
   what differs.
@@ -90,6 +92,7 @@ them all.
 - `docs/getting-started.md`: start a project's agents, open them, watch them, talk to them
 - `docs/supervision.md`: how lanes are kept working, and when the overseer is woken
 - `docs/agents.md`: lanes on Claude Code and agy instead of pi
+- `docs/routing.md`: execution presets: which model does what, adaptive routing, budgets, discovery rounds
 - `docs/terminal-mux.md`: herdr and the `loom-pi pane` commands
 - `docs/architecture.md`: how the pieces fit, and every config switch
 - `DESIGN.md`: the design and the evidence behind it

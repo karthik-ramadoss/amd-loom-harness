@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { LoomConfig } from "./config.ts";
 import { Ledger, type LedgerEntry } from "./ledger.ts";
+import { memberDiff, parked, stackEnv } from "./stack.ts";
 import { readState } from "./state.ts";
 import { readCalibration } from "./calibrate.ts";
 
@@ -72,16 +73,6 @@ function readSiblingKeeps(siblingWs: string, cutoffMs: number): Array<{ ws: stri
     out.push({ ws: path.basename(siblingWs), label: r.label, set, ts: r.ts, verdict: r.verdict });
   }
   return out.reverse(); // newest first
-}
-
-function readParkedStack(stateDir: string): Array<{ trial?: string; lever?: string; env?: Record<string, string> }> {
-  const f = path.join(stateDir, "stack.json");
-  try {
-    const data = JSON.parse(fs.readFileSync(f, "utf-8"));
-    return Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : [];
-  } catch {
-    return [];
-  }
 }
 
 function numericNeighbors(val: string): string[] {
@@ -153,18 +144,14 @@ export function pickAutoFeed(opts: {
     }
   }
 
-  // 2. Re-measure parked stack (if >= 2 items parked or any item ready).
-  const parked = readParkedStack(opts.cfg.stateDir);
-  if (parked.length >= 2) {
-    const mergedEnv: Record<string, string> = {};
-    for (const p of parked) if (p.env) Object.assign(mergedEnv, p.env);
-    return {
-      kind: "stack-remeasure",
-      lever: `auto: re-measure parked stack (${parked.length} items)`,
-      ...(Object.keys(mergedEnv).length ? { env: mergedEnv } : {}),
-      source: `auto-feed:stack-remeasure:${parked.length}`,
-      auto: true,
-    };
+  // 2. The parked changes together, those that are knobs alone: this candidate carries an env, not code (a code change
+  // waits for the stack's own trial, lib/stack.ts maybeQueueStack). Each set once.
+  const knobs = parked(opts.cfg.stateDir).filter((e) => e.commit === e.base.commit);
+  const built = stackEnv(champEnv, knobs.map((e) => ({ id: e.id, diff: memberDiff(opts.ledger, e) })));
+  const source = `auto-feed:stack-remeasure:${[...built.usable].sort().join("+")}`;
+  const set = Object.fromEntries(Object.entries(built.env).filter(([k, v]) => champEnv[k] !== v));
+  if (built.usable.length >= 2 && !rows.some((r) => Object.keys(set).length && Object.entries(set).every(([k, v]) => r.env?.[k] === v))) {
+    return { kind: "stack-remeasure", lever: `auto: re-measure parked stack (${built.usable.length} items)`, env: set, source, auto: true };
   }
 
   // 3. One-knob numeric neighbourhood sweep of the last kept champion's numeric envDiff knobs.

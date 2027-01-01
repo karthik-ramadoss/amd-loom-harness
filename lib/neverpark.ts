@@ -5,10 +5,12 @@
  * largest wake cause of idle lanes, 209). In order (supervise.neverPark):
  *   a. the project backlog: the workspace queue (decideEnd already continues it), then BACKLOG.md, written ahead of
  *      time by the user or an overseer; an item is claimed by one lane and added to its queue;
- *   b. the top hot spot of the latest profile (lib/opportunity.ts), once per champion and hot spot;
+ *   b. every entry of the opportunity map (lib/opportunity.ts), largest first, once per champion each; then the parked
+ *      exact changes together (lib/stack.ts); then the question what the ceilings take as fixed, once per champion;
  *   c. a held-out re-measure of the champion, once per champion (off by default: it spends GPU time on a measurement
  *      nobody asked for);
- *   d. only then the idle event, for the overseer.
+ *   d. only then the idle event, for the overseer, with what is still open.
+ * A lane's "Done when" is a checkpoint: it is recorded when it is reached, and the next goal follows.
  * lib/autofeed.ts is the runner-side counterpart (trial candidates for an idle GPU); this one gives the agent a goal.
  */
 
@@ -17,7 +19,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { LoomConfig } from "./config.ts";
 import type { Ledger } from "./ledger.ts";
-import { opportunityMap } from "./opportunity.ts";
+import { type Opportunity, boundText, opportunityMap } from "./opportunity.ts";
+import { mdeFor, stackSummary } from "./stack.ts";
 import { readState } from "./state.ts";
 import { type WorkItem, addItem } from "./workqueue.ts";
 
@@ -82,18 +85,29 @@ export function takeBacklog(cfg: LoomConfig, names: string[], now = new Date()):
 }
 
 export interface Goal {
-  source: "backlog" | "hotspot" | "remeasure";
-  /** Each hot spot and re-measure is pulled once (per champion): its key. */
+  source: "backlog" | "hotspot" | "stack" | "rethink" | "remeasure";
+  /** Each goal but a backlog item is pulled once per champion: its key. */
   key: string;
   message: string;
 }
 
-/** What the agent is told to end with when its lane has a "Done when" (supervise.doneWhen). */
-export const doneHint = (doneWhen?: string) => (doneWhen ? `\nThis lane is done when: ${doneWhen}. If that is met now, end your turn with a line "DONE: <one-line summary>" instead.` : "");
+/** What the agent is told about its lane's checkpoint (supervise.doneWhen). */
+export const doneHint = (doneWhen?: string) => (doneWhen ? `\nThis lane's checkpoint: ${doneWhen}. When it is met, say so once with a line "DONE: <one-line summary>" (it is recorded), and go on: it is not the end of the work.` : "");
 
 /** A "DONE: summary" line in the agent's last words, when its lane has a "Done when". */
 export function doneLine(text: string): string | undefined {
   return /^\s*\**DONE:?\**:?\s*(.+)$/m.exec(text)?.[1]?.trim();
+}
+
+/** The map's entries to work on: a lever's named parts in its place. */
+const openLevers = (map: Opportunity[]) => map.filter((o) => !map.some((x) => x.parent === o.target));
+
+const hotspotKey = (champion: string, o: Opportunity) => `hotspot:${champion}:${o.target}`;
+
+/** What is still open when a lane has nothing left to pull: for the idle event, so that it never reads as finished. */
+export function openText(cfg: LoomConfig, ledger: Ledger, max = 4): string {
+  const open = openLevers(opportunityMap(cfg, ledger));
+  return open.length ? `still open: ${open.slice(0, max).map((o) => `${o.target} (${boundText(o)})`).join("; ")}${open.length > max ? `; ${open.length - max} more` : ""}` : "no opportunity map: the champion has no profile";
 }
 
 /** The next goal for a lane with nothing to do (a, b, c above; undefined: raise idle). `pulled`: keys already pulled. */
@@ -106,15 +120,26 @@ export function nextGoal(cfg: LoomConfig, ledger: Ledger, o: { names: string[]; 
   }
   const champion = readState(cfg.stateDir).champion?.label;
   if (np.hotspot && champion) {
-    const top = opportunityMap(cfg, ledger).find((x) => x.lever === "kernel" || x.lever === "overhead");
-    const key = top && `hotspot:${champion}:${top.target}`;
-    if (top && key && !o.pulled.includes(key)) {
-      return { source: "hotspot", key, message: `Nothing is queued. The latest profile's top hot spot is ${top.target} (${top.why}; up to +${top.boundPct.toFixed(0)}% ${top.metric}). Work it: profile first if the profile predates ${champion}, check its closed doors in loom_status, then try one change on it. If it is done (at its ceiling, or every lever on it closed), record that with loom_note and end your turn.${hint}` };
+    const map = openLevers(opportunityMap(cfg, ledger));
+    const top = map.find((x) => !o.pulled.includes(hotspotKey(champion, x)));
+    if (top) {
+      const first = map[0] === top;
+      const what = top.lever === "kernel" || top.lever === "overhead" ? "hot spot" : "lever";
+      return { source: "hotspot", key: hotspotKey(champion, top), message: `Nothing is queued. ${first ? `The latest profile's top ${what}` : `The next open ${what}`} is ${top.target} (${top.why}; ${boundText(top)}). Work it: profile first if the profile predates ${champion}, check its closed doors in loom_status, then try one change on it. Near its ceiling, local tuning has little left: look for fewer bytes or FLOPs, fusion, another unit or another algorithm. If nothing on it is worth a trial now, record what you checked and what would reopen it with loom_note and end your turn; the next one follows.${hint}` };
+    }
+    const s = stackSummary(cfg).groups.find((g) => g.entries.length >= 2 && g.sumPct >= mdeFor(cfg, g.metric));
+    const key = s && `stack:${champion}:${s.entries.map((e) => e.id).join("+")}`;
+    if (s && key && !o.pulled.includes(key)) {
+      return { source: "stack", key, message: `Nothing is queued, and ${s.entries.length} exact changes are parked that are too small to measure alone: ${s.entries.map((e) => `${e.id} ${e.lever} (+${e.estimatePct.toFixed(2)}%)`).join("; ")}. Together they come to about +${s.sumPct.toFixed(2)}% ${s.metric}, which a trial here can resolve. Apply them together on ${champion} and submit one loom_try (exact: true, idea: the ideas they tried).${hint}` };
+    }
+    const re = `rethink:${champion}`;
+    if (map.length && !o.pulled.includes(re)) {
+      return { source: "rethink", key: re, message: `Nothing is queued, and every open lever of ${champion} has been looked at. That is no end: ask what keeps ${champion} from being faster, and what shows that it has to be so. Take the largest cost that is left and question what its ceiling takes as fixed: is all of that work needed, can its traffic or an intermediate result go, can a dependency be relaxed, can it overlap or move to another device, does another algorithm or order have another bound, is the ceiling itself right? Record each answer that opens something as an idea (loom_note kind idea, with its target and expected gain), and each that closes something with its evidence and the assumption it rests on.${hint}` };
     }
   }
   if (np.remeasure && champion && cfg.commands.perf) {
     const key = `remeasure:${champion}`;
-    if (!o.pulled.includes(key)) return { source: "remeasure", key, message: `Nothing is queued and no hot spot is open. Re-measure the champion ${champion} on held-out runs: its perf and its held-out guards, fresh, against its stored numbers; record any drift beyond the noise floor with loom_note.${hint}` };
+    if (!o.pulled.includes(key)) return { source: "remeasure", key, message: `Nothing is queued and every open lever has been looked at. Re-measure the champion ${champion} on held-out runs: its perf and its held-out guards, fresh, against its stored numbers; record any drift beyond the noise floor with loom_note.${hint}` };
   }
   return undefined;
 }

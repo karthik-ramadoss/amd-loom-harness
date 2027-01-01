@@ -226,7 +226,7 @@ export function decideEnd(s: EndState): EndAction {
       return { kind: "event", type: "stalled", text: `stopped ${s.idleContinues + 1} times in a row without progress on ${it.id} (${it.title}); not continuing it again. Last words: ${tail(s.lastText, 300)}` };
     }
     const message = active
-      ? `Continue toward goal ${active.id} (${active.title}), choosing your own next step from your diagnosis. When the goal is met, or you have a measured reason to stop, call loom_queue done or stop with a one-line result (commit, numbers); then take the next goal. If you need a decision from the user, call loom_ask_user.`
+      ? `Continue toward goal ${active.id} (${active.title}), choosing your own next step from your diagnosis. A met target is a checkpoint: record it (commit, numbers) and go on while the bound leaves room. With a measured reason that nothing more is in it now, call loom_queue done or stop with a one-line result (commit, numbers, what is still open); then take the next goal. If you need a decision from the user, call loom_ask_user.`
       : `Start the next queue item: ${next!.id} ${next!.title}${itemText(next!) ? `\n${itemText(next!)}` : ""}\nCall loom_queue start first. If you need a decision from the user, call loom_ask_user.`;
     return { kind: "continue", message: withProfile(message), item: it.id };
   }

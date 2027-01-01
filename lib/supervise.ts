@@ -165,8 +165,8 @@ export function isTransientError(msg: string | undefined): boolean {
 export const KEEP_FED = "keep-fed";
 const feedMessage = (inFlight: number, trials: string[] = []) =>
   inFlight
-    ? `Keep the GPU fed: prepare and submit the next candidate GPU-free while ${trials.length ? trials.join(", ") : "the running trial"} measures (loom_try queues it behind; editing and reading do not touch the GPU). If no candidate is worth measuring yet, say so in one line and why.`
-    : "Keep the GPU fed: no trial is measuring or queued; prepare the next candidate and submit it with loom_try now. If no candidate is worth measuring yet, say so in one line and why.";
+    ? `Keep the GPU fed: prepare and submit the next candidate GPU-free while ${trials.length ? trials.join(", ") : "the running trial"} measures (loom_try queues it behind; editing and reading do not touch the GPU). If none is ready to measure, say in one line what the next one needs, and work on that.`
+    : "Keep the GPU fed: no trial is measuring or queued; prepare the next candidate and submit it with loom_try now. If none is ready to measure, say in one line what the next one needs, and work on that.";
 
 export type EndAction =
   | { kind: "none"; why: string }

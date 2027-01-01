@@ -29,8 +29,9 @@ What keeps the fleet working without a person:
   prepares the next.
 - **Stuck work is noticed.** The overseer is woken on an overdue job, a long block, a lane idle with nothing running,
   a long tool call or a dialog, and not otherwise. A lane repeating the same failing step is told so.
-- **Dead ends stay closed.** A rejected change becomes a closed door that its kernel family is reminded of. Kernels
-  already near the hardware's limit get a warning before a build, and changes that worked become recipes other
+- **Dead ends stay closed while their reason holds.** A change that measured worse becomes a closed door that its kernel
+  family is reminded of, and may be tried again on a new champion or SDK. Kernels near the hardware's limit get a
+  warning before a build, and changes that worked become recipes other
   projects see.
 - **GPUs stay busy and fair.** One lock per GPU, a cap on each lane's queued runs, short runs ahead of long sweeps,
   and a quick reject-only speed check before the full correctness checks.

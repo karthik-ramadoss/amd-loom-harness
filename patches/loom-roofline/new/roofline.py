@@ -358,7 +358,8 @@ def pick_target(name, base, ceiling, eff, stretch):
     The margin over llama.cpp is reported as is, with no cap and no label: it is
     whatever the hardware allows given llama.cpp's own efficiency (2x-6x is normal
     when llama.cpp is far from the roofline). The only class is 'at-ceiling'
-    (< 3 % headroom: target parity and spend the effort elsewhere).
+    (< 3 % headroom under this ceiling: match the baseline first, then challenge what
+    the ceiling assumes: bytes and passes per token, tokens per pass, overlap).
     """
     practical, st = ceiling * eff, ceiling * stretch
     r = dict(metric=name, ceiling=round(ceiling, 1), target=round(practical, 1),
@@ -467,7 +468,7 @@ def main():
         if b:
             line += (f"{b:9.1f} {r['baseline_eff']:5.2f} {r['target']:9.1f} {r['margin']:+8.0%} "
                      f"{r['stretch']:9.1f} {r['stretch_margin']:+8.0%}"
-                     + ("  at-ceiling: target parity" if r["at_ceiling"] else ""))
+                     + ("  at-ceiling: match it, then challenge the ceiling" if r["at_ceiling"] else ""))
         else:
             line += f"{'-':>9} {'-':>5} {r['target']:9.1f} {'':>8} {r['stretch']:9.1f}"
         print(line)

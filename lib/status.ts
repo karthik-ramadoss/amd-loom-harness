@@ -102,7 +102,7 @@ export function formatStatus(i: StatusInput): string {
     lines.push(`champion ${s.champion.label}: ${m}`);
     if (s.targets) {
       lines.push(
-        "targets: " +
+        "checkpoints: " +
           Object.entries(s.targets)
             .map(([k, t]) => (s.champion!.metrics[k] === undefined ? `${k} n/a` : `${k} ${((s.champion!.metrics[k] / t) * 100).toFixed(0)}% of ${t}`))
             .join(", "),

@@ -1058,6 +1058,7 @@
               "required": [
                 "minAssignmentsBeforeReturn",
                 "maxTransitionsPerDay",
+                "maxSameTrigger",
                 "maxSpecialistAssignments",
                 "maxDiscoverRounds",
                 "discrepancySigmas",
@@ -1067,11 +1068,17 @@
                 "minAssignmentsBeforeReturn": {
                   "type": "integer",
                   "minimum": 0,
-                  "description": "Hysteresis: assignments in a state before going back to the one it came from."
+                  "description": "Hysteresis: runs finished in a state before going back up to the costlier one it came from. Going down is never held."
                 },
                 "maxTransitionsPerDay": {
                   "type": "integer",
-                  "minimum": 1
+                  "minimum": 1,
+                  "description": "Moves to a costlier state per scope and day."
+                },
+                "maxSameTrigger": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Escalations for one rule and cause before it counts as a circle and the scope is blocked."
                 },
                 "maxSpecialistAssignments": {
                   "type": "integer",

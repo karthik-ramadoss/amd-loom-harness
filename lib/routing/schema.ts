@@ -228,8 +228,9 @@ export const AdaptiveSchema = Type.Object(
     ),
     stability: Type.Object(
       {
-        minAssignmentsBeforeReturn: Type.Integer({ minimum: 0, description: "Hysteresis: assignments in a state before going back to the one it came from." }),
-        maxTransitionsPerDay: Type.Integer({ minimum: 1 }),
+        minAssignmentsBeforeReturn: Type.Integer({ minimum: 0, description: "Hysteresis: runs finished in a state before going back up to the costlier one it came from. Going down is never held." }),
+        maxTransitionsPerDay: Type.Integer({ minimum: 1, description: "Moves to a costlier state per scope and day." }),
+        maxSameTrigger: Type.Integer({ minimum: 1, description: "Escalations for one rule and cause before it counts as a circle and the scope is blocked." }),
         maxSpecialistAssignments: Type.Integer({ minimum: 1, description: "Assignments a stronger model gets per escalation before the work is handed back." }),
         maxDiscoverRounds: Type.Integer({ minimum: 1, description: "DISCOVER rounds in one scope; each after the first needs new evidence." }),
         discrepancySigmas: Type.Number({ minimum: 0, description: "Measured against predicted beyond this many standard uncertainties is a discrepancy." }),

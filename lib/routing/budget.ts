@@ -1,0 +1,223 @@
+/**
+ * Budgets by level with reservations (docs/routing.md "Budgets"). Every level that sets a limit applies, and an unset
+ * one grants nothing. A run reserves its estimate before it starts, so that workers starting together cannot spend the
+ * same remainder; when it ends, what it used replaces the reservation. A reservation whose run never reported stays
+ * counted after it lapses: unknown spend is not free.
+ *
+ * One file for the machine (~/.cache/loom-harness/routing/budget.jsonl, $LOOM_ROUTING_DIR), because a campaign spans
+ * lanes. It only counts and refuses: GPU locks, approvals and job limits stay where they are and apply as well.
+ */
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { withLock } from "../state.ts";
+import { BUDGET_KEYS, BUDGET_LEVELS, type BudgetKey, type BudgetLevel, type Budgets, type Limits } from "./schema.ts";
+
+export const routingDir = (env: NodeJS.ProcessEnv = process.env, home = os.homedir()) => env.LOOM_ROUTING_DIR || path.join(env.XDG_CACHE_HOME || path.join(home, ".cache"), "loom-harness", "routing");
+const budgetFile = (dir: string) => path.join(dir, "budget.jsonl");
+
+export type Amounts = Partial<Record<Exclude<BudgetKey, "concurrent">, number>>;
+
+/** What a run belongs to, by level. Absent: that level's limits do not concern it. */
+export interface Owner {
+  assignment: string;
+  hypothesis?: string;
+  lane: string;
+  campaign?: string;
+  project?: string;
+}
+
+export type BudgetRow =
+  | { type: "reserve"; id: string; ts: string; owner: Owner; model?: string; frontier?: boolean; exploration?: boolean; amounts: Amounts; expiresAt: string }
+  | { type: "settle"; id: string; ts: string; amounts: Amounts; unknown?: BudgetKey[] }
+  | { type: "release"; id: string; ts: string; why: string };
+
+/** The state of one reservation after its later rows. */
+export interface Entry {
+  id: string;
+  ts: string;
+  owner: Owner;
+  model?: string;
+  frontier: boolean;
+  exploration: boolean;
+  reserved: Amounts;
+  /** What counts: the actual use once settled (the reservation where a part stayed unknown), else the reservation. */
+  counts: Amounts;
+  state: "running" | "settled" | "lapsed";
+  unknown: BudgetKey[];
+}
+
+export function readRows(dir: string): BudgetRow[] {
+  let text = "";
+  try {
+    text = fs.readFileSync(budgetFile(dir), "utf-8");
+  } catch {
+    return [];
+  }
+  return text.split("\n").flatMap((l) => {
+    try {
+      return l.trim() ? [JSON.parse(l) as BudgetRow] : [];
+    } catch {
+      return []; // a torn last line from a killed writer
+    }
+  });
+}
+
+export function entries(rows: BudgetRow[], now: Date): Entry[] {
+  const by = new Map<string, Entry>();
+  for (const r of rows) {
+    if (r.type === "reserve") by.set(r.id, { id: r.id, ts: r.ts, owner: r.owner, model: r.model, frontier: !!r.frontier, exploration: !!r.exploration, reserved: r.amounts, counts: r.amounts, state: Date.parse(r.expiresAt) <= now.getTime() ? "lapsed" : "running", unknown: [] });
+    else if (r.type === "release") by.delete(r.id);
+    else {
+      const e = by.get(r.id);
+      if (!e) continue;
+      const counts: Amounts = { ...r.amounts };
+      for (const k of r.unknown ?? []) if (k !== "concurrent" && e.reserved[k] !== undefined) counts[k] = e.reserved[k];
+      by.set(r.id, { ...e, counts, state: "settled", unknown: r.unknown ?? [] });
+    }
+  }
+  return [...by.values()];
+}
+
+/**
+ * The limits in force. The project's replace a preset's defaults, key by key; the command line can only narrow them: a
+ * number above an existing limit, or null, leaves that limit in place.
+ */
+export function limitsInForce(preset: Budgets | undefined, project: Budgets | undefined, runtime: Budgets | undefined): { limits: Budgets; notes: string[] } {
+  const limits: Budgets = {};
+  const notes: string[] = [];
+  for (const level of BUDGET_LEVELS) {
+    const out: Limits = {};
+    for (const k of BUDGET_KEYS) {
+      const base = project?.[level]?.[k] ?? preset?.[level]?.[k] ?? undefined;
+      const r = runtime?.[level]?.[k] ?? undefined;
+      const v = base === undefined || base === null ? r : r === undefined || r === null ? base : Math.min(base, r);
+      if (v !== undefined && v !== null) out[k] = v;
+      if (r !== undefined && r !== null && base !== undefined && base !== null && r > base) notes.push(`${level} ${k}: ${r} asked for, the limit stays ${base}`);
+    }
+    if (Object.keys(out).length) limits[level] = out;
+  }
+  return { limits, notes };
+}
+
+export interface Ask {
+  id: string;
+  ts: string;
+  owner: Owner;
+  amounts: Amounts;
+  model?: string;
+  /** A frontier run may use the reserve; any other leaves it alone. */
+  frontier?: boolean;
+  exploration?: boolean;
+  /** Minutes until an unreported reservation lapses. */
+  ttlMin?: number;
+  /** Keys whose cost is not known: a limit on one refuses the run, since it could not be held. */
+  unknown?: BudgetKey[];
+}
+
+export interface Policy {
+  reserveFraction?: number;
+  explorationFraction?: number;
+  /** preset concurrency.perModel and .workers. */
+  perModel?: Record<string, number>;
+  workers?: number;
+}
+
+export interface Refusal {
+  level: BudgetLevel | "model" | "workers" | "frontier-reserve" | "exploration";
+  key: BudgetKey;
+  limit: number;
+  used: number;
+  asked: number;
+  why: string;
+}
+
+const belongs = (e: Entry, o: Owner, level: BudgetLevel, day: string): boolean => {
+  if (level === "day") return e.ts.slice(0, 10) === day && (o.project ? e.owner.project === o.project : e.owner.lane === o.lane);
+  return o[level] !== undefined && e.owner[level] === o[level];
+};
+
+const sum = (es: Entry[], k: BudgetKey): number => (k === "concurrent" ? es.filter((e) => e.state === "running").length : es.reduce((a, e) => a + (e.counts[k] ?? 0), 0));
+
+/** Why a run does not fit, or [] when it does. */
+export function check(all: Entry[], ask: Ask, limits: Budgets, policy: Policy = {}): Refusal[] {
+  const out: Refusal[] = [];
+  const day = ask.ts.slice(0, 10);
+  const n = (x: number) => Number(x.toFixed(3)).toString();
+  for (const level of BUDGET_LEVELS) {
+    const mine = all.filter((e) => belongs(e, ask.owner, level, day));
+    for (const [key, limit] of Object.entries(limits[level] ?? {}) as Array<[BudgetKey, number | null]>) {
+      if (limit === null || limit === undefined) continue;
+      if (ask.unknown?.includes(key)) {
+        out.push({ level, key, limit, used: sum(mine, key), asked: 0, why: `${level} ${key} limit ${n(limit)}: the cost of this run is not known, so the limit could not be held` });
+        continue;
+      }
+      const asked = key === "concurrent" ? 1 : (ask.amounts[key] ?? 0);
+      if (!asked) continue;
+      const used = sum(mine, key);
+      if (used + asked > limit + 1e-9) {
+        out.push({ level, key, limit, used, asked, why: `${level} ${key}: ${n(used)} used or reserved of ${n(limit)}, ${n(asked)} asked for` });
+        continue;
+      }
+      if (key === "concurrent" || key === "specialists" || key === "escalations") continue;
+      const fr = policy.reserveFraction ?? 0;
+      const other = sum(mine.filter((e) => !e.frontier), key);
+      if (!ask.frontier && fr > 0 && other + asked > limit * (1 - fr) + 1e-9) out.push({ level: "frontier-reserve", key, limit: limit * (1 - fr), used: other, asked, why: `${level} ${key}: ${n(limit * fr)} of ${n(limit)} is kept for frontier work, and the rest has ${n(Math.max(0, limit * (1 - fr) - other))} left` });
+      const ex = policy.explorationFraction;
+      if (ask.exploration && ex !== undefined) {
+        const explored = sum(mine.filter((e) => e.exploration), key);
+        if (explored + asked > limit * ex + 1e-9) out.push({ level: "exploration", key, limit: limit * ex, used: explored, asked, why: `${level} ${key}: exploration may use ${n(limit * ex)}, ${n(explored)} is used` });
+      }
+    }
+  }
+  const running = all.filter((e) => e.state === "running" && (ask.owner.campaign ? e.owner.campaign === ask.owner.campaign : e.owner.lane === ask.owner.lane));
+  const cap = ask.model !== undefined ? policy.perModel?.[ask.model] : undefined;
+  if (cap !== undefined && running.filter((e) => e.model === ask.model).length + 1 > cap) out.push({ level: "model", key: "concurrent", limit: cap, used: cap, asked: 1, why: `${cap} runs of ${ask.model} at a time, the most allowed` });
+  if (policy.workers !== undefined && running.length + 1 > policy.workers) out.push({ level: "workers", key: "concurrent", limit: policy.workers, used: running.length, asked: 1, why: `${policy.workers} workers at a time, the most allowed` });
+  return out;
+}
+
+const append = (dir: string, row: BudgetRow) => fs.appendFileSync(budgetFile(dir), `${JSON.stringify(row)}\n`);
+
+/** Check and reserve in one step under the lock, so two runs starting together cannot both take the last of it. */
+export function reserve(dir: string, ask: Ask, limits: Budgets, policy: Policy = {}): Refusal[] {
+  return withLock(dir, () => {
+    const no = check(entries(readRows(dir), new Date(ask.ts)), ask, limits, policy);
+    if (!no.length) append(dir, { type: "reserve", id: ask.id, ts: ask.ts, owner: ask.owner, model: ask.model, ...(ask.frontier ? { frontier: true } : {}), ...(ask.exploration ? { exploration: true } : {}), amounts: ask.amounts, expiresAt: new Date(Date.parse(ask.ts) + (ask.ttlMin ?? 24 * 60) * 60_000).toISOString() });
+    return no;
+  });
+}
+
+/** What the run used, in place of its reservation. `unknown`: parts that could not be read keep their reserved amount. */
+export function settle(dir: string, id: string, ts: string, amounts: Amounts, unknown: BudgetKey[] = []): void {
+  withLock(dir, () => append(dir, { type: "settle", id, ts, amounts, ...(unknown.length ? { unknown } : {}) }));
+}
+
+/** The run never started. */
+export function release(dir: string, id: string, ts: string, why: string): void {
+  withLock(dir, () => append(dir, { type: "release", id, ts, why }));
+}
+
+export interface Remaining {
+  level: BudgetLevel;
+  key: BudgetKey;
+  limit: number;
+  used: number;
+  reserved: number;
+  left: number;
+}
+
+/** What is left at every level with a limit, for an owner now. */
+export function remaining(all: Entry[], owner: Owner, limits: Budgets, now: Date): Remaining[] {
+  const day = now.toISOString().slice(0, 10);
+  return BUDGET_LEVELS.flatMap((level) => {
+    const mine = all.filter((e) => belongs(e, owner, level, day));
+    return (Object.entries(limits[level] ?? {}) as Array<[BudgetKey, number | null]>).flatMap(([key, limit]) => {
+      if (limit === null || limit === undefined) return [];
+      const used = key === "concurrent" ? 0 : sum(mine.filter((e) => e.state === "settled"), key);
+      const reserved = sum(mine.filter((e) => e.state !== "settled"), key);
+      return [{ level, key, limit, used, reserved, left: Math.max(0, limit - used - reserved) }];
+    });
+  });
+}

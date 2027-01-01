@@ -103,7 +103,7 @@ test("a round: one read-only pi call with web_search/web_extract and prefix file
     assert.match(k, /### T2 mechanism: Expert-parallel verify rows share MALL-resident experts[\s\S]*- Gain: up to 6%/);
     assert.doesNotMatch(k, /Unsourced|A recipe/);
     // The generated block: the ranked open techniques, and the closed door.
-    assert.match(k, /<!-- loom-research:begin[^\n]*-->\n## Research: open techniques, ranked by expected gain per GPU-hour[\s\S]*\| 1 \| T2 \| Expert-parallel verify rows share MALL-resident experts \| 6% \|[\s\S]*### Closed doors \(never re-proposed\)\n- T1 Launch fusion cannot pay on decode: closed door[\s\S]*<!-- loom-research:end -->/);
+    assert.match(k, /<!-- loom-research:begin[^\n]*-->\n## Research: open techniques, ranked by expected gain per GPU-hour[\s\S]*\| 1 \| T2 \| Expert-parallel verify rows share MALL-resident experts \| 6% \|[\s\S]*### Closed doors \([^\n]*\)\n- T1 Launch fusion cannot pay on decode: closed door[\s\S]*<!-- loom-research:end -->/);
     const p = readEvents(s.cfg.stateDir).filter((e) => e.type === "proposal");
     assert.equal(p.length, 1);
     assert.match(p[0].text, /^research T2: Expert-parallel verify rows share MALL-resident experts, up to 6% \(p \?\); as a goal: loom-pi queue add 'Expert-parallel verify rows share MALL-resident experts' --goal 'When verify rows pick the same experts, the second read is served from MALL at ~1 TB\/s\.' --metric dec_tps --bound 'up to 6% \(p \?\)' --detail 'From research T2; cheapest test rung 1: microbenchmark two rows sharing experts vs disjoint\. Cite it: loom_try idea: T2\.'$/);
@@ -115,7 +115,7 @@ test("a round: one read-only pi call with web_search/web_extract and prefix file
     s.f.calls.length = 0;
     await roundOnce(s.deps(9));
     assert.equal(s.knowledge().match(/loom-research:begin/g)!.length, 1);
-    assert.match(s.f.calls[0].opts!.input!, /## Open techniques, ranked \(re-rate or close them\)\nT2 Expert-parallel[\s\S]*## Closed doors \(never re-propose\)\nT1 Launch fusion cannot pay on decode/);
+    assert.match(s.f.calls[0].opts!.input!, /## Open techniques, ranked \(re-rate or close them\)\nT2 Expert-parallel[\s\S]*## Closed doors \([^\n]*\)\nT1 Launch fusion cannot pay on decode/);
   } finally {
     if (savedExt === undefined) delete process.env.LOOM_PI_DEEP_RESEARCH_EXT;
     else process.env.LOOM_PI_DEEP_RESEARCH_EXT = savedExt;
@@ -156,7 +156,16 @@ The head reads 0.49 GB per token; a shortlist halves it.
   assert.equal(score(list.find((t) => t.id === "T3")!), 40);
   const f3 = (await import("./helpers.ts")).fakeRunner([[/^(pi|claude) /, () => ({ code: 0, stdout: '<close id="T2">t52 measured the shared-expert reuse at 3%: no headroom</close>' })]]);
   await roundOnce({ cfg: s.cfg, run: f3.run, now: at(18) });
-  assert.match(s.knowledge(), /### Closed doors \(never re-proposed\)[\s\S]*- T2 Expert-parallel verify rows share MALL-resident experts: closed by a research round: t52 measured the shared-expert reuse at 3%: no headroom/);
+  assert.match(s.knowledge(), /### Closed doors \([^\n]*\)[\s\S]*- T2 Expert-parallel verify rows share MALL-resident experts: closed by a research round: t52 measured the shared-expert reuse at 3%: no headroom/);
+  // An opinion closes nothing; what changed reopens a door.
+  const say = async (text: string, hour: number) => {
+    const f = (await import("./helpers.ts")).fakeRunner([[/^(pi|claude) /, () => ({ code: 0, stdout: text })]]);
+    await roundOnce({ cfg: s.cfg, run: f.run, now: at(hour) });
+    return readTechniques(s.cfg.stateDir);
+  };
+  assert.equal((await say('<close id="T3">this does not look promising</close>', 27)).find((t) => t.id === "T3")!.status, "open");
+  const re = (await say('<reopen id="T2">the new champion keeps the experts resident</reopen>', 36)).find((t) => t.id === "T2")!;
+  assert.deepEqual([re.status, re.reopened], ["open", "the new champion keeps the experts resident"]);
 });
 
 
@@ -276,7 +285,7 @@ test("profileFocus: the champion's latest profile per scenario (family share, ro
   assert.equal(f.questions.length, 3);
   assert.match(f.questions[0], /^Where help is needed \(#1\): MoE experts decode is 60\.0% of dec-d0 at 44% of its roofline \(family bandwidth\)/);
   // Closed doors for those families: the MoE bullet and the K-loop block; not the attention one.
-  assert.match(f.text, /## Closed doors in KNOWLEDGE\.md for these families \(never re-propose\)\nMoE experts decode:\n- MoE expert matvecs at 4 waves\/WG/);
+  assert.match(f.text, /## Closed doors in KNOWLEDGE\.md for these families \([^\n]*\)\nMoE experts decode:\n- MoE expert matvecs at 4 waves\/WG/);
   assert.match(f.text, /prefill GEMM:\n- T5 closed-door: A branch-free K loop in g_gemm_q8_0_store_m256 measured \+0\.4%, under the floor - Source/);
   assert.doesNotMatch(f.text, /T6 closed-door/);
 });

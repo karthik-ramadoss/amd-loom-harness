@@ -1595,7 +1595,7 @@ test("research feedback: a trial citing an open technique (idea: T1) updates it 
   const s0 = await setup();
   const deps = { ...s0.deps, cfg: { ...s0.cfg, researchRounds: { ...s0.cfg.researchRounds, enabled: true } } };
   const tech = (id: string, status = "open") => ({ id, kind: "mechanism", title: `technique ${id}`, mechanism: "m", source: "s", applies: "a", bound: "b", test: "t", rung: 1, gainPct: 5, p: 0.3, status, trials: [], added: "x", updated: "x" });
-  writeTechniques(s0.cfg.stateDir, [tech("T1"), tech("T2"), tech("T3", "closed")] as any);
+  writeTechniques(s0.cfg.stateDir, [tech("T1"), tech("T2"), { ...tech("T3", "closed"), closedReason: "closed by t0: worse", closedOn: { champion: "t2" } }] as any);
   await loomTry(deps, { lever: "baseline", env: { TPS: "50" } });
   s0.edit(1);
   const won = await loomTry(deps, { lever: "T1 shortlist", idea: "T1", env: { TPS: "54" } });
@@ -1608,10 +1608,17 @@ test("research feedback: a trial citing an open technique (idea: T1) updates it 
   const list = readTechniques(s0.cfg.stateDir);
   assert.deepEqual(list.map((x) => x.status), ["kept", "closed", "closed"]);
   const lib = fs.readFileSync(path.join(s0.cfg.workspace, "KNOWLEDGE.md"), "utf-8");
-  assert.match(lib, /### Kept\n- T1 technique T1: kept in t2, \+8\.\d\d%[\s\S]*### Closed doors \(never re-proposed\)\n- T2 technique T2: closed by t3: worse: dec_tps -/);
+  assert.match(lib, /### Kept\n- T1 technique T1: kept in t2, \+8\.\d\d%[\s\S]*### Closed doors \([^\n]*\)\n- T2 technique T2: closed by t3: worse: dec_tps -/);
   const refused = await loomTry(deps, { lever: "closed one", idea: "T3", env: {} });
   assert.equal(refused.status, "refused");
-  assert.match(refused.summary, /T3 is not one of your recorded ideas or an open research technique/);
+  assert.match(refused.summary, /T3 is closed by t0: worse, on this champion and this SDK/);
+  // A new champion is a new question: the door T2 closed on t2 may be tried again.
+  s0.edit(3);
+  assert.equal((await loomTry(deps, { lever: "better", env: { TPS: "60" } })).status, "kept");
+  s0.edit(4);
+  const again = await loomTry(deps, { lever: "T2 on the new champion", idea: "T2", env: { TPS: "66" } });
+  assert.equal(again.status, "kept", again.summary);
+  assert.equal(readTechniques(s0.cfg.stateDir)[1].status, "kept");
 });
 
 test("a trial's env merges onto the champion's: naming one knob keeps the champion's others; null removes one on purpose (AUDIT P1: t64-t66, t79)", async () => {

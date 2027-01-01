@@ -3,13 +3,18 @@
  * gets an id (T1, T2, ...) and lives here, with its estimates: the most it could gain end to end (gainPct), the chance it
  * does (p) and the GPU-hours of its cheapest falsification test (costGpuH). Open techniques are ranked by expected gain
  * per GPU-hour (gainPct x p / costGpuH), so the top of the list is always the best next bet. Rounds re-rate or close them;
- * trials that cite one (loom_try idea: T5) update it: kept with the gain, closed with the measured cause, or tried.
+ * trials that cite one (loom_try idea: T5) update it: kept with the gain, closed when it measured worse, or tried.
+ * A closed door records the champion and the SDK it was closed on. It is shut while both stay the same; with another
+ * champion or SDK it may be tried again (retestable), and a round may reopen it.
  * The list is rendered into the workspace's KNOWLEDGE.md between markers, regenerated in place: ranked open techniques,
- * kept ones, closed doors (which rounds are told never to re-propose) and facts.
+ * kept ones, closed doors and facts.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+
+/** What a closed door rests on: the champion it was measured against (or argued from) and the SDK. */
+export type Conditions = { champion?: string; sdk?: string };
 
 export interface Technique {
   id: string;
@@ -29,6 +34,9 @@ export interface Technique {
   trials: string[];
   keptGainPct?: number;
   closedReason?: string;
+  closedOn?: Conditions;
+  reopened?: string;
+  noise?: number;
   added: string;
   updated: string;
 }
@@ -54,15 +62,28 @@ export function writeTechniques(stateDir: string, list: Technique[]): void {
 
 export const nextId = (list: Technique[]) => `T${list.reduce((m, t) => Math.max(m, Number(t.id.slice(1)) || 0), 0) + 1}`;
 
-/** Expected gain per GPU-hour of the cheapest test; undefined without a gain. */
+/** Expected gain per GPU-hour of the cheapest test, halved for each trial that measured only noise; undefined without a gain. */
 export function score(t: Technique): number | undefined {
   if (t.gainPct === undefined) return undefined;
-  return (t.gainPct * (t.p ?? 0.2)) / Math.max(0.05, t.costGpuH ?? RUNG_COST[t.rung] ?? 1);
+  return (t.gainPct * (t.p ?? 0.2) * 0.5 ** (t.noise ?? 0)) / Math.max(0.05, t.costGpuH ?? RUNG_COST[t.rung] ?? 1);
 }
 
 /** Open techniques, best next bet first (those without a gain estimate last, by id). */
 export function ranked(list: Technique[]): Technique[] {
   return list.filter((t) => t.status === "open").sort((a, b) => (score(b) ?? -1) - (score(a) ?? -1) || Number(a.id.slice(1)) - Number(b.id.slice(1)));
+}
+
+/** Why a closed door may be tried again now, or undefined while what it rests on is unchanged. */
+export function retestable(t: Technique, now: Conditions): string | undefined {
+  if (!t.closedOn) return "what it was closed on is not recorded";
+  const changed = ([["champion", t.closedOn.champion, now.champion], ["SDK", t.closedOn.sdk, now.sdk]] as const).filter(([, was, is]) => (was ?? "none") !== (is ?? "none"));
+  return changed.map(([what, was, is]) => `the ${what} was ${was ?? "none"}, now ${is ?? "none"}`).join("; ") || undefined;
+}
+
+/** One closed door with its reason, and why it may be tried again when it may. */
+export function closedLine(t: Technique, now: Conditions): string {
+  const again = retestable(t, now);
+  return `${t.id} ${t.title}: ${t.closedReason ?? "closed"}${again ? ` (may be tried again: ${again})` : ""}`;
 }
 
 const pct = (x: number) => `${Number.isInteger(x) ? x : x.toFixed(1)}%`;
@@ -73,11 +94,11 @@ const BEGIN = "<!-- loom-research:begin (maintained by research rounds and trial
 const END = "<!-- loom-research:end -->";
 
 /** The generated block: ranked open techniques, kept, closed doors, facts. */
-export function renderBlock(list: Technique[], now: Date): string {
+export function renderBlock(list: Technique[], now: Date, on: Conditions): string {
   const open = ranked(list);
   const rows = open.map((t, i) => `| ${i + 1} | ${t.id} | ${t.title} | ${t.gainPct !== undefined ? pct(t.gainPct) : "?"} | ${t.p ?? "?"} | rung ${t.rung}: ${t.test} (~${t.costGpuH ?? RUNG_COST[t.rung]} GPU-h) | ${score(t)?.toFixed(2) ?? "-"} |`);
   const kept = list.filter((t) => t.status === "kept").map((t) => `- ${t.id} ${t.title}: kept in ${t.trials.at(-1) ?? "?"}${t.keptGainPct !== undefined ? `, ${t.keptGainPct >= 0 ? "+" : ""}${t.keptGainPct.toFixed(2)}%` : ""}`);
-  const closed = list.filter((t) => t.status === "closed").map((t) => `- ${t.id} ${t.title}: ${t.closedReason ?? "closed"}`);
+  const closed = list.filter((t) => t.status === "closed").map((t) => `- ${closedLine(t, on)}`);
   const facts = list.filter((t) => t.status === "fact").map((t) => `- ${t.id} ${t.title} (${t.source})`);
   return [
     BEGIN,
@@ -87,32 +108,34 @@ export function renderBlock(list: Technique[], now: Date): string {
     "",
     ...(rows.length ? ["| # | Id | Technique | Gain | p | Cheapest test | Score |", "|---|---|---|---|---|---|---|", ...rows] : ["No open techniques."]),
     ...(kept.length ? ["", "### Kept", ...kept] : []),
-    ...(closed.length ? ["", "### Closed doors (never re-proposed)", ...closed] : []),
+    ...(closed.length ? ["", "### Closed doors (shut while the champion and the SDK they rest on stay the same)", ...closed] : []),
     ...(facts.length ? ["", "### Facts", ...facts] : []),
     END,
   ].join("\n");
 }
 
 /** Replace the generated block in the library (append it the first time). */
-export function writeBlock(libFile: string, list: Technique[], now: Date): void {
+export function writeBlock(libFile: string, list: Technique[], now: Date, on: Conditions): void {
   let text = "";
   try {
     text = fs.readFileSync(libFile, "utf-8");
   } catch {
     // a new library
   }
-  const block = renderBlock(list, now);
+  const block = renderBlock(list, now, on);
   const a = text.indexOf(BEGIN.slice(0, 26));
   const b = text.indexOf(END);
   const next = a >= 0 && b > a ? `${text.slice(0, a)}${block}${text.slice(b + END.length)}` : text.trim() ? `${text.replace(/\n*$/, "\n")}\n${block}\n` : `${block}\n`;
   fs.writeFileSync(libFile, next);
 }
 
-export type Outcome = { trial: string; status: string; gainPct?: number; cause?: string };
+export type Outcome = { trial: string; status: string; gainPct?: number; cause?: string; on?: Conditions };
 
 /**
- * A trial that cited techniques (loom_try idea: T5) updates them: kept with its gain; a rejected, worse or noise result
- * closes it with the measured cause; one the harness could not measure is only recorded as tried. Returns what changed.
+ * A trial that cited techniques (loom_try idea: T5) updates them: kept with its gain; closed, with the cause and what it
+ * was measured on, only when it was measured worse. Noise says the gain is smaller than the trial could see, a failed
+ * check says this implementation was wrong, and neither says the technique cannot pay: it stays open, as tried. Returns
+ * what changed.
  */
 export function applyOutcome(list: Technique[], ids: string[], o: Outcome, now: Date): string[] {
   const out: string[] = [];
@@ -125,10 +148,15 @@ export function applyOutcome(list: Technique[], ids: string[], o: Outcome, now: 
       t.status = "kept";
       t.keptGainPct = o.gainPct;
       out.push(`${id} kept in ${o.trial}${o.gainPct !== undefined ? ` (${o.gainPct >= 0 ? "+" : ""}${o.gainPct.toFixed(2)}%)` : ""}`);
-    } else if (o.status === "rejected" && o.cause && !/^no-op/i.test(o.cause)) {
+    } else if (o.status === "rejected" && /^worse\b/i.test(o.cause ?? "")) {
       t.status = "closed";
+      t.closedOn = o.on ?? {};
       t.closedReason = `closed by ${o.trial}: ${o.cause.slice(0, 200)}`;
       out.push(`${id} closed by ${o.trial}`);
+    } else if (o.status === "rejected" && /^noise\b/i.test(o.cause ?? "")) {
+      t.noise = (t.noise ?? 0) + 1;
+      if (t.status === "closed") t.status = "open";
+      out.push(`${id} tried in ${o.trial} (noise: no gain this trial could see; ${t.status})`);
     } else out.push(`${id} tried in ${o.trial} (${o.status})`);
   }
   return out;

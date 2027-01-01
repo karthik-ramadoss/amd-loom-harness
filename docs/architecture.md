@@ -140,7 +140,7 @@ redesign F3, a closed loop with no human step). A round is one read-only `pi --p
 (via `pi-deep-research`), with the charter, KNOWLEDGE.md and workspace memory as its prefix. It runs every `everyH` hours, on a plateau (`plateauTrials` trials
 since the last keep), or for a question (`loom-pi research --question`, the worker's `loom_ask_research`). It returns at
 most `maxEntries` checked entries (fact, closed door, mechanism: source, why it applies, a bound, a falsification test and
-its rung; for a technique also gain, p and the test's GPU-hours), and re-rates or closes the open techniques it is shown.
+its rung; for a technique also gain, p and the test's GPU-hours), and re-rates, closes or reopens the techniques it is shown.
 Its brief (user request 2026-11-28, lib/researchround.ts profileFocus) aims it at what the profiles say needs help: per
 scenario the champion's latest cached loom_profile (else the newest of an earlier build, named) as per-family share of
 the step, roofline fraction (the family's bandwidth from profile.familyKinds; drafted decode and c4 borrow dec-d0's; else
@@ -152,7 +152,9 @@ GPU-hours, and KNOWLEDGE.md gets a dated round section plus a regenerated block 
 doors, facts). The worker is told the new entries and the top 3 (`tell`); a `research` event and, for a new technique of
 `autoGoalPct` or more, a `proposal` event carrying its `loom-pi queue add` command go to the orchestrator, whose charter
 lets it add exactly these goals. A trial that cites a technique (`loom_try idea: T5`) updates it (`feedback`): kept with
-its gain, closed with the measured cause (so no round re-proposes it), or tried when it could not be measured. The pieces
+its gain, closed only when it measured worse, or tried (noise, a failed check, no measurement). A closed door records the
+champion and the SDK it rests on: a trial may cite it again once either has changed, and a round may reopen it
+(`<reopen>`). A round closes a technique only with a reason that names evidence. The pieces
 rounds replace stay behind switches: `leads.tool`, `leads.announce`, `leads.ownIdeasFirst` (0: no gate),
 `ranker.enabled`, `supervise.autoScout`.
 

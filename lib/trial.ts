@@ -40,7 +40,7 @@ import { commandEnv, shell, stopPid, localEnv } from "./platform.ts";
 import { changedKernels, drafterProgramChanged, guardScenario, verifyDispatchedKernelsIdentical } from "./kernelscope.ts";
 import { analyzeProfile, diagnose, formatAnalysis, formatTimeline, kernelShifts, loadFamilies, parseTimeline, profileRuns, readRoofline, sideEffects } from "./profile.ts";
 import { timelineFlags } from "./loomprofile.ts";
-import { applyOutcome, readTechniques, writeBlock, writeTechniques } from "./techniques.ts";
+import { applyOutcome, readTechniques, retestable, writeBlock, writeTechniques } from "./techniques.ts";
 import { type Lead, deliverLeads, leadStates, recordLead } from "./leads.ts";
 import { diffSignature, formatCandidates, leadLocked, leadStreakBreached, nearDuplicate, policyReview, rankCandidates, staleHighValue } from "./creativity.ts";
 import { findPriorAttempts, formatPriorAttempts, recordTrialClosedDoor } from "./closeddoors.ts";
@@ -319,7 +319,7 @@ export function focusError(cfg: LoomConfig, input: TryInput): string | undefined
 
 /**
  * Research feedback (researchRounds.feedback): a trial that cited research techniques (idea: T5) updates them, kept with
- * its gain, closed with the measured cause, or tried, and the knowledge library's ranking is rewritten.
+ * its gain, closed when it measured worse, or tried, and the knowledge library's ranking is rewritten.
  */
 function withTechniques(d: TrialDeps, input: TryInput, result: TryReport): TryReport {
   const ids = ideaIds(input).filter((id) => /^T\d+$/.test(id));
@@ -329,11 +329,12 @@ function withTechniques(d: TrialDeps, input: TryInput, result: TryReport): TryRe
   const primary = d.cfg.measure.primary.length ? d.cfg.measure.primary : Object.keys(result.comparisons ?? {});
   const gains = Object.entries(result.comparisons ?? {}).filter(([k]) => primary.includes(k)).map(([k, c]) => (higherIsBetter(k) ? c.deltaPct : -c.deltaPct));
   const now = new Date();
-  const changed = applyOutcome(list, ids, { trial: result.trial, status: result.status, gainPct: gains.length ? Math.max(...gains) : undefined, cause: result.cause }, now);
+  const on = { champion: readState(d.cfg.stateDir).champion?.label, sdk: sdkVersion(d.cfg.venv) };
+  const changed = applyOutcome(list, ids, { trial: result.trial, status: result.status, gainPct: gains.length ? Math.max(...gains) : undefined, cause: result.cause, on }, now);
   if (!changed.length) return result;
   writeTechniques(d.cfg.stateDir, list);
   try {
-    writeBlock(path.resolve(d.cfg.workspace, r.knowledge), list, now);
+    writeBlock(path.resolve(d.cfg.workspace, r.knowledge), list, now, on);
   } catch {
     // the library is a convenience copy; the technique list is the record
   }
@@ -348,7 +349,12 @@ export function preTrialRefusal(ledger: Ledger, cfg: LoomConfig, input: TryInput
   if (input.perfExemptReason !== undefined && !input.fix) return "perfExemptReason applies only to a correctness fix (fix: true)";
   if (input.perfExemptReason !== undefined && !input.perfExemptReason.trim()) return "perfExemptReason must say why this fix may be slower";
   // Research techniques (T1, T2, ... in KNOWLEDGE.md) count as ideas too: a trial that cites one updates it.
-  const known = new Set([...ledger.notes(["idea"]).map((n) => n.id), ...readTechniques(cfg.stateDir).filter((t) => t.status === "open").map((t) => t.id)]);
+  // A closed one may be cited again once the champion or the SDK it was closed on has changed.
+  const on = { champion: readState(cfg.stateDir).champion?.label, sdk: sdkVersion(cfg.venv) };
+  const techniques = readTechniques(cfg.stateDir);
+  const shut = techniques.filter((t) => ideaIds(input).includes(t.id) && t.status === "closed" && !retestable(t, on));
+  if (shut.length) return `${shut.map((t) => `${t.id} is ${t.closedReason ?? "closed"}`).join("; ")}, on this champion and this SDK. Another mechanism for it is a new idea: record it with loom_note kind idea and cite that`;
+  const known = new Set([...ledger.notes(["idea"]).map((n) => n.id), ...techniques.filter((t) => t.status === "open" || t.status === "closed").map((t) => t.id)]);
   const unknown = ideaIds(input).filter((id) => !known.has(id));
   if (unknown.length) return `${unknown.join(", ")} ${unknown.length > 1 ? "are" : "is"} not one of your recorded ideas or an open research technique (loom_note kind idea, or the T ids in KNOWLEDGE.md)`;
   if (input.lead && input.idea) return "a trial is either your own idea or a lead, not both";

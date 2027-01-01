@@ -168,7 +168,7 @@ test("presets: extends per role, user presets by name, a cycle or a wrong name r
   assert.throws(() => loadPreset("a", { root: ROOT, env, home: "/h" }), /circle \(a -> b -> a\)/);
   assert.throws(() => loadPreset("c", { root: ROOT, env, home: "/h" }), /its name is "wrong"/);
   assert.throws(() => loadPreset("nope", { root: ROOT, env, home: "/h" }), /no preset nope/);
-  assert.deepEqual(listPresets({ root: ROOT, env, home: "/h" }).map((f) => `${f.name}:${f.source}`), ["a:user", "b:user", "balanced:shipped", "c:user", "lite:shipped", "lite-astra:user", "premium:shipped"]);
+  assert.deepEqual(listPresets({ root: ROOT, env, home: "/h" }).map((f) => `${f.name}:${f.source}`), ["a:user", "adaptive:shipped", "b:user", "balanced:shipped", "c:user", "lite:shipped", "lite-astra:user", "premium:shipped"]);
   const { registry } = loadRegistry({ root: ROOT, env, home: "/h" });
   const bad = checkPreset({ ...p, roles: { ...p.roles, records: { model: "worker", effort: "low", escalate: ["worker"] } } } as any, registry, loadRoles({ root: ROOT }));
   assert.deepEqual(bad.errors, ["roles.records.escalate: escalates to its own model worker", "roles.records.effort: worker on agy takes xhigh, not low"]);

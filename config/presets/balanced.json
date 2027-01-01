@@ -55,7 +55,7 @@
       { "id": "requested", "description": "The worker asks for escalation with supporting evidence.", "signal": "request" }
     ]
   },
-  "budgets": { "escalationsPerDay": 30, "escalationsPerTask": 2 },
+  "budgets": { "day": { "escalations": 30 } },
   "fallback": { "backend": "never", "model": "never", "maxTier": "premium" },
   "review": { "required": ["verification-assumptions", "correctness-meaning", "trusted-boundary", "acceptance-criteria", "tolerance-weakening", "hardware-model", "inconclusive-to-rejection"], "by": "assumption-review" },
   "discovery": { "panel": [{ "model": "astra", "asks": "derive" }, { "model": "strategist", "asks": "hardware" }, { "model": "worker", "asks": "prior-work" }] }

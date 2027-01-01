@@ -29,6 +29,24 @@ export type ReviewKind = (typeof REVIEW_KINDS)[number];
 /** Where an escalation trigger's evidence comes from (lib/routing/escalation.ts). */
 export const SIGNALS = ["streak", "family-rejects", "bound-contradiction", "composition-regression", "review", "request"] as const;
 
+/** The adaptive controller's states (lib/routing/adaptive.ts); the first five each run under a static preset. */
+export const STATES = ["triage", "exploit", "investigate", "discover", "validate", "complete", "blocked"] as const;
+export type AdaptiveState = (typeof STATES)[number];
+export const POLICY_STATES = ["triage", "exploit", "investigate", "discover", "validate"] as const;
+export type PolicyState = (typeof POLICY_STATES)[number];
+
+/** The adaptive preset's economic preferences: the same controller with other policies and thresholds. */
+export const PREFERENCES = ["economy", "balanced", "performance"] as const;
+export type Preference = (typeof PREFERENCES)[number];
+
+/** Budget levels, narrowest first; every level that sets a limit applies (lib/routing/budget.ts). */
+export const BUDGET_LEVELS = ["assignment", "hypothesis", "lane", "campaign", "project", "day"] as const;
+export type BudgetLevel = (typeof BUDGET_LEVELS)[number];
+
+/** What a budget counts. usd: billed, else API-equivalent estimated, spend; quota: a subscription's own units. */
+export const BUDGET_KEYS = ["usd", "quota", "inputTokens", "outputTokens", "gpuMinutes", "wallMinutes", "experiments", "escalations", "specialists", "concurrent"] as const;
+export type BudgetKey = (typeof BUDGET_KEYS)[number];
+
 const lit = <T extends readonly string[]>(xs: T, description?: string) => Type.Union(xs.map((x) => Type.Literal(x)) as any, description ? { description } : {});
 const Slug = Type.String({ pattern: "^[a-z][a-z0-9-]{0,47}$" });
 const Count = Type.Integer({ minimum: 0 });
@@ -54,13 +72,45 @@ export const BackendEntrySchema = Type.Object(
   { additionalProperties: false },
 );
 
+const Price = Type.Number({ minimum: 0 });
+
 export const PricingSchema = Type.Object(
   {
-    input: Type.Number({ minimum: 0 }),
-    output: Type.Number({ minimum: 0 }),
-    cacheRead: Type.Optional(Type.Number({ minimum: 0 })),
-    cacheWrite: Type.Optional(Type.Number({ minimum: 0 })),
+    version: Type.Optional(Type.Integer({ minimum: 1, description: "Raised whenever a price changes; each cost record names the version it used." })),
+    input: Price,
+    output: Price,
+    cacheRead: Type.Optional(Price),
+    cacheWrite: Type.Optional(Price),
+    reasoning: Type.Optional(lit(["output", "unbilled"] as const, "How reasoning tokens are billed: as output (the usual), or not at all.")),
+    longContext: Type.Optional(
+      Type.Array(Type.Object({ aboveTokens: Type.Integer({ minimum: 1 }), input: Price, output: Price, cacheRead: Type.Optional(Price) }, { additionalProperties: false }), { description: "Prices for a request whose prompt is above a size." }),
+    ),
+    billing: Type.Optional(lit(["api", "gateway", "subscription"] as const, "api: these prices are billed; gateway: a proxy bills its own way, so costs from these prices are estimates; subscription: a quota, costs are API-equivalent estimates.")),
     unit: Type.Literal("USD per 1M tokens"),
+    source: Type.String({ minLength: 1 }),
+    date: Type.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
+  },
+  { additionalProperties: false },
+);
+
+export const QuotaSchema = Type.Object(
+  {
+    unit: lit(["requests", "tokens", "usd", "messages"] as const),
+    limit: Type.Optional(Amount),
+    window: lit(["hour", "5h", "day", "week", "month"] as const),
+    note: Type.Optional(Type.String()),
+  },
+  { additionalProperties: false, description: "A subscription's limit. Never taken as unlimited: without a limit, quota use is counted and reported, not assumed free." },
+);
+
+/** What this machine observed, as a prior when its own records are too few (lib/routing/learn.ts). */
+export const ObservedSchema = Type.Object(
+  {
+    assignments: Count,
+    latencySec: Type.Optional(Type.Number({ minimum: 0 })),
+    usdPerAssignment: Type.Optional(Type.Number({ minimum: 0 })),
+    successRate: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
+    escalationRate: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
     source: Type.String({ minLength: 1 }),
     date: Type.String({ pattern: "^\\d{4}-\\d{2}-\\d{2}$" }),
   },
@@ -81,6 +131,9 @@ export const ModelSchema = Type.Object(
     backends: Type.Record(Type.String(), BackendEntrySchema),
     fallback: Type.Optional(Type.Array(Slug, { description: "Models that may stand in when this one cannot run, if the preset allows it (fallback.model \"declared\")." })),
     pricing: Type.Optional(PricingSchema),
+    quota: Type.Optional(QuotaSchema),
+    rateLimits: Type.Optional(Type.Object({ requestsPerMinute: Type.Optional(Count), tokensPerMinute: Type.Optional(Count) }, { additionalProperties: false })),
+    observed: Type.Optional(ObservedSchema),
     available: Type.Optional(Type.Boolean()),
     reason: Type.Optional(Type.String()),
     notes: Type.Optional(Type.String()),
@@ -126,18 +179,13 @@ export const RoleRouteSchema = Type.Object(
   { additionalProperties: false },
 );
 
+export const LimitsSchema = Type.Object(
+  Object.fromEntries(BUDGET_KEYS.map((k) => [k, Type.Optional(Amount)])) as Record<BudgetKey, any>,
+  { additionalProperties: false, description: "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted." },
+);
+
 export const BudgetsSchema = Type.Object(
-  {
-    usdPerDay: Type.Optional(Amount),
-    inputTokensPerDay: Type.Optional(Amount),
-    outputTokensPerDay: Type.Optional(Amount),
-    cachedTokensPerDay: Type.Optional(Amount),
-    wallMinPerTask: Type.Optional(Amount),
-    gpuMinPerDay: Type.Optional(Amount),
-    hardwareExperimentsPerDay: Type.Optional(Amount),
-    escalationsPerDay: Type.Optional(Amount),
-    escalationsPerTask: Type.Optional(Amount),
-  },
+  Object.fromEntries(BUDGET_LEVELS.map((l) => [l, Type.Optional(LimitsSchema)])) as Record<BudgetLevel, any>,
   { additionalProperties: false },
 );
 
@@ -151,6 +199,60 @@ export const PanelistSchema = Type.Object(
   { additionalProperties: false },
 );
 
+export const PreferenceSchema = Type.Object(
+  {
+    description: Type.String({ minLength: 1 }),
+    policies: Type.Object(Object.fromEntries(POLICY_STATES.map((st) => [st, Slug])) as Record<PolicyState, any>, { additionalProperties: false, description: "The static preset each state runs under." }),
+    proactive: Type.Boolean({ description: "Route high-leverage work to the stronger model at once, without a cheaper one failing first." }),
+    panel: Count,
+    distinctFailureThreshold: Type.Optional(Type.Integer({ minimum: 1 })),
+    exploration: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
+
+export const AdaptiveSchema = Type.Object(
+  {
+    preference: lit(PREFERENCES),
+    preferences: Type.Object(Object.fromEntries(PREFERENCES.map((p) => [p, PreferenceSchema])) as Record<Preference, any>, { additionalProperties: false }),
+    routing: Type.Object(
+      {
+        laneLocal: Type.Boolean({ description: "State per lane (and per hypothesis family within it), not per campaign." }),
+        deterministicFirst: Type.Boolean({ description: "An assignment a harness tool can answer runs as that tool (tier 0), not as a model." }),
+        verificationAware: Type.Boolean(),
+        proactiveEscalation: Type.Boolean(),
+        automaticDeescalation: Type.Boolean(),
+        distinctFailureThreshold: Type.Integer({ minimum: 1, description: "Materially distinct approaches failing the same way before EXPLOIT turns to INVESTIGATE." }),
+      },
+      { additionalProperties: false },
+    ),
+    stability: Type.Object(
+      {
+        minAssignmentsBeforeReturn: Type.Integer({ minimum: 0, description: "Hysteresis: assignments in a state before going back to the one it came from." }),
+        maxTransitionsPerDay: Type.Integer({ minimum: 1 }),
+        maxSpecialistAssignments: Type.Integer({ minimum: 1, description: "Assignments a stronger model gets per escalation before the work is handed back." }),
+        maxDiscoverRounds: Type.Integer({ minimum: 1, description: "DISCOVER rounds in one scope; each after the first needs new evidence." }),
+        discrepancySigmas: Type.Number({ minimum: 0, description: "Measured against predicted beyond this many standard uncertainties is a discrepancy." }),
+        blockedRecheckMinutes: Type.Number({ minimum: 0 }),
+      },
+      { additionalProperties: false },
+    ),
+    deterministic: Type.Object({ kinds: Type.Array(Slug, { description: "Assignment kinds a harness tool answers (tier 0)." }) }, { additionalProperties: false }),
+    budgets: Type.Optional(BudgetsSchema),
+    frontier: Type.Object(
+      {
+        models: Type.Array(Slug, { description: "The specialists whose assignments count against the reserve." }),
+        reserveFraction: Type.Number({ minimum: 0, maximum: 1, description: "Kept for frontier work: other work may not spend it. Not a target to spend." }),
+        requireEscalationReason: Type.Boolean(),
+      },
+      { additionalProperties: false },
+    ),
+    exploration: Type.Object({ enabled: Type.Boolean(), budgetFraction: Type.Number({ minimum: 0, maximum: 1 }) }, { additionalProperties: false }),
+    learning: Type.Object({ enabled: Type.Boolean(), mode: lit(["off", "shadow", "empirical"] as const), minimumObservations: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
+  },
+  { additionalProperties: false },
+);
+
 export const PresetSchema = Type.Object(
   {
     $schema: Type.Optional(Type.String()),
@@ -160,7 +262,8 @@ export const PresetSchema = Type.Object(
     objective: Type.Optional(Type.String()),
     extends: Type.Optional(Slug),
     defaults: Type.Optional(Type.Object({ effort: Type.Optional(EffortSpecSchema) }, { additionalProperties: false })),
-    roles: Type.Record(Type.String(), RoleRouteSchema),
+    roles: Type.Optional(Type.Record(Type.String(), RoleRouteSchema, { description: "Every role of the catalog (a static preset); absent in an adaptive preset, whose states run under static ones." })),
+    adaptive: Type.Optional(AdaptiveSchema),
     coverage: Type.Optional(Type.Object({ A: Type.Optional(lit(["primary", "escalation"] as const)), B: Type.Optional(lit(["primary", "escalation"] as const)), C: Type.Optional(lit(["primary", "escalation"] as const)) }, { additionalProperties: false })),
     mix: Type.Optional(Type.Record(Type.String(), Type.Number({ minimum: 0, maximum: 1 }), { description: "The share of runs per model this preset aims at over a large workload: reported, never forced." })),
     concurrency: Type.Optional(Type.Object({ overseers: Type.Optional(Count), workers: Type.Optional(Count), perModel: Type.Optional(Type.Record(Type.String(), Count)) }, { additionalProperties: false })),
@@ -180,6 +283,9 @@ export const RoleOverrideSchema = Type.Partial(RoleRouteSchema);
 export const ProjectRoutingSchema = Type.Object(
   {
     preset: Type.Optional(Type.String({ minLength: 1 })),
+    preference: Type.Optional(lit(PREFERENCES, "An adaptive preset's economic preference.")),
+    campaign: Type.Optional(Slug),
+    objective: Type.Optional(Type.Object({ targetImprovementPct: Type.Optional(Type.Number({ minimum: 0 })), deadline: Type.Optional(Type.String({ description: "An ISO time, or a duration such as 8h." })) }, { additionalProperties: false })),
     role: Type.Optional(Slug),
     coverage: Type.Optional(lit(COVERAGE)),
     roles: Type.Optional(Type.Record(Type.String(), RoleOverrideSchema)),
@@ -199,6 +305,10 @@ export type RolesCatalog = Static<typeof RolesSchema>;
 export type RoleRoute = Static<typeof RoleRouteSchema>;
 export type RoleOverride = Static<typeof RoleOverrideSchema>;
 export type Budgets = Static<typeof BudgetsSchema>;
+export type Limits = Static<typeof LimitsSchema>;
+export type Pricing = Static<typeof PricingSchema>;
+export type Adaptive = Static<typeof AdaptiveSchema>;
+export type PreferenceCfg = Static<typeof PreferenceSchema>;
 export type Preset = Static<typeof PresetSchema>;
 export type ProjectRouting = Static<typeof ProjectRoutingSchema>;
 export type EffortSpec = Static<typeof EffortSpecSchema>;

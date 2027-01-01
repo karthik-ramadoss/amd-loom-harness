@@ -13,8 +13,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { checkPreset, effortRank, loadPreset, loadRegistry, loadRoles, schemaErrors } from "./load.ts";
-import { BACKENDS, type Backend, COVERAGE, type Coverage, type Effort, type EffortSpec, type ModelEntry, type Preset, type ProjectRouting, ProjectRoutingSchema, type Registry, type RoleOverride, type RolesCatalog, TIERS } from "./schema.ts";
+import { checkPreset, effortRank, loadPolicies, loadPreset, loadRegistry, loadRoles, schemaErrors } from "./load.ts";
+import { BACKENDS, type Backend, type Budgets, COVERAGE, type Coverage, type Effort, type EffortSpec, type ModelEntry, POLICY_STATES, type PolicyState, type Preference, PREFERENCES, type Preset, type ProjectRouting, ProjectRoutingSchema, type Registry, type RoleOverride, type RolesCatalog, TIERS } from "./schema.ts";
 
 /** What the command line says (`--preset`, `--role`, `--coverage`, `--role-model`), also carried to child processes in $LOOM_ROUTING. */
 export interface RuntimeRouting {
@@ -22,6 +22,14 @@ export interface RuntimeRouting {
   role?: string;
   coverage?: Coverage;
   roles?: Record<string, RoleOverride>;
+  /** An adaptive preset's preference (--preference). */
+  preference?: Preference;
+  /** The adaptive state a child runs in (set by the controller, lib/routing/adaptive.ts). */
+  state?: PolicyState;
+  /** Budgets from the command line (--api-budget-usd, --gpu-budget-minutes, ...): a campaign's, narrowing the rest. */
+  budgets?: Budgets;
+  objective?: { targetImprovementPct?: number; deadline?: string };
+  campaign?: string;
 }
 
 /** What is on this machine: the CLIs, pi's models, files (a Codex profile). Injected in tests. */
@@ -54,10 +62,21 @@ export function realProbe(env: NodeJS.ProcessEnv = process.env, home = os.homedi
   };
 }
 
+/** A selected adaptive preset: its preference, the state asked about, and the static presets its states run under. */
+export interface AdaptiveContext {
+  preset: Preset;
+  preference: Preference;
+  preferenceFrom: Source;
+  state: PolicyState;
+  policies: Record<string, Preset>;
+}
+
 export interface RoutingContext {
   registry: Registry;
   roles: RolesCatalog;
+  /** The static preset routes come from: the selected one, or, under an adaptive preset, its state's. */
   preset: Preset;
+  adaptive?: AdaptiveContext;
   project: ProjectRouting;
   runtime: RuntimeRouting;
   probe: Probe;
@@ -85,9 +104,20 @@ export function routingContext(o: { root: string; project?: unknown; runtime?: R
   const load = { root: o.root, env: o.env, home: o.home, read: o.read, exists: o.exists, list: o.list };
   const { registry, files } = loadRegistry({ ...load, project: project.models });
   const roles = loadRoles({ ...load, slots: project.slots });
-  const preset = loadPreset(sel.name, load);
-  const check = checkPreset(preset, registry, roles);
-  if (check.errors.length) throw new Error(`preset ${preset.name} does not fit the registry and roles:\n  ${check.errors.join("\n  ")}`);
+  const selected = loadPreset(sel.name, load);
+  const check = checkPreset(selected, registry, roles);
+  let adaptive: AdaptiveContext | undefined;
+  if (selected.adaptive) {
+    const { policies, errors } = loadPolicies(selected, load, registry, roles);
+    check.errors.push(...errors);
+    const pref = runtime.preference ?? project.preference;
+    if (pref && !(PREFERENCES as readonly string[]).includes(pref)) throw new Error(`--preference ${pref}: one of ${PREFERENCES.join(", ")}`);
+    if (runtime.state && !(POLICY_STATES as readonly string[]).includes(runtime.state)) throw new Error(`adaptive state ${runtime.state}: one of ${POLICY_STATES.join(", ")}`);
+    const preference = pref ?? selected.adaptive.preference;
+    adaptive = { preset: selected, preference, preferenceFrom: runtime.preference ? "runtime" : project.preference ? "project" : "preset", state: runtime.state ?? "triage", policies };
+  } else if (runtime.preference || project.preference) throw new Error(`--preference is for an adaptive preset; ${selected.name} is static`);
+  if (check.errors.length) throw new Error(`preset ${selected.name} does not fit the registry and roles:\n  ${check.errors.join("\n  ")}`);
+  const preset = adaptive ? adaptive.policies[selected.adaptive!.preferences[adaptive.preference].policies[adaptive.state]] : selected;
   for (const [role, r] of Object.entries(runtime.roles ?? {})) {
     if (!roles.roles[role]) throw new Error(`--role-model ${role}: no such role (loom-pi routing roles lists them)`);
     if (r.model && !registry.models[r.model]) throw new Error(`--role-model ${role}=${r.model}: no model ${r.model} in the registry (${Object.keys(registry.models).join(", ")})`);
@@ -99,9 +129,18 @@ export function routingContext(o: { root: string; project?: unknown; runtime?: R
   if (project.role && !roles.roles[project.role]) throw new Error(`loom-distro.json routing.role: no role ${project.role}`);
   if (runtime.role && !roles.roles[runtime.role]) throw new Error(`--role ${runtime.role}: no such role`);
   // The configuration, not the question: a lane's role and coverage are not part of it, its overrides are.
+  // An adaptive preset's version covers every policy it can run under, not only the current state's.
   const { role: _r, coverage: _c, ...projectCfg } = { ...project, preset: sel.name };
-  const hash = createHash("sha256").update(JSON.stringify([registry, roles, preset, projectCfg, runtime.roles ?? {}])).digest("hex").slice(0, 12);
-  return { registry, roles, preset, project, runtime, probe: o.probe ?? realProbe(o.env, o.home), hash, files };
+  const presets = adaptive ? [selected, ...Object.keys(adaptive.policies).sort().map((n) => adaptive!.policies[n])] : [selected];
+  const hash = createHash("sha256").update(JSON.stringify([registry, roles, presets, projectCfg, runtime.roles ?? {}, adaptive?.preference ?? null])).digest("hex").slice(0, 12);
+  return { registry, roles, preset, adaptive, project, runtime, probe: o.probe ?? realProbe(o.env, o.home), hash, files };
+}
+
+/** The same routing in another adaptive state: its preset is that state's policy. A static context is returned as is. */
+export function inState(ctx: RoutingContext, state: PolicyState): RoutingContext {
+  if (!ctx.adaptive) return ctx;
+  const name = ctx.adaptive.preset.adaptive!.preferences[ctx.adaptive.preference].policies[state];
+  return { ...ctx, preset: ctx.adaptive.policies[name], adaptive: { ...ctx.adaptive, state } };
 }
 
 /** $LOOM_ROUTING: the runtime routing a parent process passed on. */
@@ -173,6 +212,8 @@ export interface Route {
   notes: string[];
   /** Independent review: the models the author used, which this route must not be. */
   excluded?: string[];
+  /** Under an adaptive preset: its name, preference and the state whose policy (`preset`) this route came from. */
+  adaptive?: { preset: string; version: number; preference: Preference; state: PolicyState };
 }
 
 export class RouteError extends Error {
@@ -366,6 +407,7 @@ function finish(
     coverageFrom: o.coverageFrom,
     preset: ctx.preset.name,
     presetVersion: ctx.preset.version,
+    ...(ctx.adaptive ? { adaptive: { preset: ctx.adaptive.preset.name, version: ctx.adaptive.preset.version, preference: ctx.adaptive.preference, state: ctx.adaptive.state } } : {}),
     configHash: ctx.hash,
     model: o.alias,
     modelName: o.m.name,

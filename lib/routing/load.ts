@@ -162,7 +162,8 @@ export function loadPreset(name: string, o: LoadOpts): Preset {
     if (!p.extends) return p;
     const parent = raw(p.extends);
     const { extends: _, ...own } = p;
-    return { ...overlay(parent, { ...own, roles: undefined }), roles: { ...parent.roles, ...own.roles }, name: own.name, version: own.version };
+    const merged = { ...overlay(parent, { ...own, roles: undefined }), name: own.name, version: own.version };
+    return parent.roles || own.roles ? { ...merged, roles: { ...parent.roles, ...own.roles } } : merged;
   };
   const p = raw(name);
   const errors = schemaErrors(PresetSchema, p, `preset ${name}`);
@@ -178,8 +179,11 @@ export function checkPreset(p: Preset, reg: Registry, cat: RolesCatalog): { erro
     if (!reg.models[m]) errors.push(`${where}: no model ${m} in the registry`);
     return reg.models[m];
   };
-  for (const role of Object.keys(cat.roles)) if (!p.roles[role]) errors.push(`roles.${role}: not routed (every role of config/roles.json needs a model)`);
-  for (const [role, r] of Object.entries(p.roles)) {
+  if (p.adaptive && p.roles) errors.push("roles: an adaptive preset has none of its own; its states run under the static presets of adaptive.preferences");
+  if (!p.adaptive && !p.roles) errors.push("roles: missing (a static preset routes every role)");
+  if (!p.adaptive) for (const role of Object.keys(cat.roles)) if (!p.roles?.[role]) errors.push(`roles.${role}: not routed (every role of config/roles.json needs a model)`);
+  for (const m of p.adaptive?.frontier.models ?? []) model(m, "adaptive.frontier.models");
+  for (const [role, r] of Object.entries(p.roles ?? {})) {
     if (!cat.roles[role]) errors.push(`roles.${role}: no such role in the catalog`);
     const m = model(r.model, `roles.${role}.model`);
     for (const e of r.escalate ?? []) model(e, `roles.${role}.escalate`);
@@ -198,6 +202,31 @@ export function checkPreset(p: Preset, reg: Registry, cat: RolesCatalog): { erro
   const ids = (p.escalation?.triggers ?? []).map((t) => t.id);
   if (new Set(ids).size !== ids.length) errors.push("escalation.triggers: an id is used twice");
   return { errors, warnings };
+}
+
+/**
+ * An adaptive preset's policies, loaded and checked: each a static preset that fits the registry and catalog. Returns
+ * them by name, with the errors of any that does not.
+ */
+export function loadPolicies(p: Preset, o: LoadOpts, reg: Registry, cat: RolesCatalog): { policies: Record<string, Preset>; errors: string[] } {
+  const policies: Record<string, Preset> = {};
+  const errors: string[] = [];
+  const names = [...new Set(Object.values(p.adaptive?.preferences ?? {}).flatMap((x) => Object.values(x.policies) as string[]))];
+  for (const n of names) {
+    try {
+      const q = loadPreset(n, o);
+      if (q.adaptive) {
+        errors.push(`adaptive.preferences: ${n} is adaptive itself; a state runs under a static preset`);
+        continue;
+      }
+      const c = checkPreset(q, reg, cat);
+      errors.push(...c.errors.map((e) => `policy ${n}: ${e}`));
+      policies[n] = q;
+    } catch (e) {
+      errors.push(`adaptive.preferences: ${(e as Error).message.split("\n")[0]}`);
+    }
+  }
+  return { policies, errors };
 }
 
 /** The rank of an effort (EFFORTS' order). */

@@ -265,6 +265,11 @@
                     "date"
                   ],
                   "properties": {
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Raised whenever a price changes; each cost record names the version it used."
+                    },
                     "input": {
                       "type": "number",
                       "minimum": 0
@@ -281,9 +286,194 @@
                       "type": "number",
                       "minimum": 0
                     },
+                    "reasoning": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "output"
+                        },
+                        {
+                          "type": "string",
+                          "const": "unbilled"
+                        }
+                      ],
+                      "description": "How reasoning tokens are billed: as output (the usual), or not at all."
+                    },
+                    "longContext": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "aboveTokens",
+                          "input",
+                          "output"
+                        ],
+                        "properties": {
+                          "aboveTokens": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "input": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "output": {
+                            "type": "number",
+                            "minimum": 0
+                          },
+                          "cacheRead": {
+                            "type": "number",
+                            "minimum": 0
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      "description": "Prices for a request whose prompt is above a size."
+                    },
+                    "billing": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "api"
+                        },
+                        {
+                          "type": "string",
+                          "const": "gateway"
+                        },
+                        {
+                          "type": "string",
+                          "const": "subscription"
+                        }
+                      ],
+                      "description": "api: these prices are billed; gateway: a proxy bills its own way, so costs from these prices are estimates; subscription: a quota, costs are API-equivalent estimates."
+                    },
                     "unit": {
                       "type": "string",
                       "const": "USD per 1M tokens"
+                    },
+                    "source": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "date": {
+                      "type": "string",
+                      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "quota": {
+                  "type": "object",
+                  "required": [
+                    "unit",
+                    "window"
+                  ],
+                  "properties": {
+                    "unit": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "requests"
+                        },
+                        {
+                          "type": "string",
+                          "const": "tokens"
+                        },
+                        {
+                          "type": "string",
+                          "const": "usd"
+                        },
+                        {
+                          "type": "string",
+                          "const": "messages"
+                        }
+                      ]
+                    },
+                    "limit": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "window": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "const": "hour"
+                        },
+                        {
+                          "type": "string",
+                          "const": "5h"
+                        },
+                        {
+                          "type": "string",
+                          "const": "day"
+                        },
+                        {
+                          "type": "string",
+                          "const": "week"
+                        },
+                        {
+                          "type": "string",
+                          "const": "month"
+                        }
+                      ]
+                    },
+                    "note": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false,
+                  "description": "A subscription's limit. Never taken as unlimited: without a limit, quota use is counted and reported, not assumed free."
+                },
+                "rateLimits": {
+                  "type": "object",
+                  "properties": {
+                    "requestsPerMinute": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "tokensPerMinute": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "observed": {
+                  "type": "object",
+                  "required": [
+                    "assignments",
+                    "source",
+                    "date"
+                  ],
+                  "properties": {
+                    "assignments": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "latencySec": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "usdPerAssignment": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "successRate": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "escalationRate": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
                     },
                     "source": {
                       "type": "string",
@@ -415,8 +605,7 @@
       "required": [
         "name",
         "version",
-        "description",
-        "roles"
+        "description"
       ],
       "properties": {
         "$schema": {
@@ -590,7 +779,1129 @@
               },
               "additionalProperties": false
             }
-          }
+          },
+          "description": "Every role of the catalog (a static preset); absent in an adaptive preset, whose states run under static ones."
+        },
+        "adaptive": {
+          "type": "object",
+          "required": [
+            "preference",
+            "preferences",
+            "routing",
+            "stability",
+            "deterministic",
+            "frontier",
+            "exploration",
+            "learning"
+          ],
+          "properties": {
+            "preference": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "const": "economy"
+                },
+                {
+                  "type": "string",
+                  "const": "balanced"
+                },
+                {
+                  "type": "string",
+                  "const": "performance"
+                }
+              ]
+            },
+            "preferences": {
+              "type": "object",
+              "required": [
+                "economy",
+                "balanced",
+                "performance"
+              ],
+              "properties": {
+                "economy": {
+                  "type": "object",
+                  "required": [
+                    "description",
+                    "policies",
+                    "proactive",
+                    "panel"
+                  ],
+                  "properties": {
+                    "description": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "policies": {
+                      "type": "object",
+                      "required": [
+                        "triage",
+                        "exploit",
+                        "investigate",
+                        "discover",
+                        "validate"
+                      ],
+                      "properties": {
+                        "triage": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "exploit": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "investigate": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "discover": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "validate": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "description": "The static preset each state runs under."
+                    },
+                    "proactive": {
+                      "type": "boolean",
+                      "description": "Route high-leverage work to the stronger model at once, without a cheaper one failing first."
+                    },
+                    "panel": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "distinctFailureThreshold": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "exploration": {
+                      "type": "boolean"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "balanced": {
+                  "type": "object",
+                  "required": [
+                    "description",
+                    "policies",
+                    "proactive",
+                    "panel"
+                  ],
+                  "properties": {
+                    "description": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "policies": {
+                      "type": "object",
+                      "required": [
+                        "triage",
+                        "exploit",
+                        "investigate",
+                        "discover",
+                        "validate"
+                      ],
+                      "properties": {
+                        "triage": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "exploit": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "investigate": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "discover": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "validate": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "description": "The static preset each state runs under."
+                    },
+                    "proactive": {
+                      "type": "boolean",
+                      "description": "Route high-leverage work to the stronger model at once, without a cheaper one failing first."
+                    },
+                    "panel": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "distinctFailureThreshold": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "exploration": {
+                      "type": "boolean"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "performance": {
+                  "type": "object",
+                  "required": [
+                    "description",
+                    "policies",
+                    "proactive",
+                    "panel"
+                  ],
+                  "properties": {
+                    "description": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "policies": {
+                      "type": "object",
+                      "required": [
+                        "triage",
+                        "exploit",
+                        "investigate",
+                        "discover",
+                        "validate"
+                      ],
+                      "properties": {
+                        "triage": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "exploit": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "investigate": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "discover": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        },
+                        "validate": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "description": "The static preset each state runs under."
+                    },
+                    "proactive": {
+                      "type": "boolean",
+                      "description": "Route high-leverage work to the stronger model at once, without a cheaper one failing first."
+                    },
+                    "panel": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "distinctFailureThreshold": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "exploration": {
+                      "type": "boolean"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "routing": {
+              "type": "object",
+              "required": [
+                "laneLocal",
+                "deterministicFirst",
+                "verificationAware",
+                "proactiveEscalation",
+                "automaticDeescalation",
+                "distinctFailureThreshold"
+              ],
+              "properties": {
+                "laneLocal": {
+                  "type": "boolean",
+                  "description": "State per lane (and per hypothesis family within it), not per campaign."
+                },
+                "deterministicFirst": {
+                  "type": "boolean",
+                  "description": "An assignment a harness tool can answer runs as that tool (tier 0), not as a model."
+                },
+                "verificationAware": {
+                  "type": "boolean"
+                },
+                "proactiveEscalation": {
+                  "type": "boolean"
+                },
+                "automaticDeescalation": {
+                  "type": "boolean"
+                },
+                "distinctFailureThreshold": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Materially distinct approaches failing the same way before EXPLOIT turns to INVESTIGATE."
+                }
+              },
+              "additionalProperties": false
+            },
+            "stability": {
+              "type": "object",
+              "required": [
+                "minAssignmentsBeforeReturn",
+                "maxTransitionsPerDay",
+                "maxSpecialistAssignments",
+                "maxDiscoverRounds",
+                "discrepancySigmas",
+                "blockedRecheckMinutes"
+              ],
+              "properties": {
+                "minAssignmentsBeforeReturn": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Hysteresis: assignments in a state before going back to the one it came from."
+                },
+                "maxTransitionsPerDay": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "maxSpecialistAssignments": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Assignments a stronger model gets per escalation before the work is handed back."
+                },
+                "maxDiscoverRounds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "DISCOVER rounds in one scope; each after the first needs new evidence."
+                },
+                "discrepancySigmas": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "Measured against predicted beyond this many standard uncertainties is a discrepancy."
+                },
+                "blockedRecheckMinutes": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false
+            },
+            "deterministic": {
+              "type": "object",
+              "required": [
+                "kinds"
+              ],
+              "properties": {
+                "kinds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                  },
+                  "description": "Assignment kinds a harness tool answers (tier 0)."
+                }
+              },
+              "additionalProperties": false
+            },
+            "budgets": {
+              "type": "object",
+              "properties": {
+                "assignment": {
+                  "type": "object",
+                  "properties": {
+                    "usd": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "quota": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "outputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "gpuMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "wallMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "experiments": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "escalations": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "specialists": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "concurrent": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
+                },
+                "hypothesis": {
+                  "type": "object",
+                  "properties": {
+                    "usd": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "quota": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "outputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "gpuMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "wallMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "experiments": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "escalations": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "specialists": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "concurrent": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
+                },
+                "lane": {
+                  "type": "object",
+                  "properties": {
+                    "usd": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "quota": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "outputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "gpuMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "wallMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "experiments": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "escalations": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "specialists": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "concurrent": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
+                },
+                "campaign": {
+                  "type": "object",
+                  "properties": {
+                    "usd": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "quota": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "outputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "gpuMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "wallMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "experiments": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "escalations": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "specialists": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "concurrent": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
+                },
+                "project": {
+                  "type": "object",
+                  "properties": {
+                    "usd": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "quota": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "outputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "gpuMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "wallMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "experiments": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "escalations": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "specialists": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "concurrent": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
+                },
+                "day": {
+                  "type": "object",
+                  "properties": {
+                    "usd": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "quota": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "outputTokens": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "gpuMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "wallMinutes": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "experiments": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "escalations": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "specialists": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "concurrent": {
+                      "anyOf": [
+                        {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
+                }
+              },
+              "additionalProperties": false
+            },
+            "frontier": {
+              "type": "object",
+              "required": [
+                "models",
+                "reserveFraction",
+                "requireEscalationReason"
+              ],
+              "properties": {
+                "models": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,47}$"
+                  },
+                  "description": "The specialists whose assignments count against the reserve."
+                },
+                "reserveFraction": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "description": "Kept for frontier work: other work may not spend it. Not a target to spend."
+                },
+                "requireEscalationReason": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            },
+            "exploration": {
+              "type": "object",
+              "required": [
+                "enabled",
+                "budgetFraction"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "budgetFraction": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              },
+              "additionalProperties": false
+            },
+            "learning": {
+              "type": "object",
+              "required": [
+                "enabled",
+                "mode",
+                "minimumObservations"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "mode": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "const": "off"
+                    },
+                    {
+                      "type": "string",
+                      "const": "shadow"
+                    },
+                    {
+                      "type": "string",
+                      "const": "empirical"
+                    }
+                  ]
+                },
+                "minimumObservations": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
         },
         "coverage": {
           "type": "object",
@@ -742,104 +2053,707 @@
         "budgets": {
           "type": "object",
           "properties": {
-            "usdPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "assignment": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "inputTokensPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "hypothesis": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "outputTokensPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "lane": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "cachedTokensPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "campaign": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "wallMinPerTask": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "project": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "gpuMinPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "day": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "hardwareExperimentsPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "escalationsPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "escalationsPerTask": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             }
           },
           "additionalProperties": false
@@ -997,6 +2911,41 @@
           "type": "string",
           "minLength": 1
         },
+        "preference": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "economy"
+            },
+            {
+              "type": "string",
+              "const": "balanced"
+            },
+            {
+              "type": "string",
+              "const": "performance"
+            }
+          ],
+          "description": "An adaptive preset's economic preference."
+        },
+        "campaign": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,47}$"
+        },
+        "objective": {
+          "type": "object",
+          "properties": {
+            "targetImprovementPct": {
+              "type": "number",
+              "minimum": 0
+            },
+            "deadline": {
+              "type": "string",
+              "description": "An ISO time, or a duration such as 8h."
+            }
+          },
+          "additionalProperties": false
+        },
         "role": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9-]{0,47}$"
@@ -1119,104 +3068,707 @@
         "budgets": {
           "type": "object",
           "properties": {
-            "usdPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "assignment": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "inputTokensPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "hypothesis": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "outputTokensPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "lane": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "cachedTokensPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "campaign": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "wallMinPerTask": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "project": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             },
-            "gpuMinPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+            "day": {
+              "type": "object",
+              "properties": {
+                "usd": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "hardwareExperimentsPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+                "quota": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "escalationsPerDay": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+                "inputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "escalationsPerTask": {
-              "anyOf": [
-                {
-                  "type": "number",
-                  "minimum": 0
+                "outputTokens": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
-                {
-                  "type": "null"
+                "gpuMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "wallMinutes": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "experiments": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "escalations": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "specialists": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "concurrent": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
-              ]
+              },
+              "additionalProperties": false,
+              "description": "Limits at one level. null or absent: no limit of this level's own; wider levels and existing authorizations still apply, and nothing is granted."
             }
           },
           "additionalProperties": false

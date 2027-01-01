@@ -1,8 +1,9 @@
 /**
  * Routing in a lane's session (docs/routing.md "Lanes"), only when an execution preset is selected: the session is
  * charged to its budget while it runs and paused when that is spent (lib/routing/lanerun.ts), the agent is told when the
- * lane's state moved and what that state calls for, and loom_handoff gives it one bounded question to the model the
- * routing picks. Without a preset there is no tool and nothing here runs.
+ * lane's state moved and what that state calls for, loom_handoff gives one bounded question to the model the routing
+ * picks, and loom_round asks several models the same question separately. Without a preset there are no such tools and
+ * nothing here runs.
  */
 
 import * as fs from "node:fs";
@@ -17,13 +18,16 @@ import { post } from "../lib/inbox.ts";
 import { JobStore } from "../lib/jobs.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { pauseRun } from "../lib/pause.ts";
+import { DIRECTIONS } from "../lib/routing/adaptive.ts";
 import { type Handoff, formatHandoff, handoffErrors } from "../lib/routing/handoff.ts";
 import { type LaneSession, chargeLane, transitionText } from "../lib/routing/lanerun.ts";
+import { openRound, startRound } from "../lib/routing/rounds.ts";
 import { COVERAGE } from "../lib/routing/schema.ts";
 import { RUN_ENV, SlotRefused, slotRouting } from "../lib/routing/slots.ts";
 import { getTrace, traceEmit } from "../lib/shared.ts";
 
 const text = (t: string, details: unknown = {}) => ({ content: [{ type: "text" as const, text: t }], details });
+const TOOLS = ["loom_handoff", "loom_round"];
 /** Reading a session's use costs a file read: not after every turn. */
 const CHARGE_EVERY_MS = 3 * 60_000;
 
@@ -84,7 +88,7 @@ export default function (pi: ExtensionAPI) {
     if (!on) {
       cfg = undefined;
       const active = (pi as any).getActiveTools?.() as string[] | undefined;
-      if (active?.includes("loom_handoff")) (pi as any).setActiveTools(active.filter((n) => n !== "loom_handoff"));
+      if (active?.some((n) => TOOLS.includes(n))) (pi as any).setActiveTools(active.filter((n) => !TOOLS.includes(n)));
       return;
     }
     piId = ctx.sessionManager?.getSessionId?.();
@@ -151,6 +155,37 @@ export default function (pi: ExtensionAPI) {
       new JobStore(path.join(cfg.stateDir, "jobs")).start({ name: job, cmd: `node --disable-warning=ExperimentalWarning "${HARNESS_ROOT}/scripts/companion-run.mjs" "${req}"`, cwd: cfg.workspace });
       new Ledger(cfg.ledgerPath).append({ kind: "consult", label: `${role}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, verdict: "started" });
       return text(`${d.id}: ${d.role} on ${d.model} (${d.backend}, ${d.effort}${d.level ? `, escalation level ${d.level}` : ""}) is working on it in the background (job ${job}): ${d.reasons.join("; ")}. Its answer arrives as a message and is saved to ${prep.file}; do not poll.`, { job, decision: d.id, id: prep.id });
+    },
+  });
+
+  pi.registerTool({
+    name: "loom_round",
+    label: "Discovery round",
+    description:
+      "An independent discovery round: several different models get the same question and facts separately, each from another angle (first principles, hardware, prior work, other designs), and none sees another's answer. Their proposals are opened together and compared: which several reached alone, which one only, what the records already have. New ones become open opportunities. Give facts only: a hypothesis, failed attempts or a favourite would make it one answer. Background; the comparison arrives as a message.",
+    promptGuidelines: [
+      "Use loom_round when the lane is in discover, when a level of the search is used up, or when what limits it is an assumption nobody has questioned; loom_handoff is for one question to one model. Agreement between models is not evidence: test the cheapest falsifier of a proposal before building it.",
+    ],
+    parameters: Type.Object({
+      objective: Type.String({ description: "What should become faster, in one sentence" }),
+      question: Type.String({ description: "The question, without a hint at the answer you expect" }),
+      direction: Type.Optional(Type.String({ description: "mechanism, bound or assumptions (default: what the lane's state asks for)" })),
+      constraints: list("What must not change"),
+      facts: Type.Optional(Type.Array(Type.Object({ text: Type.String(), ref: Type.String() }), { description: "Verified facts, each with its record" })),
+      measurements: list("Numbers with their uncertainty"),
+      sources: list("Files and lines, profiles, documents to read"),
+    }),
+    async execute(_id, p: any) {
+      if (!cfg) return text("no execution preset is selected here", { status: "refused" });
+      const { direction, ...brief } = p;
+      if (direction && !(DIRECTIONS as readonly string[]).includes(direction)) return text(`direction is ${DIRECTIONS.join(", ")}`, { status: "refused" });
+      try {
+        const { round, runs } = openRound(cfg, brief, { direction }, { trace: getTrace() });
+        const job = startRound(cfg, round, runs);
+        return text(`Round ${round.id} (${round.direction}) asks ${runs.map((r) => `${r.seat.model} (${r.seat.asks})`).join(", ")}${round.seats.some((x) => x.out) ? `; not asked: ${round.seats.filter((x) => x.out).map((x) => `${x.model} (${x.out})`).join("; ")}` : ""}. The comparison arrives as a message (job ${job}); do not poll, and do not read the answers of one before the others are in.`, { job, round: round.id });
+      } catch (e) {
+        return text((e as Error).message, { status: "refused" });
+      }
     },
   });
 }

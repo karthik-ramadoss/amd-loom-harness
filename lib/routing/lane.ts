@@ -96,7 +96,7 @@ export function newAgentRouting(o: Omit<Parameters<typeof laneRouting>[0], "pane
 }
 
 /** The state of a lane from its file, when it is one that runs something. */
-function laneStateOf(o: { stateDir?: string; read: (f: string) => string }, lane: string): PolicyState | undefined {
+export function laneStateOf(o: { stateDir?: string; read: (f: string) => string }, lane: string): PolicyState | undefined {
   try {
     const s = JSON.parse(o.read(path.join(o.stateDir!, "routing", "scopes", `${encodeURIComponent(scopeKey(lane))}.json`))).state;
     return (POLICY_STATES as readonly string[]).includes(s) ? s : undefined;

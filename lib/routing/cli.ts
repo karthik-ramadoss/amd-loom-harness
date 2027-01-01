@@ -8,7 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { formatExplain, formatPreset, formatPresetList } from "./format.ts";
 import { checkPreset, listPresets, loadPreset, loadRegistry, loadRoles } from "./load.ts";
-import { paneArgs, runtimeRouting } from "./lane.ts";
+import { laneStateOf, paneArgs, runtimeRouting } from "./lane.ts";
 import { RouteError, type RuntimeRouting, isCoverage, resolveRoute, routingContext } from "./resolve.ts";
 import { publishedSchema } from "./schema.ts";
 
@@ -101,7 +101,7 @@ export function presetsCmd(args: string[], io: CliIo): number {
 }
 
 /** `loom-pi routing ...`. Returns the exit code. */
-export function routingCmd(args: string[], io: CliIo & { json?: boolean; slot?: string; level?: number }): number {
+export function routingCmd(args: string[], io: CliIo & { json?: boolean; slot?: string; level?: number; stateDir?: string; lane?: string }): number {
   const [sub = "explain"] = args;
   const env = io.env ?? process.env;
   const home = io.home ?? os.homedir();
@@ -113,6 +113,8 @@ export function routingCmd(args: string[], io: CliIo & { json?: boolean; slot?: 
     return 0;
   }
   if (sub === "explain") {
+    // Under an adaptive preset the answer is the one of the state the lane is in.
+    if (!runtime.state && io.stateDir && io.lane) runtime.state = laneStateOf({ stateDir: io.stateDir, read: (f) => fs.readFileSync(f, "utf-8") }, io.lane);
     const ctx = routingContext({ root: io.root, project: io.rawCfg?.routing, runtime, env, home });
     if (!ctx) throw new Error("no preset selected: pass --preset NAME or set routing.preset in loom-distro.json (nothing is routed without one)");
     const role = runtime.role ?? (io.slot ? undefined : io.rawCfg?.routing?.role);

@@ -42,6 +42,8 @@ export interface Request {
   needs?: { gpuMinutes?: number; experiments?: number; wallMinutes?: number };
   /** The model is the role's own, never another on trial: a lane session, whose CLI is already chosen. */
   fixed?: boolean;
+  /** A seat of a discovery round (lib/routing/rounds.ts): its panel names the model. */
+  seat?: { round: string; model: string };
 }
 
 export interface Alternative {
@@ -204,7 +206,8 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
       } else why.push(`${q.leverage} is high-leverage work, but ${d.ctx.adaptive!.preference} does not route it up by itself`);
     }
   }
-  const ctx = st ? inState(d.ctx, st) : d.ctx;
+  const own = st ? inState(d.ctx, q.seat ? "discover" : st) : d.ctx;
+  const ctx = q.seat ? { ...own, runtime: { ...own.runtime, roles: { ...own.runtime.roles, [role]: { model: q.seat.model } } } } : own;
   const esc = ctx.adaptive?.preset.escalation ?? ctx.preset.escalation;
 
   // 6. An escalation: one level up, with a reason and its evidence, within its limits.
@@ -246,7 +249,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
 
   // 9. Empirical mode and exploration: another model of the same chain, for work that is not trusted verification.
   let exploration = false;
-  const mayVary = !!a && !q.fixed && !q.escalate && !q.leverage && !cat.review && !NO_EXPLORATION.has(route.role);
+  const mayVary = !!a && !q.fixed && !q.seat && !q.escalate && !q.leverage && !cat.review && !NO_EXPLORATION.has(route.role);
   const swap = (model: string): boolean => {
     try {
       route = routed(route.chain.indexOf(model));
@@ -277,7 +280,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   // 11. The budgets.
   const estimate = est(route.model);
   const unknown: BudgetKey[] = estimate.usd === null ? ["usd"] : [];
-  const ask: Ask = { id: q.id, ts: q.ts, owner, model: route.model, frontier, discovery: st === "discover" || DISCOVERY.has(route.role), exploration, amounts: { ...(estimate.usd !== null ? { usd: estimate.usd } : {}), ...(q.needs ?? {}), ...(frontier ? { specialists: 1 } : {}), ...(q.escalate ? { escalations: 1 } : {}) }, ...(unknown.length ? { unknown } : {}) };
+  const ask: Ask = { id: q.id, ts: q.ts, owner, model: route.model, frontier, discovery: !!q.seat || st === "discover" || DISCOVERY.has(route.role), exploration, amounts: { ...(estimate.usd !== null ? { usd: estimate.usd } : {}), ...(q.needs ?? {}), ...(frontier ? { specialists: 1 } : {}), ...(q.escalate ? { escalations: 1 } : {}) }, ...(unknown.length ? { unknown } : {}) };
   const no = check(d.entries, ask, bp.limits, bp.policy);
   const out: Partial<Decision> = {
     policy: ctx.preset.name,

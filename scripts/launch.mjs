@@ -218,7 +218,7 @@ options:
                               pane on the overseer's route
   --role-model ROLE=MODEL[:EFFORT][@CLI]
                               override one role's route for this run and the lane's own companions (repeatable), e.g.
-                              --role-model overseer=astra or --role-model kernel-implementation=neon@agy
+                              --role-model overseer=astra or --role-model kernel-implementation=strategist@agy
   --preference economy|balanced|performance
                               an adaptive preset's economic preference (docs/routing.md)
   --api-budget-usd N, --gpu-budget-minutes N, --wall-budget-minutes N, --max-experiments N, --deadline 8h|TIME
@@ -1225,7 +1225,7 @@ async function runOn(p) {
 export async function main(argv) {
   const opts = parseArgs(argv);
   if (opts.help) return void console.log(HELP);
-  const cwd = process.cwd();
+  let cwd = process.cwd();
   if (opts.cmd === "init") return doInit(opts, cwd);
   if (opts.cmd === "headless") return doHeadless(opts, cwd);
   if (opts.cmd === "doctor") return doDoctor(cwd);
@@ -1584,9 +1584,20 @@ export async function main(argv) {
   if (opts.cmd === "presets" || opts.cmd === "routing") {
     // Execution presets and routes (lib/routing/, docs/routing.md): read-only, nothing is started.
     const { presetsCmd, routingCmd } = await import("../lib/routing/cli.ts");
-    const cfgFile = path.join(findWorkspace(cwd), "loom-distro.json");
+    // --lane NAME|DIR: a lane by its name in the agent registry, or its folder.
+    const li = opts.cmd === "routing" ? opts.rest.indexOf("--lane") : -1;
+    if (li >= 0) {
+      const [, name] = opts.rest.splice(li, 2);
+      if (!name) throw new Error("--lane needs a lane's name or folder");
+      const agents = await import("../lib/agents.ts");
+      const e = agents.readRegistry(agents.registryFile()).find((x) => x.name === name);
+      cwd = e?.dir ?? path.resolve(cwd, name);
+      if (!fs.existsSync(cwd)) throw new Error(`--lane ${name}: no such lane in the agent registry, and no such folder`);
+    }
+    const ws = findWorkspace(cwd);
+    const cfgFile = path.join(ws, "loom-distro.json");
     const rawCfg = fs.existsSync(cfgFile) ? readConfigRaw(cfgFile) : undefined;
-    const io = { root: ROOT, rawCfg, flags: opts.routing, out: (s) => console.log(s) };
+    const io = { root: ROOT, rawCfg, stateDir: path.join(ws, ".loom-distro"), lane: workspaceTag(ws), flags: opts.routing, out: (s) => console.log(s) };
     if (opts.cmd === "presets") process.exitCode = presetsCmd(opts.rest, io);
     else if (["explain", "roles", undefined].includes(opts.rest[0]) ) {
       const o = options(opts.rest, ["--slot", "--level"], ["--json"]);
@@ -1596,7 +1607,7 @@ export async function main(argv) {
       const [sub, ...rest] = opts.rest;
       if (sub === "demo") return void (await import("../lib/routing/demo.ts")).playDemos(rest, (s) => console.log(s));
       if (!C.COMMANDS.includes(sub)) return void console.log(C.USAGE);
-      process.exitCode = C.routingCommand(sub, options(rest, C.VALUED, C.BARE), await routingIo(cwd, rawCfg, opts.routing));
+      process.exitCode = C.routingCommand(sub, { ...options(rest, C.VALUED, C.BARE), ...(opts.dryRun ? { "--dry-run": true } : {}) }, await routingIo(cwd, rawCfg, opts.routing));
     }
     return;
   }

@@ -216,7 +216,8 @@ export function resolveCompanions(cfg: Pick<LoomConfig, "companions"> & { piMode
 /** Companions whose model a preset decides: the harness's own, unless the user set one's model by hand or gave it a command. */
 const routable = (c: Companion, overrides: Record<string, Record<string, unknown>>) => c.kind !== "command" && overrides[c.name]?.model === undefined;
 
-const onRoute = (c: Companion, m: SlotModel): Companion => {
+/** A companion on a route's model, CLI and arguments. */
+export const companionOn = (c: Companion, m: SlotModel): Companion => {
   const slow = SLOW.has(m.level);
   return { ...c, kind: m.backend, model: m.model, effort: m.effort || undefined, bin: m.bin, args: m.args, keepSession: m.backend === "pi", ...(slow ? { background: true, timeoutS: Math.max(c.timeoutS, 2400) } : {}) };
 };
@@ -224,7 +225,7 @@ const onRoute = (c: Companion, m: SlotModel): Companion => {
 /** A companion as it would run now: on its route under a preset, else as it is configured. */
 export function routedCompanion(cfg: LoomConfig, c: Companion, overrides: Record<string, Record<string, unknown>> = {}, io?: SlotIo, role?: string): Companion {
   const m = routable(c, overrides) ? slotModel(cfg, `companion:${c.name}`, io, role) : undefined;
-  return m ? onRoute(c, m) : c;
+  return m ? companionOn(c, m) : c;
 }
 
 /**
@@ -240,7 +241,7 @@ export async function prepareRun(run: Runner, cfg: LoomConfig, c: Companion, inp
   if ((first.cached !== undefined && !o.ask?.escalate && !o.ask?.leverage) || !routable(c, o.overrides ?? {})) return first;
   const r = openSlot(cfg, { slot: `companion:${c.name}`, task: input.question, ...o.ask }, io);
   if (!r) return first;
-  const on = { ...onRoute(c, r), run: r };
+  const on = { ...companionOn(c, r), run: r };
   // The decision may differ from the usual route (an escalation, another model on trial): then so does the identity.
   const p = on.model === first.companion.model && on.kind === first.companion.kind ? { ...first, companion: on } : await prepare(run, w, ledger, on, input);
   if (p.cached !== undefined) dropSlot(cfg, r, "a saved answer serves", io);
@@ -480,7 +481,7 @@ export async function execute(run: Runner, cfg: LoomConfig, p: Prepared, now: ()
     return j ? { ...r, stdout: j.text } : r;
   };
   const end = async (result: "unknown" | "failed", text?: string) =>
-    closeSlot(deps.owner ?? cfg, c.run!, { ...(await usedBy(cfg, c.run!, { startedMs, sessionDir: sessionDirOf(cfg, p), claude: claude.at(-1) }, deps.routing)), wallMinutes: (now() - startedMs) / 60_000, result, ...(text ? { text } : {}) }, deps.routing);
+    closeSlot(deps.owner ?? cfg, c.run!, { ...(await usedBy(cfg, c.run!, { startedMs, sessionDir: sessionDirOf(p), claude: claude.at(-1) }, deps.routing)), wallMinutes: (now() - startedMs) / 60_000, result, ...(text ? { text } : {}) }, deps.routing);
   try {
     const r = await ask(unwrap, cfg, p, now, deps);
     await end("unknown");
@@ -491,14 +492,15 @@ export async function execute(run: Runner, cfg: LoomConfig, p: Prepared, now: ()
   }
 }
 
-const sessionDirOf = (cfg: LoomConfig, p: Prepared) => path.join(cfg.stateDir, "companion", "sessions", p.id);
+/** Beside its answer. */
+const sessionDirOf = (p: Prepared) => path.join(path.dirname(p.file), "sessions", p.id);
 
 /** The run itself, and its answer. */
 async function ask(run: Runner, cfg: LoomConfig, p: Prepared, now: () => number, deps: ExecuteDeps): Promise<CompanionResult> {
   const c = p.companion;
   const t0 = now();
   if (isOneShot(c)) return finish(cfg, p, c, await runOneShot(run, cfg, p, t0, deps), (now() - t0) / 1000, c.bin ?? c.kind);
-  const sessionDir = c.kind === "pi" && c.keepSession ? sessionDirOf(cfg, p) : undefined;
+  const sessionDir = c.kind === "pi" && c.keepSession ? sessionDirOf(p) : undefined;
   const spec = buildCommand(c, cfg.workspace, { skillsDir: !c.internal && (c.tools?.length ?? 1) > 0 ? cfg.skillsDir : undefined, sessionDir });
   // extensions/wrapup.ts: told to report at 75% of the time limit, before it is killed.
   const env = { ...spec.env, ...(sessionDir ? { LOOM_WRAPUP_AT: String(t0 + c.timeoutS * 750) } : {}) };

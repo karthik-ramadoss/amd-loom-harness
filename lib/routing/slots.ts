@@ -101,7 +101,7 @@ const asked = (s: SlotRouting, q: SlotAsk): Omit<Request, "id" | "ts"> => {
 };
 
 /** `role`: another than the slot's own (loom_handoff). */
-export type SlotAsk = { slot: string } & Pick<Request, "task" | "role" | "approach" | "changed" | "leverage" | "escalate" | "coverage" | "needs" | "family">;
+export type SlotAsk = { slot: string } & Pick<Request, "task" | "role" | "approach" | "changed" | "leverage" | "escalate" | "coverage" | "needs" | "family" | "seat">;
 
 /** The model a slot would run on now, without deciding anything: for a cached answer's identity and for lists. */
 export function slotModel(cfg: LoomConfig, slot: string, io: SlotIo = {}, as?: string): SlotModel | undefined {

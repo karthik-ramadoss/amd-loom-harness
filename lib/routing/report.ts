@@ -254,7 +254,7 @@ export function nextSteps(s: Scope | undefined, unbounded: boolean, opportunitie
     if (s.state === "triage") out.push("triage: what is established, its acceptance criteria, what is bounded, or that it is open-ended");
     if (s.state === "exploit") out.push("bounded work on the known mechanism, by the cheaper model");
     if (s.state === "investigate") out.push("explain what was unexpected; hand back a bounded fix, or what has to be revised");
-    if (s.state === "discover") out.push(`an independent round that asks for ${direction(s)}`);
+    if (s.state === "discover") out.push(`an independent round that asks for ${direction(s)} (loom_round; under economy, loom_handoff)`);
     if (s.state === "validate") out.push("an independent review of the finding by another model");
     out.push(free.length ? `levels not used up: ${free.join(", ")}` : "every level is used up: bounds and assumptions");
   }

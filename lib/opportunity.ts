@@ -5,10 +5,12 @@
  * ranking only saw kernel time).
  *
  *   kernel family   share of GPU time x gap to its bandwidth roofline (where known; else half the share)
- *   acceptance      tokens per verify step at the target draft acceptance vs now (geometric acceptance model)
+ *   acceptance      tokens per verify step with half of what acceptance still lacks to 1, or at its target if that is
+ *                   further (geometric acceptance model)
  *   host overhead   the share of wall time the GPU is idle in a decode step (launches, host work)
- *   prefill         the gap of prefill throughput to its target
- * Each is a bound on one metric, not a forecast: what a perfect change in that class could give.
+ *   prefill         its profiled families together; without a prefill profile, not known
+ * Each is a bound on one metric, not a forecast: what a perfect change in that class could give. A target is a
+ * checkpoint: it is named, but neither bounds a lever nor takes one off the map when it is reached.
  */
 
 import type { LoomConfig } from "./config.ts";
@@ -26,6 +28,8 @@ export interface Opportunity {
   /** Upper bound on the end-to-end gain on `metric`, percent. */
   boundPct: number;
   why: string;
+  /** The bound is not known: boundPct is only what ranks it until something is measured. */
+  unknown?: true;
   /** A named sub-lever of another entry (its target): e.g. block verification under dec_acc. */
   parent?: string;
 }
@@ -53,6 +57,8 @@ export function latestProfiled(ledger: Ledger, champion?: string, focus: "decode
   return rows.filter((r) => r.label === champion && r.profileFamilies?.length).at(-1) ?? rows.filter((r) => r.profileFamilies?.length).at(-1);
 }
 
+const checkpoint = (target: number | undefined, now: number) => (target === undefined ? "" : now >= target ? `; past the checkpoint ${target}` : `; checkpoint ${target}`);
+
 export function opportunityMap(cfg: LoomConfig, ledger: Ledger): Opportunity[] {
   const st = readState(cfg.stateDir);
   const m = progressMetrics(st);
@@ -78,31 +84,41 @@ export function opportunityMap(cfg: LoomConfig, ledger: Ledger): Opportunity[] {
   for (const [acc, tps] of [["dec_acc", "dec_tps"], ["code_acc", "code_tps"]] as const) {
     const a = m[acc];
     if (a === undefined || !d) continue;
-    const goal = t[acc] ?? cfg.opportunity.acceptanceGoal;
-    if (goal <= a) continue;
+    if (a >= 1) continue;
+    // How far acceptance can rise is not known: half of what is missing counts, as for a family whose bandwidth use is not.
+    const goal = Math.max(a + (1 - a) / 2, t[acc] ?? cfg.opportunity.acceptanceGoal);
     const gain = (tokensPerStep(goal, d) / tokensPerStep(a, d) - 1) * 100;
-    out.push({ lever: "acceptance", target: acc, metric: tps, boundPct: gain, why: `draft acceptance ${a.toFixed(2)} -> ${goal.toFixed(2)} at depth ${d}: ${tokensPerStep(a, d).toFixed(2)} -> ${tokensPerStep(goal, d).toFixed(2)} tokens per verify step (at the same step time)` });
+    out.push({ lever: "acceptance", target: acc, metric: tps, boundPct: gain, why: `draft acceptance ${a.toFixed(2)} -> ${goal.toFixed(2)} at depth ${d}: ${tokensPerStep(a, d).toFixed(2)} -> ${tokensPerStep(goal, d).toFixed(2)} tokens per verify step (at the same step time)${checkpoint(t[acc], a)}` });
     if (acc === "dec_acc") for (const sl of ACCEPTANCE_SUBLEVERS) out.push({ lever: "acceptance", target: `${acc}: ${sl.name}`, metric: tps, boundPct: Math.min(gain, sl.capPct ?? gain), why: sl.why, parent: acc });
   }
   const ov = row?.profileOverheadPct;
   if (ov !== undefined && ov > 0) out.push({ lever: "overhead", target: "host and launch", metric: "dec_tps", boundPct: (1 / (1 - Math.min(ov, 95) / 100) - 1) * 100, why: `the GPU idles ${ov.toFixed(0)}% of a decode request's wall time` });
   for (const k of Object.keys(t).filter((k) => /^pf\d+k_tps$/.test(k))) {
-    if (m[k] !== undefined && t[k] > m[k]) out.push({ lever: "prefill", target: k, metric: k, boundPct: (t[k] / m[k] - 1) * 100, why: `${m[k].toFixed(0)} tok/s against the target ${t[k]}` });
+    if (m[k] === undefined) continue;
+    const pf = out.filter((o) => o.lever === "kernel" && o.metric === k);
+    // The families' gaps add up in time: each bound b is a share b / (1 + b) of the prefill time.
+    const x = pf.reduce((a, o) => a + o.boundPct / (100 + o.boundPct), 0);
+    const gap = (t[k] / m[k] - 1) * 100;
+    if (pf.length) out.push({ lever: "prefill", target: k, metric: k, boundPct: (1 / (1 - Math.min(x, 0.95)) - 1) * 100, why: `all of the profiled prefill families together, from ${m[k].toFixed(0)} tok/s${checkpoint(t[k], m[k])}` });
+    else out.push({ lever: "prefill", target: k, metric: k, boundPct: Math.max(gap, cfg.opportunity.goalPct), unknown: true, why: `${m[k].toFixed(0)} tok/s; how far it can go is not known until prefill is profiled (loom_profile, focus prefill)${checkpoint(t[k], m[k])}` });
   }
   return out.sort((a, b) => b.boundPct - a.boundPct);
 }
 
+/** "up to +8% dec_tps", or that nobody knows yet. */
+export const boundText = (o: Pick<Opportunity, "boundPct" | "metric" | "unknown">) => (o.unknown ? `${o.metric}, bound not known yet` : `up to +${o.boundPct.toFixed(0)}% ${o.metric}`);
+
 /** The bound for a candidate's lever class and target, if the map has one (an expected gain above it is capped). */
 export function boundFor(map: Opportunity[], lever: LeverClass | undefined, target?: string): number | undefined {
   if (!lever) return undefined;
-  const hits = map.filter((o) => o.lever === lever && (!target || o.target === target || new RegExp(target).test(o.target)));
+  const hits = map.filter((o) => !o.unknown && o.lever === lever && (!target || o.target === target || new RegExp(target).test(o.target)));
   return hits.length ? Math.max(...hits.map((o) => o.boundPct)) : undefined;
 }
 
 export function formatOpportunities(map: Opportunity[], max = 8): string {
-  if (!map.length) return "No opportunity map yet: it needs a champion with a profile (and targets for acceptance and prefill).";
+  if (!map.length) return "No opportunity map yet: it needs a champion with a profile (and a prefill target to follow prefill).";
   // Sub-levers are listed under their parent, not in the top-N.
-  const line = (o: Opportunity) => `- ${o.lever} ${o.target}: up to +${o.boundPct.toFixed(0)}% ${o.metric} (${o.why})`;
+  const line = (o: Opportunity) => `- ${o.lever} ${o.target}: ${boundText(o)} (${o.why})`;
   const subs = (o: Opportunity) => map.filter((x) => x.parent === o.target).map((x) => `  ${line(x)}`);
   return ["Opportunity map (upper bounds on end-to-end gain, largest first):", ...map.filter((o) => !o.parent).slice(0, max).flatMap((o) => [line(o), ...subs(o)])].join("\n");
 }

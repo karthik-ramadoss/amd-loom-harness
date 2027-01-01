@@ -11,10 +11,11 @@ import { deviceKey, floorsFrom, readCalibration } from "./calibrate.ts";
 import { sdkVersion } from "./conditions.ts";
 import { leadStates } from "./leads.ts";
 import type { Ledger } from "./ledger.ts";
-import { type Opportunity, opportunityMap, profileFocus } from "./opportunity.ts";
+import { type Opportunity, boundText, opportunityMap, profileFocus } from "./opportunity.ts";
 import { expectedPct, latestForecasts } from "./ranker.ts";
 import type { TryInput } from "./trial.ts";
-import { type WorkItem, addItem, everAddedDetails, items } from "./workqueue.ts";
+import { readState } from "./state.ts";
+import { type WorkItem, addItem, droppedDetails, itemTimes, items } from "./workqueue.ts";
 
 const TAG = (o: Pick<Opportunity, "lever" | "target">) => `[lever-goal ${o.lever}:${o.target}]`;
 const goalKey = (it: WorkItem) => /\[lever-goal ([^\]]+)\]/.exec(it.detail ?? "")?.[1];
@@ -57,31 +58,49 @@ export function prefillParent(o: Pick<Opportunity, "lever" | "metric">, list: Wo
 }
 
 /**
- * Add a queue goal for each bound at or above goalPct that has none yet (open or closed), and that no open item
- * already works (that one is not recorded: if it closes without covering the lever, the goal comes later). Returns
- * the new ones.
+ * Add a queue goal for each bound at or above goalPct that has none open, and that no open item already
+ * works (that one is not recorded: if it closes without covering the lever, the goal comes later). When no lever goal
+ * is left open, those closed on an earlier champion come back: what was measured then does not settle the new one, and
+ * its bound is still there. One the user dropped stays dropped. Returns the new ones.
  */
 export function syncLeverGoals(cfg: LoomConfig, ledger: Ledger): WorkItem[] {
   const map = opportunityMap(cfg, ledger);
   const list = items(cfg.stateDir);
-  // Every goal ever added counts, closed or dropped: a dropped goal stays dropped.
-  const known = new Set(everAddedDetails(cfg.stateDir).map((d) => /\[lever-goal ([^\]]+)\]/.exec(d)?.[1]).filter(Boolean));
+  const key = (d: string) => /\[lever-goal ([^\]]+)\]/.exec(d)?.[1];
+  const times = itemTimes(cfg.stateDir);
+  const since = Date.parse(readState(cfg.stateDir).champion?.ts ?? "");
+  const closed = new Map<string, WorkItem>();
+  const known = new Set<string | undefined>(droppedDetails(cfg.stateDir).map(key));
+  for (const it of list.filter(isLeverGoal)) {
+    const k = goalKey(it)!;
+    const ended = Date.parse(times[it.id]?.finished ?? "");
+    // Closed before this champion was kept: open again on it. Any other goal, open or closed on this one, stands.
+    if ((it.status === "done" || it.status === "stopped") && ended < since) closed.set(k, it);
+    else known.add(k);
+  }
   const added: WorkItem[] = [];
+  const again: Opportunity[] = [];
+  const add = (o: Opportunity) => {
+    // After every item already queued (largest first among the new ones): the queue's own items are the user's and the
+    // supervisor's (quality and correctness work among them), and a goal must not push them down. The Inkling run's
+    // q33-q35 went in right after the active item, ahead of the full-vocabulary fix and the readback hooks.
+    const parent = prefillParent(o, list);
+    const was = closed.get(`${o.lever}:${o.target}`);
+    added.push(
+      addItem(cfg.stateDir, `Lever: ${o.target} (${o.lever}, ${boundText(o)})${parent ? `, under ${parent.id}` : ""}`, {
+        detail: `${parent ? `Part of ${parent.id} (${parent.title}) [parent ${parent.id}]. ` : ""}${was ? `Again, on a new champion: ${was.id} was closed on an earlier one (${was.note}). ` : ""}${o.why}. A large lever: work it before sub-MDE tweaks, and close it only with a measured stop reason (the trials that measured it, what they showed, and what of the bound is left). ${TAG(o)}`,
+      }),
+    );
+  };
   for (const o of map) {
     if (o.boundPct < cfg.opportunity.goalPct) continue;
     if (map.some((x) => x.parent === o.target)) continue; // its named sub-levers are the goals
     if (known.has(`${o.lever}:${o.target}`)) continue;
     if (coveringItem(o, list)) continue;
-    // After every item already queued (largest first among the new ones): the queue's own items are the user's and the
-    // supervisor's (quality and correctness work among them), and a goal must not push them down. The Inkling run's
-    // q33-q35 went in right after the active item, ahead of the full-vocabulary fix and the readback hooks.
-    const parent = prefillParent(o, list);
-    added.push(
-      addItem(cfg.stateDir, `Lever: ${o.target} (${o.lever}, up to +${o.boundPct.toFixed(0)}% ${o.metric})${parent ? `, under ${parent.id}` : ""}`, {
-        detail: `${parent ? `Part of ${parent.id} (${parent.title}) [parent ${parent.id}]. ` : ""}${o.why}. A large lever: work it before sub-MDE tweaks, and close it only with a measured stop reason (the trials that measured it, and what they showed). ${TAG(o)}`,
-      }),
-    );
+    if (closed.has(`${o.lever}:${o.target}`)) again.push(o);
+    else add(o);
   }
+  if (!added.length && !list.some((x) => isLeverGoal(x) && (x.status === "open" || x.status === "active"))) again.forEach(add);
   return added;
 }
 

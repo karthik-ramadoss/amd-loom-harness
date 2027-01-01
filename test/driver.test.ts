@@ -39,6 +39,7 @@ test("the task prompt carries the orientation, the task and the result contract"
   assert.match(p, /optimize decode/);
   assert.match(p, /LOOM_RESULT \{/);
   assert.match(p, /do not ask questions/);
+  assert.match(p, /A target met, a percentage gained or a reference beaten is a checkpoint, not a reason/);
 });
 
 test("a session that finishes with a result is done in one run", async () => {
@@ -87,6 +88,24 @@ test("continuations where the agent did nothing give up after the limit", async 
 test("a failed or stopped result is reported as such", async () => {
   assert.equal((await runTask(run([{ tools: 1, text: 'LOOM_RESULT {"status":"failed","summary":"gate fails"}' }]).opts)).status, "failed");
   assert.equal((await runTask(run([{ tools: 1, text: 'LOOM_RESULT {"status":"stopped"}' }]).opts)).status, "stopped");
+});
+
+test("with budget left, a result without a reason to end is a checkpoint and the session goes on", async () => {
+  const res = (o: object) => `LOOM_RESULT ${JSON.stringify({ status: "ok", ...o })}`;
+  const t = run([{ tools: 2, text: res({ summary: "+5% reached", champion: "t3" }) }, { tools: 2, text: res({ summary: "+7%", reason: "nothing-justified", champion: "t5" }) }, { tools: 1, text: res({ summary: "+7%", reason: "nothing-justified", open: ["fuse the sampler"], champion: "t5" }) }]);
+  const r = await runTask({ ...t.opts, deadlineMs: 600_000 });
+  assert.deepEqual([r.status, r.sessions, r.result!.champion], ["ok", 3, "t5"]);
+  assert.match(t.invocations()[1].at(-1), /recorded as a checkpoint, and 10 minutes of the budget are left: it gives no reason to end \(complete, blocked, nothing-justified\)\. Go on: what prevents this from being faster now/);
+  assert.match(t.invocations()[2].at(-1), /without listing what is still open/);
+
+  const done = await runTask({ ...run([{ tools: 1, text: res({ reason: "complete" }) }]).opts, deadlineMs: 600_000 });
+  assert.equal(done.sessions, 1, "a bounded task that is done is done");
+  const failed = await runTask({ ...run([{ tools: 1, text: 'LOOM_RESULT {"status":"failed","summary":"gate fails"}' }]).opts, deadlineMs: 600_000 });
+  assert.deepEqual([failed.status, failed.sessions], ["failed", 1]);
+  const stuck = await runTask({ ...run([{ tools: 1, text: res({ summary: "done", champion: "t3" }) }, { tools: 0, text: res({ summary: "done", champion: "t3" }) }]).opts, deadlineMs: 600_000 });
+  assert.deepEqual([stuck.status, stuck.sessions], ["ok", 2], "it did nothing more: its result stands");
+  const silent = await runTask({ ...run([{ tools: 1, text: res({ champion: "t3" }) }, { tools: 0, text: "hm" }]).opts, deadlineMs: 600_000, maxIdleContinues: 2 });
+  assert.deepEqual([silent.status, silent.result!.champion], ["ok", "t3"], "a checkpoint is not lost");
 });
 
 test("the deadline kills a hung session and reports a timeout", async () => {

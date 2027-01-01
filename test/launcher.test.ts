@@ -175,7 +175,7 @@ test("headless: runs the task through pi in json mode, records it in the ledger,
   const ws = tmp("hl-ws-");
   fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: "." }));
   const plan = path.join(ws, "plan.json");
-  fs.writeFileSync(plan, JSON.stringify([{ tools: 2, text: "working" }, { tools: 1, text: 'LOOM_RESULT {"status":"ok","summary":"kept t3","champion":"t3"}' }]));
+  fs.writeFileSync(plan, JSON.stringify([{ tools: 2, text: "working" }, { tools: 1, text: 'LOOM_RESULT {"status":"ok","reason":"complete","summary":"kept t3","champion":"t3"}' }]));
   const fake = new URL("./fixtures/fake-pi", import.meta.url).pathname;
   const r = spawnSync(`${ROOT}/bin/loom-pi`, ["headless", "optimize decode", "--budget", "1h"], {
     cwd: ws,

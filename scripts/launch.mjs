@@ -1686,7 +1686,7 @@ export async function main(argv) {
       const rep = buildAssignments(loadModel(mPath), loadTable(tPath), loadChanges(cPath), loadLessons(o["--lessons"].map((f) => path.resolve(cwd, f))), { target: targets[0], fromMandatory, anchorMs, without: o["--without"], maxNodes, groupLimits, proposals, gpuBudget: o["--gpu-budget"]?.[0], cheapOfflineTest: o["--offline-test"]?.[0], lessonsRef: o["--lessons"].join(", "), recordingPath: tPath, recordingSha256: sha256 });
       if (o["--out"]?.[0]) {
         const dir = path.resolve(cwd, o["--out"][0]); fs.mkdirSync(dir, { recursive: true });
-        for (const sh of rep.sheets) fs.writeFileSync(path.join(dir, `${sh.part.replace(/[^a-zA-Z0-9._-]+/g, "_")}.md`), formatAssignmentSheet(sh));
+        for (const sh of [...rep.sheets, ...rep.partial]) fs.writeFileSync(path.join(dir, `${sh.part.replace(/[^a-zA-Z0-9._-]+/g, "_")}.md`), formatAssignmentSheet(sh));
       }
       return void console.log(o["--json"] ? JSON.stringify(rep, null, 2) : formatAssignmentsReport(rep));
     }

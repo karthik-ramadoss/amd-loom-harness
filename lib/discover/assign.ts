@@ -8,6 +8,8 @@ import { type ReplayResult, replay } from "./replay.ts";
 import { type SearchReport, searchChanges } from "./search.ts";
 
 export const ASSIGN_FORMAT_VERSION = "loom.discover.assign.v1" as const;
+/** A met target is a checkpoint: the sheets then ask for this much beyond the best known set. */
+const NEXT_STEP_PCT = 5;
 const MAX_BRIEF_LESSONS = 8, r4 = (x: number) => Math.round(x * 1e4) / 1e4;
 export interface AssignOptions { target: number; fromMandatory?: boolean; anchorMs?: number; without?: string[]; maxNodes?: number; groupLimits?: GroupLimitSpec[]; proposals?: ProposalInput[]; gpuBudget?: string; cheapOfflineTest?: string; lessonsRef?: string; recordingPath?: string; recordingSha256?: string; }
 export interface SkippedPart { part: string; kind: "nothing-missing" | "nothing-left" | "cannot-reach-alone" | "excluded-by-limit"; goneMs: number; roomMs?: number; limitMs?: number | null; limitSource?: string; shareOfMissing: number | null; pairWith: { partner: string; pairGoneMs: number } | null; reason: string; }
@@ -18,13 +20,16 @@ export interface AssignmentSheet {
   target: { pct: number; needMs: number; missingMs: number; missingRangeMs: { lo: number; hi: number }; bestSet: string[]; bestSetGainPct: { lo: number; mid: number; hi: number } };
   baseline: { project: string; package: string; workload: Workload; baseStepMs: number; refStepMs: number; anchorStepMs: number | null };
   graphPart: { nodes: string[]; launches: string[] | "unknown"; todayMs: number; floorMs: number | null; roomMs: number; counts: number; goneMs: number; busyByPart: Array<{ part: string; ms: number }> };
+  /** Set when the part cannot close the gap alone: what it can give at most, its share of the gap, and the best partner. */
+  partial?: { goneMs: number; share: number; pairWith: SkippedPart["pairWith"] };
   required: { missingMs: number; needCut: number; targetPartMs: number }; assumptionsToChallenge: string[] | "unknown"; assumptionsSource: "certificate" | "graph" | "none";
   mustStaySame: { freeMemoryBytes: Record<string, number>; protectedResidents: string[]; guardrails: Array<{ part: string; slackP50Us: number }>; zeroSlackParts: number; note: string };
   alreadyTried: { changes: Array<{ id: string; text: string; inBestSet: boolean; alone: string; ms: number | null; marginMs: number | null; rangeMs?: { lo: number; hi: number } }>; closedDoors: CitedDoor[]; duplicates: DuplicateMatch[] };
   lessons: CitedLesson[]; moreLessons: { count: number; ref: string } | null;
   evidence: { class: EvidenceClass; scope: EvidenceScope; conditions: ActiveCond[]; warnings: string[] };
 }
-export interface AssignmentsReport { format: typeof ASSIGN_FORMAT_VERSION; project: string; targetPct: number; workload: Workload; workloadMismatch: string[]; skipped: SkippedPart[]; sheets: AssignmentSheet[]; proposals?: Array<{ proposal: ProposalInput; matches: DuplicateMatch[] }>; }
+/** sheets: parts that can close the gap alone. partial: parts that give a share of it. metPct: the target asked for, when the best set already meets it. */
+export interface AssignmentsReport { format: typeof ASSIGN_FORMAT_VERSION; project: string; targetPct: number; metPct?: number; workload: Workload; workloadMismatch: string[]; skipped: SkippedPart[]; sheets: AssignmentSheet[]; partial: AssignmentSheet[]; proposals?: Array<{ proposal: ProposalInput; matches: DuplicateMatch[] }>; }
 
 const firstSentence = (s: string, max = 110) => { const m = s.match(/^(.+?[.!?])(\s|$)/), t = m ? m[1] : s; return t.length > max ? `${t.slice(0, max - 3)}...` : t; };
 const fmtSigned = (x: number, d = 2) => `${x >= 0 ? "+" : ""}${x.toFixed(d)}`;
@@ -88,12 +93,16 @@ function graphAssumptions(model: ExecutionModel, rep: ReplayResult, part: string
 export function buildAssignments(model: ExecutionModel, table: StepTable, file: ChangesFile, store: LessonsStore, opts: AssignOptions): AssignmentsReport {
   const lChk = checkLessons(store); if (!lChk.ok) throw new Error(`invalid lessons store: ${lChk.errors.join("; ")}`);
   const rep: SearchReport = searchChanges(model, table, file, { targets: [opts.target], fromMandatory: opts.fromMandatory, anchorMs: opts.anchorMs, without: opts.without, maxNodes: opts.maxNodes, groupLimits: opts.groupLimits, recordingPath: opts.recordingPath, recordingSha256: opts.recordingSha256 });
-  if (rep.workloadMismatch.length) return { format: ASSIGN_FORMAT_VERSION, project: model.project, targetPct: opts.target, workload: rep.workload, workloadMismatch: rep.workloadMismatch, skipped: [{ part: "*", kind: "nothing-left", goneMs: 0, shareOfMissing: null, pairWith: null, reason: `unknown: workload mismatch (${rep.workloadMismatch.join("; ")})` }], sheets: [] };
+  if (rep.workloadMismatch.length) return { format: ASSIGN_FORMAT_VERSION, project: model.project, targetPct: opts.target, workload: rep.workload, workloadMismatch: rep.workloadMismatch, skipped: [{ part: "*", kind: "nothing-left", goneMs: 0, shareOfMissing: null, pairWith: null, reason: `unknown: workload mismatch (${rep.workloadMismatch.join("; ")})` }], sheets: [], partial: [] };
   const tRes = rep.targets[opts.target], refStepMs = rep.referenceStepMs ?? rep.baseStepMs, anchorStepMs = rep.anchorStepMs ?? null;
   const needMs = (anchorStepMs ?? refStepMs) * (1 - 1 / (1 + opts.target / 100)), ms = tRes.missing?.sets[0];
   if (!ms || ms.missingMs <= 1e-9) {
     const bs = tRes.bestSet, note = bs && bs.gainPct.lo < opts.target ? ` (lo +${bs.gainPct.lo.toFixed(2)}% misses; top sensitivity: ${bs.sensitivity[0]?.id ?? "unknown"})` : "";
-    return { format: ASSIGN_FORMAT_VERSION, project: model.project, targetPct: opts.target, workload: rep.workload, workloadMismatch: [], skipped: [{ part: "*", kind: "nothing-missing", goneMs: 0, shareOfMissing: 0, pairWith: null, reason: `nothing missing: best set already reaches +${opts.target}% at mid${note}` }], sheets: [] };
+    const met = (then: string): SkippedPart => ({ part: "*", kind: "nothing-missing", goneMs: 0, shareOfMissing: 0, pairWith: null, reason: `nothing missing: best set already reaches +${opts.target}% at mid${note}${then}` });
+    const next = bs ? r4(((1 + bs.gainPct.mid / 100) * (1 + NEXT_STEP_PCT / 100) - 1) * 100) : 0;
+    if (next <= opts.target) return { format: ASSIGN_FORMAT_VERSION, project: model.project, targetPct: opts.target, workload: rep.workload, workloadMismatch: [], skipped: [met("")], sheets: [], partial: [] };
+    const rest = buildAssignments(model, table, file, store, { ...opts, target: next });
+    return { ...rest, metPct: opts.target, skipped: [met(`; the sheets are for +${next}%, ${NEXT_STEP_PCT}% beyond it`), ...rest.skipped] };
   }
   const ctx = prepModel(model, table), without = new Set(opts.without ?? []), lim = analyzeLimits(model, table, { targets: [opts.target], groupLimits: opts.groupLimits }), mChk = checkModel(model, table);
   const byNode = model.nodes.length <= 40, partMap = new Map<string, string[]>(), S = table.steps;
@@ -102,7 +111,7 @@ export function buildAssignments(model: ExecutionModel, table: StepTable, file: 
   const { evalDown, ev: baseEv, dropEdges } = makeFloorEval(ctx, file, ms.set, without, floors), dropSet = new Set(dropEdges.map((r) => typeof r === "string" ? r : `${r.from}->${r.to}`));
   const propDups = findDuplicates(opts.proposals ?? [], file.changes, store), chDoorDups = findDuplicates(file.changes.map((c) => ({ id: c.id, text: c.text, touches: c.touches, effects: c.effects })), [], store);
   const bs = tRes.bestSet, missLo = bs ? Math.max(0, bs.stepMs.hi - ms.targetMs) : ms.missingMs, missHi = bs ? Math.max(0, bs.stepMs.lo - ms.targetMs) : ms.missingMs;
-  const busyByPart = ms.parts.map((p) => ({ part: p.part, ms: p.todayMs })), skipped: SkippedPart[] = [], sheets: AssignmentSheet[] = [];
+  const busyByPart = ms.parts.map((p) => ({ part: p.part, ms: p.todayMs })), skipped: SkippedPart[] = [], sheets: AssignmentSheet[] = [], partial: AssignmentSheet[] = [];
   const allParts = [...ms.parts, ...[...partMap.keys()].filter((k) => !ms.parts.some((p) => p.part === k)).map((part) => ({ part, todayMs: 0, counts: 0, band: "little" as const, goneMs: 0, needCut: null }))];
   const partMeta = new Map<string, { nids: string[]; floorMs: number | null; roomMs: number; limSaved: number; limExcluded: boolean; limSource: string }>();
   for (const p of allParts) {
@@ -130,6 +139,7 @@ export function buildAssignments(model: ExecutionModel, table: StepTable, file: 
   for (const p of allParts) {
     const pm = partMeta.get(p.part)!, nids = pm.nids;
     if (p.todayMs <= 1e-9 || (p.goneMs <= 1e-9 && !bestPair(p.part))) { skipped.push({ part: p.part, kind: "nothing-left", goneMs: 0, roomMs: 0, shareOfMissing: 0, pairWith: null, reason: "gives nothing (0.000 ms even at zero)" }); continue; }
+    let part: AssignmentSheet["partial"], needCut = p.needCut ?? 0;
     if (p.needCut === null || p.goneMs < ms.missingMs - 1e-9 || pm.limExcluded) {
       const best = bestPair(p.part), avail = pm.limExcluded ? pm.limSaved : p.goneMs, share = avail / ms.missingMs, byLim = pm.limExcluded && p.goneMs >= ms.missingMs - 1e-9;
       const pairTxt = best ? `best pair that closes it: ${p.part} + ${best.partner} (up to ${best.pairGoneMs.toFixed(3)} ms, recomputed)` : `no pair with ${p.part} closes it (recomputed)`;
@@ -137,7 +147,10 @@ export function buildAssignments(model: ExecutionModel, table: StepTable, file: 
         part: p.part, kind: byLim ? "excluded-by-limit" : "cannot-reach-alone", goneMs: p.goneMs, roomMs: r4(pm.roomMs),
         ...(byLim ? { limitMs: pm.floorMs != null ? r4(pm.floorMs) : null, limitSource: pm.limSource } : {}), shareOfMissing: r4(share), pairWith: best,
         reason: byLim ? `excluded by limit: floor ${pm.floorMs?.toFixed(3) ?? "?"} ms (${pm.limSource}) leaves at most ${avail.toFixed(3)} ms (${Math.round(share * 100)}% of ${ms.missingMs.toFixed(3)} ms missing); ${pairTxt}` : `cannot reach alone: at most ${avail.toFixed(3)} ms (${Math.round(share * 100)}% of ${ms.missingMs.toFixed(3)} ms missing); ${pairTxt}`,
-      }); continue;
+      });
+      if (avail <= 1e-9 && !best) continue;
+      part = { goneMs: r4(avail), share: r4(share), pairWith: best };
+      needCut = pm.floorMs != null ? Math.max(0, 1 - pm.floorMs / p.todayMs) : 1;
     }
     const nodes = nids.map((id) => model.nodes[ctx.nodeIdx.get(id)!]).filter(Boolean), dev = nodes[0]?.device ?? "", grp = nodes[0]?.group ?? "", devObj = model.devices.find((d) => d.id === dev), nidSet = new Set(nids);
     const openKinds = new Set<AssumptionKind>(), certOpen: string[] = [];
@@ -165,21 +178,23 @@ export function buildAssignments(model: ExecutionModel, table: StepTable, file: 
     const chIds = new Set(touchChanges.map((c) => c.id)), doorIds = new Set(rawDoors.map((d) => d.id ?? d.what));
     const dupes: DuplicateMatch[] = [...propDups.flatMap((x) => x.matches.filter((m) => (x.proposal.part ? tags.has(x.proposal.part.toLowerCase()) : (x.proposal.touches ?? []).some((t) => nids.includes(t) || tags.has(t.toLowerCase()))) || (m.kind === "change" ? chIds.has(m.matchId) : doorIds.has(m.matchId)))), ...chDoorDups.filter((x) => chIds.has(x.proposal.id ?? "")).flatMap((x) => x.matches)];
     const baseMs = anchorStepMs ?? refStepMs, pctToMs = (pct: number) => baseMs * (1 - 1 / (1 + pct / 100));
-    sheets.push({
+    (part ? partial : sheets).push({
       part: p.part, device: dev, group: grp, limitingConstraint: limTxt, cheapOfflineTest: opts.cheapOfflineTest ?? "unknown", gpuBudget: opts.gpuBudget ?? "unknown",
-      refutedIf: `replay on recorded steps with measured times saves under ${ms.missingMs.toFixed(3)} ms/step (or exceeds free memory / regresses a guardrail)`,
+      refutedIf: `replay on recorded steps with measured times saves less than the low end of the change's own forecast (or exceeds free memory / regresses a guardrail); a proven saving under the missing ${ms.missingMs.toFixed(3)} ms/step is a part of it, not a refutation`,
+      ...(part ? { partial: part } : {}),
       target: { pct: opts.target, needMs: r4(needMs), missingMs: r4(ms.missingMs), missingRangeMs: { lo: r4(Math.min(missLo, missHi)), hi: r4(Math.max(missLo, missHi)) }, bestSet: ms.set, bestSetGainPct: ms.gainPct },
       baseline: { project: model.project, package: `${model.package.name}@${model.package.hash}`, workload: rep.workload, baseStepMs: rep.baseStepMs, refStepMs, anchorStepMs },
       graphPart: { nodes: nids, launches: launches.length ? launches : "unknown", todayMs: p.todayMs, floorMs: pm.floorMs != null ? r4(pm.floorMs) : null, roomMs: r4(pm.roomMs), counts: p.counts, goneMs: p.goneMs, busyByPart },
-      required: { missingMs: r4(ms.missingMs), needCut: p.needCut, targetPartMs: r4(p.todayMs * (1 - p.needCut)) }, assumptionsToChallenge, assumptionsSource,
+      required: { missingMs: r4(ms.missingMs), needCut, targetPartMs: r4(p.todayMs * (1 - needCut)) }, assumptionsToChallenge, assumptionsSource,
       mustStaySame: { freeMemoryBytes: ms.freeMemoryBytes, protectedResidents: model.residents.filter((r) => r.protected).map((r) => `${r.id} (${r.device})`), guardrails: ms.guardrails, zeroSlackParts: ms.zeroSlackCount, note: "same workload and outputs; protected residents and low-slack parts must not regress" },
       alreadyTried: { changes: touchChanges.map((c) => { const ag = c.worth.aloneGainPct; if (!ag) return { id: c.id, text: c.text, inBestSet: ms.set.includes(c.id), alone: "infeasible", ms: null, marginMs: null }; const lo = r4(pctToMs(ag.lo)), mid = r4(pctToMs(ag.mid)), hi = r4(pctToMs(ag.hi)); return { id: c.id, text: c.text, inBestSet: ms.set.includes(c.id), alone: `${fmtSigned(ag.mid)}%`, ms: mid, marginMs: r4((hi - lo) / 2), rangeMs: { lo, hi } }; }), closedDoors: doors, duplicates: dupes },
       lessons, moreLessons, evidence: { class: tRes.class, scope: tRes.scope, conditions: ms.conditionsLearned, warnings: mChk.warnings.map((w) => w.message) },
     });
   }
+  partial.sort((a, b) => b.partial!.share - a.partial!.share || b.graphPart.roomMs - a.graphPart.roomMs || a.part.localeCompare(b.part));
   sheets.sort((a, b) => b.graphPart.roomMs - a.graphPart.roomMs || a.required.needCut - b.required.needCut || a.part.localeCompare(b.part));
   skipped.sort((a, b) => Number(a.kind === "nothing-left") - Number(b.kind === "nothing-left") || (b.roomMs ?? 0) - (a.roomMs ?? 0) || a.part.localeCompare(b.part));
-  return { format: ASSIGN_FORMAT_VERSION, project: model.project, targetPct: opts.target, workload: rep.workload, workloadMismatch: [], skipped, sheets, ...(opts.proposals?.length ? { proposals: propDups } : {}) };
+  return { format: ASSIGN_FORMAT_VERSION, project: model.project, targetPct: opts.target, workload: rep.workload, workloadMismatch: [], skipped, sheets, partial, ...(opts.proposals?.length ? { proposals: propDups } : {}) };
 }
 
 export function formatAssignmentSheet(s: AssignmentSheet): string {
@@ -200,7 +215,9 @@ export function formatAssignmentSheet(s: AssignmentSheet): string {
     `| Baseline & workload | ${s.baseline.project} (${s.baseline.package}), ${wk}; ref ${s.baseline.refStepMs.toFixed(3)} ms${s.baseline.anchorStepMs != null ? `, anchor ${s.baseline.anchorStepMs.toFixed(3)} ms` : ""} |`,
     `| Target & missing | +${s.target.pct}% (need ${s.target.needMs.toFixed(3)} ms); known [${s.target.bestSet.join("+") || "base"}] leaves **${s.target.missingMs.toFixed(3)} ms** (range ${s.target.missingRangeMs.lo.toFixed(3)}..${s.target.missingRangeMs.hi.toFixed(3)}) |`,
     `| Part of graph | ${s.part} (${s.graphPart.nodes.length} node(s), launches: ${s.graphPart.launches === "unknown" ? "unknown" : s.graphPart.launches.join(", ")}); today ${s.graphPart.todayMs.toFixed(3)} ms, ${(s.graphPart.counts * 100).toFixed(0)}% arrives, ${rmTxt} |`,
-    `| Required number | cut **${(s.required.needCut * 100).toFixed(1)}%** (to ${s.required.targetPartMs.toFixed(3)} ms) alone on top of known set |`,
+    s.partial
+      ? `| Required number | any proven cut counts: at most **${s.partial.goneMs.toFixed(3)} ms** (${Math.round(s.partial.share * 100)}% of the missing) alone, at ${s.required.targetPartMs.toFixed(3)} ms${s.partial.pairWith ? `; with ${s.partial.pairWith.partner} up to ${s.partial.pairWith.pairGoneMs.toFixed(3)} ms, which closes it` : ""} |`
+      : `| Required number | cut **${(s.required.needCut * 100).toFixed(1)}%** (to ${s.required.targetPartMs.toFixed(3)} ms) alone on top of known set |`,
     `| Limiting constraint | ${s.limitingConstraint} |`,
     `| Must stay the same | ${s.mustStaySame.note}; free memory: ${mem}; protected: ${s.mustStaySame.protectedResidents.join(", ") || "none"}; guardrails: ${gTxt} |`,
     `| Evidence | ${s.evidence.class} (scope: ${s.evidence.scope})${conds.length ? `; conditions: ${conds.join(", ")}` : ""} |`,
@@ -215,8 +232,9 @@ export function formatAssignmentSheet(s: AssignmentSheet): string {
 }
 
 export function formatAssignmentsReport(rep: AssignmentsReport): string {
-  const out = [`discover assign (${rep.project}, +${rep.targetPct}%): ${rep.sheets.length} sheet(s), ${rep.skipped.length} skipped`];
-  for (const s of rep.skipped) out.push(`  ${s.part}: no sheet written — ${s.reason}`);
+  const out = [`discover assign (${rep.project}, +${rep.targetPct}%): ${rep.sheets.length} sheet(s), ${rep.partial.length} for a share of the gap, ${rep.skipped.length} that cannot close it alone`];
+  const shares = new Set(rep.partial.map((s) => s.part));
+  for (const s of rep.skipped) out.push(`  ${s.part}: ${shares.has(s.part) ? "sheet for a share (--out writes it)" : "no sheet written"} — ${s.reason}`);
   for (const sh of rep.sheets) out.push("", formatAssignmentSheet(sh).trimEnd());
   return out.join("\n");
 }

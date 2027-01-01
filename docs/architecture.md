@@ -791,8 +791,10 @@ kernel assumes about its sizes and buffers, with the compiler and without a GPU.
 `loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson` (lib/discover/, proofs/): works backwards from a
 target over a model of one step. Exclusions name the assumptions they rest on; `proofs/discover` holds the rules proved in
 Lean and a checker for their numbers. `discover verify` has that checker decide every exclusion again (build it once with
-`proofs/build.sh`; without it the answer is "not checked"), and says for each one it can't decide what is missing. Runs only
-when called.
+`proofs/build.sh`; without it the answer is "not checked"), and says for each one it can't decide what is missing. `discover
+assign` writes a sheet for every part that gives something: those that can close the gap alone, and those that give a share
+of it, with the best partner. When the best known set already meets the target, the sheets are for 5% beyond that set. Runs
+only when called.
 
 One thread per experiment (lib/thread.ts): an idea's id travels by itself from the note to the job, the box run, the result
 files, the package's identity and the conclusion (`threadId`), with how it was found (`threadBy`: given, the same lever or

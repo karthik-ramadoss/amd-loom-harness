@@ -79,7 +79,7 @@ export function formatSearchReport(rep: SearchReport): string {
   if (rep.workloadMismatch.length) return [...lines, `unknown: workload mismatch (${rep.workloadMismatch.join("; ")})`].join("\n");
   for (const [tp, t] of Object.entries(rep.targets)) {
     lines.push(`\nTarget +${tp}%: ${t.verdict} (${t.class}, ${t.scope}) — ${t.reason} [visited ${t.nodesVisited}, pruned ${t.nodesPruned}, coverage ${(t.coverage * 100).toFixed(1)}%]`);
-    for (const s of t.minimalSets) lines.push(`  set [${s.ids.join(" + ")}]: +${s.gainPct.lo.toFixed(2)} / +${s.gainPct.mid.toFixed(2)} / +${s.gainPct.hi.toFixed(2)}% (top sensitivity: ${s.sensitivity[0]?.id ?? "-"})`);
+    for (const s of t.minimalSets) lines.push(`  set [${s.ids.join(" + ")}]: +${s.gainPct.lo.toFixed(2)} / +${s.gainPct.mid.toFixed(2)} / +${s.gainPct.hi.toFixed(2)}% (top sensitivity: ${s.sensitivity[0]?.id ?? "-"})${s.conditions.filter((c) => c.id.startsWith("sync:")).map((c) => `; ${c.text}`).join("")}`);
     if (t.missing) for (const ms of t.missing.sets) {
       lines.push(`  still missing: ${ms.summary}`);
       const shown = ms.parts.filter((p) => p.counts >= 0.01 || p.goneMs > 1e-3 || p.needCut !== null);

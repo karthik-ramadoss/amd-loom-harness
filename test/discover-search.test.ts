@@ -963,3 +963,23 @@ test("20. two changes saving time on one part are added only when they say they 
   assert.equal(verdict({ needs: ["p"] }), "excluded");
   assert.equal(verdict({}), "unlikely");
 });
+
+test("21. a change may remove a sync edge only by declaring it and what it breaks; the result is conditional, never proven", () => {
+  const m = mkModel([mkNode("a", "dev0", "g0"), mkNode("b", "dev1", "g1")], [{ id: "s_ab", from: "a", to: "b", kind: "sync", source: "ir" }], { dev1: true });
+  const t = mkCsv(["a", "b"], [[2, 2, "t1", 500, 500]]);
+  const unsync: Change = { id: "unsync", text: "no wait", optional: true, needs: [], excludes: [], touches: ["a", "b"], effects: [], dropEdges: [{ from: "a", to: "b", kind: "sync" }], breaks: [{ kind: "order-kept", on: ["s_ab"] }], source: "s" };
+  const ev = evalSet(prepModel(m, t), mkFile(m, t, [unsync]), new Set(["unsync"]), "mid");
+  assert.ok(Math.abs(ev.gainPct - 100) < 1e-9, `${ev.gainPct}`);
+  assert.deepEqual(ev.activeConditions.map((c) => [c.id, c.class]), [["sync:a->b", "conditional"]]);
+  const rep = searchChanges(m, t, mkFile(m, t, [unsync]), { targets: [50, 150] });
+  assert.equal(rep.targets[50].verdict, "possible in the model");
+  assert.equal(rep.targets[50].class, "predicted");
+  assert.equal(rep.targets[150].verdict, "excluded");
+  assert.ok([rep.targets[150], ...rep.targets[150].certificates].every((c) => c.class !== "proven"));
+  assert.match(rep.changes[0].result[50].text, /reaches \+50% alone .*, conditional on removing sync a->b$/);
+  assert.match(formatSearchReport(rep), /set \[unsync\]:.*unsync removes the synchronization a->b: holds only if order-kept there can be broken/);
+
+  // Anything less than the declaration is refused: no assumption named, another one, a wildcard, or a reference that does not say sync.
+  const refused: Array<Partial<Change>> = [{ breaks: [] }, { breaks: [{ kind: "time-kept", on: ["s_ab"] }] }, { breaks: [{ kind: "order-kept", on: ["*"] }] }, { dropEdges: ["s_ab"] }, { dropEdges: [{ from: "a", to: "b" }] }];
+  for (const less of refused) assert.throws(() => searchChanges(m, t, mkFile(m, t, [{ ...unsync, ...less }]), { targets: [50] }), /cannot drop sync edge/, JSON.stringify(less));
+});

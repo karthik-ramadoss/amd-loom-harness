@@ -100,6 +100,7 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
   };
   const brokenOrder: EdgeRef[] = (dropAllOrder ? realOrder : realOrder.filter((e) => uoList.some((c) => (c.breaks ?? []).some((b) => b.kind === "order-kept" && ordHit(e, b.on))))).map((e) => ({ from: e.from, to: e.to, kind: "order" as const }));
   const dropEdges: Array<string | EdgeRef> = [...brokenOrder, ...uoList.flatMap((c) => c.dropEdges ?? [])];
+  if (dropEdges.some((r) => typeof r !== "string" && r.kind === "sync")) clsIn.push({ class: "conditional", reason: "synchronization removed" });
   const costByNode = new Map<string, Array<{ cid: string; e: Effect }>>();
   for (const c of uList) for (const e of c.effects) if (e.kind === "time" && e.atLeastCost && whenGuar(e.when) && !e.where) { const t = resolveTargets(ctx, e.target); if (t.length === 1) (costByNode.get(t[0]) ?? costByNode.set(t[0], []).get(t[0])!).push({ cid: c.id, e }); }
 
@@ -252,6 +253,7 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
       else if (nb.prune) resMap[tp] = { status: "excluded", text: `excluded alone for +${tp}%, at most +${Number.isFinite(nb.boundGainPct) ? nb.boundGainPct.toFixed(2) : "0"}% (${nb.cls}, scope: traces)`, maxGainPct: Number.isFinite(nb.boundGainPct) ? nb.boundGainPct : null, class: nb.cls, scope: "traces" };
       else if (!alone) resMap[tp] = { status: "infeasible", text: `infeasible alone for +${tp}%`, maxGainPct: null, class: nb.cls, scope: "traces" };
       else resMap[tp] = { status: "unlikely", text: `unlikely alone for +${tp}% (+${alone.mid.toFixed(2)}%)`, maxGainPct: Number.isFinite(nb.boundGainPct) ? nb.boundGainPct : alone.hi, class: "predicted", scope: "traces" };
+      for (const r of c.dropEdges ?? []) if (typeof r !== "string" && r.kind === "sync") resMap[tp].text += `, conditional on removing sync ${r.from}->${r.to}`;
       inTgt[tp] = targetRes[tp].minimalSets.filter((s) => s.ids.includes(c.id)).map((s) => s.ids);
       // What needs c is opened by it, however well it does once taken; what has no gain of its own is never what its dependents open.
       opens[tp] = allIds.filter((b) => b !== c.id && (hitByTarget.get(tp) ?? []).some((h) => h.includes(c.id) && h.includes(b)) && (needs.get(b)!.has(c.id) || ((aloneMap.get(b)?.mid ?? -Infinity) < tp - 1e-9 && !(rests.get(c.id)!.has(b) && (aloneMap.get(b)?.mid ?? 0) <= 1e-9))));

@@ -186,6 +186,12 @@ export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>,
     if (st === "violated") blocked.add(c.id);
   }
   addWindowConds(ctx, file, chosen, selected, activeConditions);
+  // Removing a synchronization must name what it breaks, as an order drop does; the result is then conditional on it.
+  for (const c of chosen) for (const r of c.dropEdges ?? []) if (typeof r !== "string" && r.kind === "sync") {
+    const edge = `${r.from}->${r.to}`, ids = (ctx.model.edges ?? []).filter((e) => e.kind === "sync" && e.from === r.from && e.to === r.to).map((e) => e.id);
+    if (!(c.breaks ?? []).some((b) => b.kind === "order-kept" && b.on.some((x) => x === edge || ids.includes(x)))) throw new Error(`cannot drop sync edge ${edge}: "${c.id}" must list order-kept on that edge in breaks`);
+    activeConditions.push({ change: c.id, id: `sync:${edge}`, text: `${c.id} removes the synchronization ${edge}: holds only if order-kept there can be broken`, class: "conditional", status: "active" });
+  }
   const effOk = (c: Change, e: Effect, val: number) =>
     (!e.when?.allOf || e.when.allOf.every((id) => selected.has(id))) && (!e.when?.noneOf || e.when.noneOf.every((id) => !selected.has(id)))
     && (!e.requiresCondition || condStatus.get(`${c.id}\0${e.requiresCondition}`) === "active" || enabledConds.has(e.requiresCondition))

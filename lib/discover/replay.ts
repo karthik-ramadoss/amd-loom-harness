@@ -183,7 +183,8 @@ export function replay(model: ExecutionModel, table: StepTable, overrides?: Repl
     for (const ref of overrides.dropEdges) {
       const hits = realEdges.filter((e) => typeof ref === "string" ? (e.id === ref || `${e.from}->${e.to}` === ref) : (e.from === ref.from && e.to === ref.to && (!ref.kind || e.kind === ref.kind)));
       if (!hits.length) throw new Error(`unknown edge in dropEdges override: ${typeof ref === "string" ? ref : `${ref.from}->${ref.to}`}`);
-      for (const e of hits) { if (e.kind !== "order") throw new Error(`cannot drop ${e.kind} edge ${e.from}->${e.to}; only order edges may be dropped`); dropped.add(e); }
+      // A sync edge goes only when the reference says that it is one: that is a change declaring it removes the synchronization.
+      for (const e of hits) { if (e.kind !== "order" && !(e.kind === "sync" && typeof ref !== "string" && ref.kind === "sync")) throw new Error(`cannot drop ${e.kind} edge ${e.from}->${e.to}; only order edges may be dropped${e.kind === "sync" ? ` (or a sync edge referenced with kind "sync")` : ""}`); dropped.add(e); }
     }
     activeEdges = realEdges.filter((e) => !dropped.has(e)); activeAll = allEdges.filter((e) => !dropped.has(e));
     preAll = analyzeGraph(model.nodes, activeAll, true); if (!preAll.order) throw new Error("cannot replay: graph contains a cycle");

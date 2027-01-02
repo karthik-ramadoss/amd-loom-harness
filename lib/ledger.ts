@@ -139,6 +139,8 @@ export interface LedgerEntry {
   runs?: string[];
   results?: string[];
   identity?: ThreadIdentity;
+  /** kind consult: the routed run that answers (lib/routing/decide.ts). */
+  run?: string;
   /** Forecast (T2): expected value/range/unit/basis written before a run, and its outcome added at conclusion. */
   forecast?: ForecastSpec;
   forecastOutcome?: ForecastOutcome;

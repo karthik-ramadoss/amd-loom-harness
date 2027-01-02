@@ -22,6 +22,8 @@ export interface Opportunity {
   text: string;
   /** Why it is not being worked on now: what it waits for, or what it would cost. */
   why?: string;
+  /** The least of what its proposal says it gives, percent: a claim, not a forecast. */
+  gainPct?: number;
   refs?: string[];
 }
 

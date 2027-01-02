@@ -40,6 +40,7 @@ import { formatQueueDepth, queueDepthPerGpu } from "../lib/fleetrunner.ts";
 import { formatSiblingLedger, siblingKeepsSince } from "../lib/siblings.ts";
 import { formatQueue, items } from "../lib/workqueue.ts";
 import { boundText, mapGaps, opportunityMap } from "../lib/opportunity.ts";
+import { workLine, workList } from "../lib/work.ts";
 import { asyncMode, submitRecipe, submitShootout, submitTrial } from "../lib/submit.ts";
 import { PRINCIPLES, checkCandidate, loomTry } from "../lib/trial.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -319,11 +320,8 @@ export default function (piBase: ExtensionAPI) {
       const resolvable = Object.keys(floors).length ? `smallest resolvable change on this machine: ${Object.entries(floors).slice(0, 3).map(([k, f]) => `${k} ${f.toFixed(1)}%`).join(", ")}` : "this machine is not calibrated: run an A/A calibration to learn the smallest change it can resolve";
       const q = items(cfg.stateDir);
       const activeItem = q.find((x) => x.status === "active");
-      const ranked = cfg.closedDoors.enabled
-        ? rankCandidates(cfg.stateDir, ledger, cfg, st.champion?.label)
-            .slice(0, 5)
-            .map((c) => `${c.locked ? "lead (locked)" : `${c.kind} ${c.id}`}: ${c.locked ? "" : c.title.slice(0, 60)} (${c.score.toFixed(3)})${!c.locked && c.priorTrials?.length ? ` [prior: ${c.priorTrials.join(", ")}]` : ""}`)
-        : [];
+      // The best of everything on record, not only ideas and leads (lib/work.ts; loom-pi work says why each).
+      const ranked = workList(cfg, ledger).filter((w) => !w.held && w.kind !== "rethink").slice(0, 5).map(workLine);
       // Other projects' kept levers for the same kernel or model family (lib/recipes.ts).
       const next = [...ranked, ...matchingRecipes(cfg, ledger).map(formatRecipe)];
       const closedDoors = cfg.closedDoors.enabled ? closedDoorsForQueueItem(cfg, activeItem, 5) : undefined;

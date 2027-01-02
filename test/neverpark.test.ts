@@ -17,6 +17,9 @@ import { updateState } from "../lib/state.ts";
 import { items } from "../lib/workqueue.ts";
 import { tmp } from "./helpers.ts";
 
+/** Claims between lanes go to a folder of this file's own, never to the machine's. */
+process.env.LOOM_WORK_DIR = tmp("work-");
+
 function lane(root: string, name: string, config: Record<string, unknown> = {}) {
   const ws = path.join(root, name);
   fs.mkdirSync(ws, { recursive: true });
@@ -121,7 +124,7 @@ test("a second lever follows the first; goals in a row that change nothing end i
 });
 
 test("parked exact changes that add up are a goal of their own before the ceilings are questioned", () => {
-  const ws = tmp("np-");
+  const ws = path.join(tmp("np-"), "lane");
   const cfg = resolveConfig({ workspace: ".", noiseFloorPct: 0.5 }, { cwd: ws });
   profiled(cfg);
   const ledger = new Ledger(cfg.ledgerPath);
@@ -134,7 +137,7 @@ test("parked exact changes that add up are a goal of their own before the ceilin
 });
 
 test("remeasure (off by default) comes after the open levers and the ceilings; neverPark off leaves idle as before", () => {
-  const ws = tmp("np-");
+  const ws = path.join(tmp("np-"), "lane");
   const on = resolveConfig({ workspace: ".", commands: { perf: "perf.sh {pkg}" }, supervise: { neverPark: { remeasure: true } } }, { cwd: ws });
   profiled(on);
   const ledger = new Ledger(on.ledgerPath);

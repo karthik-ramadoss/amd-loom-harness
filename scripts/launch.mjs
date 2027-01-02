@@ -101,6 +101,11 @@ usage:
                               lanes again with --continue; install prints the systemd commands (runs nothing)
   loom-pi queue [add TITLE [--detail TEXT] [--goal TEXT] [--metric M --target T] [--constraints TEXT] [--bound TEXT] [--at N] | move ID N | drop ID | reopen ID]
                               the work queue the agent follows, in order (no arguments: list it)
+  loom-pi work [--all] [--json] [--independent] | take ID | say ID DISPOSITION [--ref R]... [--until WHAT] WHY
+                              what there is to work on, best first, from everything on record, with the reasons: ideas,
+                              techniques, proposals, findings, the parts with room, missing measurements. take: claim
+                              it against the lanes beside this one and print what to do. say: accepted, queued,
+                              requires-verification, rejected, superseded or deferred, and why
   loom-pi row [add FILE | list | move NAME POSITION | drop NAME | pause [REASON] | resume | run [--once]]
                               ordered row of reviewed jobs; nothing starts unless row run is invoked
   loom-pi events [--wait] [--from N] [--type T]... [--timeout MIN] [--json]
@@ -258,7 +263,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -901,6 +906,43 @@ async function doQueue(opts, cwd) {
   console.log(list.length ? list.join("\n") : "the queue is empty");
 }
 
+async function doWork(opts, cwd) {
+  const { loadConfig } = await import("../lib/config.ts");
+  const { sdkVersion } = await import("../lib/conditions.ts");
+  const { Ledger } = await import("../lib/ledger.ts");
+  const { modeOf } = await import("../lib/neverpark.ts");
+  const { readState } = await import("../lib/state.ts");
+  const { formatWork, workList } = await import("../lib/work.ts");
+  const ws = await import("../lib/workstate.ts");
+  const cfg = loadConfig(findWorkspace(cwd));
+  const o = options(opts.rest, ["--ref", "--until"], ["--all", "--json", "--independent"]);
+  const [sub, id, ...rest] = o._;
+  const list = workList(cfg, new Ledger(cfg.ledgerPath), { independent: !!o["--independent"] });
+  const find = () => list.find((w) => w.id === id) ?? fail(`no such item: ${id ?? ""} (loom-pi work --all lists them)`);
+  const fail = (m) => {
+    throw new Error(m);
+  };
+  if (sub === "take") {
+    const w = find();
+    if (w.held) fail(`${w.id} is not offered now: ${w.held}`);
+    if (w.topic && !ws.claim(cfg.workspace, { topic: w.topic }, new Date())) fail(`${w.id}: another lane has just taken it`);
+    return void console.log(`${w.how}\n${w.id}: ${w.why}`);
+  }
+  if (sub === "say") {
+    const [disposition, ...why] = rest;
+    const sdk = sdkVersion(cfg.venv), champion = readState(cfg.stateDir).champion?.label;
+    // An objection is a finding: its decision is kept under one name.
+    const key = find().id.replace(/^objection:/, "finding:");
+    ws.dispose(cfg.stateDir, { ts: new Date().toISOString(), id: key, disposition, why: why.join(" "), by: process.env.LOOM_DISTRO_ROOT ? "agent" : "user", ...(o["--ref"] ? { refs: o["--ref"] } : {}), ...(o["--until"] ? { until: o["--until"][0] } : {}), ...(champion ? { champion } : {}), ...(sdk ? { sdk } : {}) });
+    return void console.log(`${id}: ${disposition}: ${why.join(" ")}`);
+  }
+  if (sub) fail("usage: loom-pi work [--all] [--json] [--independent] | take ID | say ID DISPOSITION [--ref R]... [--until WHAT] WHY");
+  if (o["--json"]) return void console.log(JSON.stringify(list, null, 2));
+  const m = modeOf(cfg);
+  console.log(`mode ${m.mode}: ${[m.backlog ? "assigned work first (the queue, then the backlog)" : "the queue", m.registry ? "then the best of this list when nothing is assigned" : "nothing of this list is offered by itself"].join(", ")}`);
+  console.log(formatWork(list, { all: !!o["--all"] }));
+}
+
 async function doRow(opts, cwd) {
   const { loadConfig } = await import("../lib/config.ts");
   const row = await import("../lib/row.ts");
@@ -1273,6 +1315,7 @@ export async function main(argv) {
   if (opts.cmd === "tell") return doTell(opts, cwd);
   if (opts.cmd === "pane") return doPane(opts, cwd);
   if (opts.cmd === "queue") return doQueue(opts, cwd);
+  if (opts.cmd === "work") return doWork(opts, cwd);
   if (opts.cmd === "row") return doRow(opts, cwd);
   if (opts.cmd === "events") return doEvents(opts, cwd);
   if (opts.cmd === "release") return doRelease(opts, cwd);

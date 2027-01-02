@@ -196,7 +196,7 @@ export default function (pi: ExtensionAPI) {
         const files = (await trustedChanges(cfg, new Git(defaultRunner, cfg.workspace))).filter((t) => sheet.sources?.some((x: string) => x.includes(t.file)));
         if (files.length) recordReview(cfg.stateDir, { ts: new Date().toISOString(), decision: d.id, model: d.model!, answer: prep.file, files });
       }
-      new Ledger(cfg.ledgerPath).append({ kind: "consult", label: `${role}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, verdict: "started" });
+      new Ledger(cfg.ledgerPath).append({ kind: "consult", label: `${role}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, run: d.id, verdict: "started" });
       return text(`${d.id}: ${d.role} on ${d.model} (${d.backend}, ${d.effort}${d.level ? `, escalation level ${d.level}` : ""}) is working on it in the background (job ${job}): ${d.reasons.join("; ")}. Its answer arrives as a message and is saved to ${prep.file}; do not poll.`, { job, decision: d.id, id: prep.id });
     },
   });

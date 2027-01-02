@@ -58,6 +58,8 @@ export interface Evidence {
   text?: string;
   /** Records, files or measurements behind it. */
   refs?: string[];
+  /** The routed run it came from: what a specialist's answer was turned into. */
+  run?: string;
   /** failure, kept: the hypothesis family tried, so that retries and parameter changes of one count once. */
   approach?: string;
   /** failure: the cause, normalised (lib/streak.ts causeKey). blocked: what is missing. */

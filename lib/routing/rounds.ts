@@ -232,6 +232,15 @@ export function compareProposals(ps: Proposal[], record: (p: Proposal) => Pick<I
   return ideas.sort((a, b) => Number(!!a.known) - Number(!!b.known) || b.by.length - a.by.length || a.proposals[0].seat - b.proposals[0].seat);
 }
 
+/** The least gain its proposals claim, when they name one. */
+function gainOf(ps: Proposal[]): { gainPct?: number } {
+  const all = ps.flatMap((p) => {
+    const m = /(\d+(?:\.\d+)?)(?:\s*(?:-|to|–)\s*\d+(?:\.\d+)?)?\s*%/.exec(p.gain);
+    return m && Number(m[1]) > 0 ? [Number(m[1])] : [];
+  });
+  return all.length ? { gainPct: Math.min(...all) } : {};
+}
+
 /** What the lane's records already have of a proposal. */
 function recordOf(cfg: LoomConfig, failed: Array<{ approach: string; cause: string }>): (p: Proposal) => Pick<Idea, "known" | "related"> {
   const open = openOpportunities(readCampaign(cfg.stateDir));
@@ -295,7 +304,7 @@ export async function runRound(cfg: LoomConfig, run: Runner, round: Round, runs:
   for (const i of ideas.filter((x) => !x.known)) {
     const id = `o${++n}`;
     done.opportunities!.push(id);
-    appendCampaign(cfg.stateDir, { type: "opportunity", id, ts: done.openedAt!, level: i.level, text: i.title, why: `round ${round.id}, ${i.by.length} of ${answers.length} models on their own: ${i.proposals[0].mechanism}`.slice(0, 600), refs: [roundFile(cfg.stateDir, round.id)] });
+    appendCampaign(cfg.stateDir, { type: "opportunity", id, ts: done.openedAt!, level: i.level, text: i.title, ...gainOf(i.proposals), why: `round ${round.id}, ${i.by.length} of ${answers.length} models on their own: ${i.proposals[0].mechanism}`.slice(0, 600), refs: [roundFile(cfg.stateDir, round.id)] });
   }
   write(cfg.stateDir, done);
   // Nothing proposed is a result of the round. A proposal is not a finding: the lane says that, with its record.

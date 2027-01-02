@@ -15,7 +15,7 @@ import { formatSources, sourceStats } from "./creativity.ts";
 import { formatEvent, type LoomEvent, readEvents } from "./events.ts";
 import { Ledger } from "./ledger.ts";
 import { readPause } from "./pause.ts";
-import { rankCandidates } from "./creativity.ts";
+import { workLine, workList } from "./work.ts";
 import { boundText, opportunityMap } from "./opportunity.ts";
 import { calibration, formatCalibration } from "./ranker.ts";
 import { higherIsBetter } from "./stats.ts";
@@ -136,8 +136,8 @@ export function dashboard(cfg: LoomConfig, now = Date.now(), opts?: { alive?: (p
   const top = map.filter((o) => !o.parent).slice(0, 5);
   out.push(...(top.length ? top.flatMap((o) => [`  ${o.lever} ${o.target}: ${boundText(o)}`, ...map.filter((x) => x.parent === o.target).map((x) => `    ${x.target.slice(o.target.length + 2)}: up to +${x.boundPct.toFixed(0)}%`)]) : ["  none yet (needs a profiled champion)"]));
   out.push("", "NEXT BY EXPECTED GAIN");
-  const cands = rankCandidates(cfg.stateDir, ledger, cfg, champ?.label).slice(0, 5);
-  out.push(...(cands.length ? cands.map((c) => `  ${c.locked ? "lead (locked)" : `${c.kind} ${c.id}`}: ${c.locked ? "" : c.title.slice(0, 60)} (${c.score.toFixed(3)})${!c.locked && c.priorTrials?.length ? ` [prior: ${c.priorTrials.join(", ")}]` : ""}`) : ["  no open leads or untried ideas"]));
+  const work = workList(cfg, ledger, { now: new Date(now) }).filter((w) => !w.held);
+  out.push(...(work.length ? work.slice(0, 5).map((w) => `  ${workLine(w)}`) : ["  nothing on record (loom-pi work)"]));
   out.push(`  ${formatCalibration(calibration(ledger, cfg.stateDir))}`);
 
   // Queue

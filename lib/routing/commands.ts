@@ -16,6 +16,7 @@ import { type Decision, budgetPolicy } from "./decide.ts";
 import { type Group, GROUPS, formatDecision, formatEconomics, formatGroups, formatHistory, formatReview, formatSimulation, formatStatus, groupStats, nextSteps, simulate } from "./report.ts";
 import { giveOverride, lastLaneRun } from "./lanerun.ts";
 import type { RoutingContext } from "./resolve.ts";
+import { formatTrace } from "./findings.ts";
 import { prove } from "./proof.ts";
 import { admitFiles } from "./review.ts";
 import { formatRound, readRounds } from "./rounds.ts";
@@ -41,14 +42,14 @@ export interface CommandIo {
   other?: (o: { preset?: string; preference?: string }) => RoutingContext;
 }
 
-export const COMMANDS = ["status", "review", "next", "history", "show", "simulate", "decide", "outcome", "cancel", "evidence", "handback", "pause", "resume", "admit", "bound", "revise", "reference", "opportunity", "close", "rounds", "override"] as const;
+export const COMMANDS = ["status", "review", "next", "history", "show", "simulate", "decide", "outcome", "cancel", "evidence", "handback", "pause", "resume", "admit", "bound", "revise", "reference", "opportunity", "close", "rounds", "trace", "override"] as const;
 
 export const USAGE = `usage: loom-pi routing status | review | next [--family F] [--json]
        loom-pi routing history [--limit N] | show ID | simulate [--preference P] [--preset NAME] [--json]
        loom-pi routing decide --role ROLE|--slot SLOT --task TEXT [--kind KIND] [--approach A [--changed TEXT]] [--leverage L]
                        [--escalate REASON --ref R...] [--parent ID] [--author MODEL] [--gpu-min N] [--experiments N] [--dry-run]
        loom-pi routing outcome ID --result useful|not-useful|failed [--what KIND] [--ref R...] [TEXT] | cancel ID REASON
-       loom-pi routing evidence --kind KIND --ref R... [--level 0-4] [--approach A] [--cause C [--until T]] [--model M] [--to S] [TEXT]
+       loom-pi routing evidence --kind KIND --ref R... [--level 0-4] [--approach A] [--cause C [--until T]] [--model M] [--run ID] [--to S] [TEXT]
        loom-pi routing handback [--resolved T] --artifact REF [--bounded T] [--criteria T] [--tool KIND] [--model M]
        loom-pi routing pause REASON | resume [REASON]
        loom-pi routing override [REASON] | override --off    let the lane's current run go past its budgets (yours, not an agent's)
@@ -57,8 +58,9 @@ export const USAGE = `usage: loom-pi routing status | review | next [--family F]
        loom-pi routing admit FILE... WHY      your own review of changed trusted files, when no other model can
        loom-pi routing revise BOUND_ID --assume TEXT --ref R... WHY
        loom-pi routing reference NAME METRIC=VALUE... --ref R
-       loom-pi routing opportunity --level 0-4 [--why T] TEXT | close ID --ref R... WHY | close --level L --assume T... --ref R... REGION: WHY
+       loom-pi routing opportunity --level 0-4 [--gain PCT] [--why T] TEXT | close ID --ref R... WHY | close --level L --assume T... --ref R... REGION: WHY
        loom-pi routing rounds [ID]    discovery rounds (an agent starts one with loom_round): who answered and what they proposed
+       loom-pi routing trace          what each specialist cost, what it found, what was decided and what was measured
        loom-pi routing demo [campaign|cheap|frontier-first|rejected|partial|budget|lanes]   made-up campaigns, no model or GPU
        every command takes --lane NAME|DIR: another lane than this folder's
        evidence kinds: ${EVIDENCE_KINDS.join(", ")}`;
@@ -191,7 +193,7 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
       const flag = (k: string) => (o[k] ? true : undefined);
       if (["saturated", "exhausted", "region-exhausted"].includes(kind)) mustExist(o["--ref"]);
       const facts = { established: flag("--established"), criteria: flag("--has-criteria"), bounded: flag("--is-bounded"), openEnded: flag("--open-ended"), beyondKnown: flag("--beyond-known"), plan: flag("--plan") };
-      return give({ kind, ...(text ? { text } : {}), refs: o["--ref"], approach: one(o, "--approach"), cause: one(o, "--cause") ?? (kind === "paused" || kind === "blocked" ? text || undefined : undefined), until: one(o, "--until"), level: level(o), model: one(o, "--model"), to: one(o, "--to") as "investigate" | "discover" | undefined, predicted: o["--predicted"] ? Number(one(o, "--predicted")) : undefined, measured: o["--measured"] ? Number(one(o, "--measured")) : undefined, sigma: num(o, "--sigma"), ...Object.fromEntries(Object.entries(facts).filter(([, v]) => v)) });
+      return give({ kind, ...(text ? { text } : {}), refs: o["--ref"], approach: one(o, "--approach"), cause: one(o, "--cause") ?? (kind === "paused" || kind === "blocked" ? text || undefined : undefined), until: one(o, "--until"), run: one(o, "--run"), level: level(o), model: one(o, "--model"), to: one(o, "--to") as "investigate" | "discover" | undefined, predicted: o["--predicted"] ? Number(one(o, "--predicted")) : undefined, measured: o["--measured"] ? Number(one(o, "--measured")) : undefined, sigma: num(o, "--sigma"), ...Object.fromEntries(Object.entries(facts).filter(([, v]) => v)) });
     }
     case "handback": {
       const h = { resolved: one(o, "--resolved"), artifact: one(o, "--artifact"), bounded: one(o, "--bounded"), criteria: one(o, "--criteria"), tool: one(o, "--tool") };
@@ -200,6 +202,7 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
       const r = handback(h);
       io.out(`${r.next === "tool" ? `the rest goes to ${h.tool}` : r.next === "cheaper" ? "the rest goes to the cheaper model" : "the same model goes on"}: ${r.why}`);
       const e = handbackEvidence(s.state, h, { id: `handback:${ts}`, ts, model: one(o, "--model") });
+      if (e && one(o, "--run")) e.run = one(o, "--run");
       if (!e) return r.next === "same" ? 3 : 0;
       const { id: _i, ts: _t, by: _b, ...rest } = e;
       return give(rest);
@@ -296,11 +299,14 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
       io.out(o["--json"] ? JSON.stringify(pick, null, 2) : pick.length ? pick.map((r) => (o._[0] ? formatRound(r, io.stateDir) : `${r.id}  ${r.ts.slice(0, 16)}  ${r.direction.padEnd(11)}  ${r.ideas ? `${r.ideas.length} ideas from ${r.seats.filter((x) => x.answer).length} models` : "running"}  ${r.brief.question.slice(0, 90)}`)).join("\n") : "no discovery round yet");
       return 0;
     }
+    case "trace":
+      io.out(formatTrace(io.stateDir, d.ledgerFile));
+      return 0;
     case "opportunity": {
       const l = level(o);
       if (l === undefined || !text) throw new Error("usage: loom-pi routing opportunity --level 0-4 [--why T] TEXT");
       const id = `o${readCampaign(io.stateDir).filter((r) => r.type === "opportunity").length + 1}`;
-      appendCampaign(io.stateDir, { type: "opportunity", id, ts, level: l, text, ...(one(o, "--why") ? { why: one(o, "--why") } : {}), ...(o["--ref"] ? { refs: o["--ref"] } : {}) });
+      appendCampaign(io.stateDir, { type: "opportunity", id, ts, level: l, text, ...(num(o, "--gain") !== undefined ? { gainPct: num(o, "--gain") } : {}), ...(one(o, "--why") ? { why: one(o, "--why") } : {}), ...(o["--ref"] ? { refs: o["--ref"] } : {}) });
       io.out(`${id}: ${LEVELS[l]}: ${text}`);
       return 0;
     }
@@ -327,7 +333,7 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
   throw new Error(USAGE);
 }
 
-export const VALUED = ["--family", "--limit", "--sim-preference", "--sim-preset", "--slot", "--level", "--task", "--kind", "--approach", "--changed", "--leverage", "--escalate", "--ref", "--parent", "--author", "--gpu-min", "--experiments", "--wall-min", "--result", "--what", "--cause", "--model", "--to", "--predicted", "--measured", "--sigma", "--resolved", "--artifact", "--bounded", "--criteria", "--tool", "--metric", "--at", "--basis", "--ceiling", "--graph", "--recording", "--limits", "--part", "--target", "--until", "--assume", "--region", "--name", "--workload", "--hardware", "--semantics", "--why"];
+export const VALUED = ["--family", "--limit", "--sim-preference", "--sim-preset", "--slot", "--level", "--task", "--kind", "--approach", "--changed", "--leverage", "--escalate", "--ref", "--parent", "--author", "--gpu-min", "--experiments", "--wall-min", "--result", "--what", "--cause", "--model", "--to", "--predicted", "--measured", "--sigma", "--resolved", "--artifact", "--bounded", "--criteria", "--tool", "--metric", "--at", "--basis", "--ceiling", "--graph", "--recording", "--limits", "--part", "--target", "--until", "--run", "--gain", "--assume", "--region", "--name", "--workload", "--hardware", "--semantics", "--why"];
 export const BARE = ["--json", "--off", "--dry-run", "--established", "--has-criteria", "--is-bounded", "--open-ended", "--beyond-known", "--plan"];
 
 /** `loom-pi stats --group-by G` and `--economics`, over one lane or several. */

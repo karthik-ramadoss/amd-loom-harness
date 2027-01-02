@@ -24,7 +24,7 @@ export interface AssignmentSheet {
   partial?: { goneMs: number; share: number; pairWith: SkippedPart["pairWith"] };
   required: { missingMs: number; needCut: number; targetPartMs: number }; assumptionsToChallenge: string[] | "unknown"; assumptionsSource: "certificate" | "graph" | "none";
   mustStaySame: { freeMemoryBytes: Record<string, number>; protectedResidents: string[]; guardrails: Array<{ part: string; slackP50Us: number }>; zeroSlackParts: number; note: string };
-  alreadyTried: { changes: Array<{ id: string; text: string; inBestSet: boolean; alone: string; ms: number | null; marginMs: number | null; rangeMs?: { lo: number; hi: number } }>; closedDoors: CitedDoor[]; duplicates: DuplicateMatch[] };
+  alreadyTried: { changes: Array<{ id: string; text: string; inBestSet: boolean; alone: string; ms: number | null; marginMs: number | null; rangeMs?: { lo: number; hi: number }; enables?: string[] }>; closedDoors: CitedDoor[]; duplicates: DuplicateMatch[] };
   lessons: CitedLesson[]; moreLessons: { count: number; ref: string } | null;
   evidence: { class: EvidenceClass; scope: EvidenceScope; conditions: ActiveCond[]; warnings: string[] };
 }
@@ -187,7 +187,7 @@ export function buildAssignments(model: ExecutionModel, table: StepTable, file: 
       graphPart: { nodes: nids, launches: launches.length ? launches : "unknown", todayMs: p.todayMs, floorMs: pm.floorMs != null ? r4(pm.floorMs) : null, roomMs: r4(pm.roomMs), counts: p.counts, goneMs: p.goneMs, busyByPart },
       required: { missingMs: r4(ms.missingMs), needCut, targetPartMs: r4(p.todayMs * (1 - needCut)) }, assumptionsToChallenge, assumptionsSource,
       mustStaySame: { freeMemoryBytes: ms.freeMemoryBytes, protectedResidents: model.residents.filter((r) => r.protected).map((r) => `${r.id} (${r.device})`), guardrails: ms.guardrails, zeroSlackParts: ms.zeroSlackCount, note: "same workload and outputs; protected residents and low-slack parts must not regress" },
-      alreadyTried: { changes: touchChanges.map((c) => { const ag = c.worth.aloneGainPct; if (!ag) return { id: c.id, text: c.text, inBestSet: ms.set.includes(c.id), alone: "infeasible", ms: null, marginMs: null }; const lo = r4(pctToMs(ag.lo)), mid = r4(pctToMs(ag.mid)), hi = r4(pctToMs(ag.hi)); return { id: c.id, text: c.text, inBestSet: ms.set.includes(c.id), alone: `${fmtSigned(ag.mid)}%`, ms: mid, marginMs: r4((hi - lo) / 2), rangeMs: { lo, hi } }; }), closedDoors: doors, duplicates: dupes },
+      alreadyTried: { changes: touchChanges.map((c) => { const ag = c.worth.aloneGainPct, enables = c.worth.enables.length ? { enables: c.worth.enables.map((e) => e.id) } : {}; if (!ag) return { id: c.id, text: c.text, inBestSet: ms.set.includes(c.id), alone: "infeasible", ms: null, marginMs: null, ...enables }; const lo = r4(pctToMs(ag.lo)), mid = r4(pctToMs(ag.mid)), hi = r4(pctToMs(ag.hi)); return { id: c.id, text: c.text, inBestSet: ms.set.includes(c.id), alone: `${fmtSigned(ag.mid)}%`, ms: mid, marginMs: r4((hi - lo) / 2), rangeMs: { lo, hi }, ...enables }; }), closedDoors: doors, duplicates: dupes },
       lessons, moreLessons, evidence: { class: tRes.class, scope: tRes.scope, conditions: ms.conditionsLearned, warnings: mChk.warnings.map((w) => w.message) },
     });
   }
@@ -225,7 +225,7 @@ export function formatAssignmentSheet(s: AssignmentSheet): string {
     `\n## Assumptions to Challenge`, ...(s.assumptionsSource === "graph" ? ["*(from the graph, not from a certificate)*"] : []),
     ...(s.assumptionsToChallenge === "unknown" ? ["- unknown"] : s.assumptionsToChallenge.map((a, i) => `${i + 1}. ${a}`)),
     `\n## Lessons`, ...lLines, `\n## Already Tried & Duplicates`,
-    `- Changes: ${s.alreadyTried.changes.map((c) => `${c.id}: ${c.text} (${c.inBestSet ? "in set" : "out"}, alone ${c.alone}${fmtChMs(c)})`).join("; ") || "none"}`,
+    `- Changes: ${s.alreadyTried.changes.map((c) => `${c.id}: ${c.text} (${c.inBestSet ? "in set" : "out"}, alone ${c.alone}${fmtChMs(c)}${c.enables ? `, enables ${c.enables.join(", ")}` : ""})`).join("; ") || "none"}`,
     ...(s.alreadyTried.closedDoors.length ? s.alreadyTried.closedDoors.map((d) => `- Closed (${d.when}): ${d.what} — ${d.because}; rests on: ${d.rests_on.join("; ")}; ${firstSentence(d.state)}${d.reopened_by.length ? ` [reopened by: ${d.reopened_by.join(", ")}]` : ""}${d.local ? "" : ` *${d.origin}.*`}`) : ["- Closed doors: none"]),
     ...(s.alreadyTried.duplicates.length ? s.alreadyTried.duplicates.map((m) => `- Duplicate check (${m.proposal}): ${m.text}${m.reopenedBy.length ? ` [reopened by: ${m.reopenedBy.join(", ")}]` : ""}`) : []),
   ].join("\n") + "\n";

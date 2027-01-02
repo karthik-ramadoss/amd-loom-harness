@@ -894,3 +894,32 @@ test("18. scoped order-kept break keeps unrelated order edges and stays sound ac
   assert.ok(totalCerts > 100, `expected >100 certificates, got ${totalCerts}`);
   assert.equal(wrongCerts, 0, `${wrongCerts} wrong exclusion certificates with scoped order-kept breaks`);
 });
+
+test("19. an enabler with no gain of its own is credited with what it opens, through a chain of needs and through a condition", () => {
+  const m = mkModel([mkNode("a", "dev0", "g0"), mkNode("b", "dev0", "g1")], [{ from: "a", to: "b", kind: "data", source: "ir" }]);
+  const t = mkCsv(["a", "b"], [[2, 2, "t1", 500, 500]]);
+  const ch = (id: string, needs: string[], effects: Change["effects"] = [], extra: Partial<Change> = {}): Change => ({ id, text: id, optional: true, needs, excludes: [], touches: ["a"], effects, source: "s", ...extra });
+  const save60: Change["effects"][number] = { kind: "time", target: "a", forecast: { lo: 60, mid: 60, hi: 60, unit: "us", source: "s" } };
+  const rep = searchChanges(m, t, mkFile(m, t, [ch("base", []), ch("mid", ["base"]), ch("user", ["mid"], [save60])]), { targets: [5, 20] });
+  const by = (id: string) => rep.changes.find((c) => c.id === id)!;
+  const gain = (1000 / 940 - 1) * 100;
+  assert.deepEqual(by("base").worth.opensWayFor[5], ["mid", "user"]);
+  assert.deepEqual(by("mid").worth.opensWayFor[5], ["user"]);
+  assert.deepEqual(by("user").worth.opensWayFor[5], [], "a user does not open the way for what it needs");
+  // Also with no target reached (+20%): what rests on it, and what that is worth together.
+  assert.deepEqual(by("base").worth.enables.map((e) => [e.id, Number(e.gainPct!.toFixed(2))]), [["mid", 0], ["user", Number(gain.toFixed(2))]]);
+  assert.deepEqual(by("user").worth.enables, []);
+  const line = formatSearchReport(rep).split("\n").find((l) => l.trim().startsWith("base:"))!;
+  assert.match(line, /opens mid,user, enables mid, user \(\+6\.38% together\)$/);
+
+  // A condition that an effect waits for links the same way, whichever side declares it.
+  const cond = (extra: Partial<Change>) => ch("user", [], [{ ...save60, requiresCondition: "ready" }], extra);
+  for (const pair of [
+    [ch("prep", [], [], { enablesConditions: ["ready"] }), cond({})],
+    [ch("prep", []), cond({ conditions: [{ id: "ready", text: "prepared", class: "predicted", source: "s", holdsFor: ["*"], unmetByDefault: true, satisfiedBy: ["prep"] }] })],
+  ]) {
+    const r = searchChanges(m, t, mkFile(m, t, pair), { targets: [5] });
+    const prep = r.changes.find((c) => c.id === "prep")!, user = r.changes.find((c) => c.id === "user")!;
+    assert.deepEqual([prep.worth.opensWayFor[5], prep.worth.enables.map((e) => e.id), user.worth.opensWayFor[5]], [["user"], ["user"], []]);
+  }
+});

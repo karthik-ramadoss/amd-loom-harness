@@ -99,7 +99,8 @@ export function formatSearchReport(rep: SearchReport): string {
     const rTxt = tps.map((tp) => c.result[tp]?.text).filter(Boolean).join("; ");
     const setsTxt = tps.flatMap((tp) => (c.worth.inTargetSets[tp] ?? []).map((s) => `[${s.join("+")}]`)).join(", ");
     const openTxt = tps.flatMap((tp) => c.worth.opensWayFor[tp] ?? []).join(",");
-    lines.push(`  ${c.id}: result: ${rTxt} | worth: alone ${c.worth.aloneGainPct ? `+${c.worth.aloneGainPct.mid.toFixed(2)}%` : "infeasible"}${setsTxt ? `, in ${setsTxt}` : ""}${openTxt ? `, opens ${openTxt}` : ""}`);
+    const enTxt = c.worth.enables.map((e) => (e.gainPct ?? 0) > 1e-9 ? `${e.id} (+${e.gainPct!.toFixed(2)}% together)` : e.id).join(", ");
+    lines.push(`  ${c.id}: result: ${rTxt} | worth: alone ${c.worth.aloneGainPct ? `+${c.worth.aloneGainPct.mid.toFixed(2)}%` : "infeasible"}${setsTxt ? `, in ${setsTxt}` : ""}${openTxt ? `, opens ${openTxt}` : ""}${enTxt ? `, enables ${enTxt}` : ""}`);
   }
   return lines.join("\n");
 }

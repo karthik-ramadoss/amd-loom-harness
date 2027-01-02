@@ -13,7 +13,7 @@ export interface MinimalSetEntry { ids: string[]; gainPct: { lo: number; mid: nu
 export interface ChangeSummary {
   id: string; text: string; optional: boolean;
   result: Record<number, { status: "reaches" | "excluded" | "unlikely" | "infeasible" | "unknown"; text: string; maxGainPct: number | null; class: EvidenceClass; scope: EvidenceScope }>;
-  worth: { status: "examined" | "not examined"; aloneGainPct: { lo: number; mid: number; hi: number } | null; bestSetWith: { ids: string[]; gainPct: number } | null; bestSetWithout: { ids: string[]; gainPct: number } | null; inTargetSets: Record<number, string[][]>; frees: { memoryBytes: Record<string, number>; conditions: string[]; breaks: string[] }; opensWayFor: Record<number, string[]>; onTopOf: Record<string, number | null>; };
+  worth: { status: "examined" | "not examined"; aloneGainPct: { lo: number; mid: number; hi: number } | null; bestSetWith: { ids: string[]; gainPct: number } | null; bestSetWithout: { ids: string[]; gainPct: number } | null; inTargetSets: Record<number, string[][]>; frees: { memoryBytes: Record<string, number>; conditions: string[]; breaks: string[] }; opensWayFor: Record<number, string[]>; enables: Array<{ id: string; gainPct: number | null }>; onTopOf: Record<string, number | null>; };
 }
 export interface TargetSearchResult { targetPct: number; verdict: TargetVerdict; class: EvidenceClass; scope: EvidenceScope; reason: string; minimalSets: MinimalSetEntry[]; bestSet: MinimalSetEntry | null; coverage: number; maxOpenBoundPct: number | null; nodesVisited: number; nodesPruned: number; certificates: PruneCertificate[]; missing: MissingReport | null; }
 export interface WithoutDiff { dropped: string[]; byTarget: Record<number, { reopened: boolean; beforeVerdict: TargetVerdict; afterVerdict: TargetVerdict; addedSets: string[][]; removedSets: string[][] }>; }
@@ -240,6 +240,10 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
     const sel = new Set([...mand, c.id]), ev = closeNode(sel, new Set(), new Set(), byId) ? evalSet(ctx, file, sel, "mid", { without, fast: true }) : null;
     aloneMap.set(c.id, ev?.feasible ? { lo: g(evalSet(ctx, file, sel, "lo", { without, fast: true })), mid: g(ev), hi: g(evalSet(ctx, file, sel, "hi", { without, fast: true })) } : null);
   }
+  // What a change cannot be taken without, transitively: its `needs`, and (`conds`) whoever meets a condition one of its effects waits for.
+  const providers = (b: Change) => b.effects.flatMap((e) => { const id = e.requiresCondition, cd = b.conditions?.find((x) => x.id === id); return id && (!cd || cd.unmetByDefault) ? file.changes.filter((a) => cd?.satisfiedBy?.includes(a.id) || a.enablesConditions?.includes(id)).map((a) => a.id) : []; });
+  const restsOn = (id: string, conds: boolean, seen = new Set<string>()): Set<string> => { const b = byId.get(id)!; for (const p of [...b.needs, ...(conds ? providers(b) : [])]) if (!seen.has(p)) { seen.add(p); restsOn(p, conds, seen); } return seen; };
+  const needs = new Map(allIds.map((id) => [id, restsOn(id, false)])), rests = new Map(allIds.map((id) => [id, restsOn(id, true)]));
   const changes: ChangeSummary[] = file.changes.map((c) => {
     const resMap: ChangeSummary["result"] = {}, inTgt: Record<number, string[][]> = {}, opens: Record<number, string[]> = {}, alone = aloneMap.get(c.id) ?? null;
     for (const tp of targets) {
@@ -249,8 +253,11 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
       else if (!alone) resMap[tp] = { status: "infeasible", text: `infeasible alone for +${tp}%`, maxGainPct: null, class: nb.cls, scope: "traces" };
       else resMap[tp] = { status: "unlikely", text: `unlikely alone for +${tp}% (+${alone.mid.toFixed(2)}%)`, maxGainPct: Number.isFinite(nb.boundGainPct) ? nb.boundGainPct : alone.hi, class: "predicted", scope: "traces" };
       inTgt[tp] = targetRes[tp].minimalSets.filter((s) => s.ids.includes(c.id)).map((s) => s.ids);
-      opens[tp] = allIds.filter((b) => b !== c.id && (hitByTarget.get(tp) ?? []).some((h) => h.includes(c.id) && h.includes(b)) && (aloneMap.get(b)?.mid ?? -Infinity) < tp - 1e-9);
+      // What needs c is opened by it, however well it does once taken; what has no gain of its own is never what its dependents open.
+      opens[tp] = allIds.filter((b) => b !== c.id && (hitByTarget.get(tp) ?? []).some((h) => h.includes(c.id) && h.includes(b)) && (needs.get(b)!.has(c.id) || ((aloneMap.get(b)?.mid ?? -Infinity) < tp - 1e-9 && !(rests.get(c.id)!.has(b) && (aloneMap.get(b)?.mid ?? 0) <= 1e-9))));
     }
+    // Whatever rests on c, whether or not any target is reached: an enabler with no gain of its own is not worthless.
+    const enables = allIds.filter((b) => b !== c.id && rests.get(b)!.has(c.id)).map((b) => { const s = new Set([...mand, c.id, b]), ev = closeNode(s, new Set(), new Set(), byId) ? evalSet(ctx, file, s, "mid", { without, fast: true }) : null; return { id: b, gainPct: ev?.feasible ? g(ev) : null }; });
     const onTopOf: Record<string, number | null> = {}, memFrees: Record<string, number> = {};
     if (examinedPairs) for (const o of allIds) if (o !== c.id) {
       const sO = new Set([...mand, o]), sOB = new Set([...mand, o, c.id]);
@@ -260,7 +267,7 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
     }
     for (const e of c.effects) if (e.kind === "memory" && forecastVal(e, "mid") > 0) memFrees[e.target] = (memFrees[e.target] ?? 0) + forecastVal(e, "mid");
     const condFrees = [...new Set([...(c.enablesConditions ?? []), ...file.changes.flatMap((x) => (x.conditions ?? []).filter((cd) => cd.satisfiedBy?.includes(c.id)).map((cd) => cd.id))])];
-    return { id: c.id, text: c.text, optional: c.optional, result: resMap, worth: { status: examinedPairs ? "examined" : "not examined", aloneGainPct: alone, bestSetWith: feasList.find((f) => f.ids.includes(c.id)) ?? null, bestSetWithout: feasList.find((f) => !f.ids.includes(c.id)) ?? null, inTargetSets: inTgt, frees: { memoryBytes: memFrees, conditions: condFrees, breaks: (c.breaks ?? []).map((b) => `${b.kind}:${b.on.join(",")}`) }, opensWayFor: opens, onTopOf } };
+    return { id: c.id, text: c.text, optional: c.optional, result: resMap, worth: { status: examinedPairs ? "examined" : "not examined", aloneGainPct: alone, bestSetWith: feasList.find((f) => f.ids.includes(c.id)) ?? null, bestSetWithout: feasList.find((f) => !f.ids.includes(c.id)) ?? null, inTargetSets: inTgt, frees: { memoryBytes: memFrees, conditions: condFrees, breaks: (c.breaks ?? []).map((b) => `${b.kind}:${b.on.join(",")}`) }, opensWayFor: opens, enables, onTopOf } };
   });
   return { targets: targetRes, changes };
 }

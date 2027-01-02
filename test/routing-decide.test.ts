@@ -50,6 +50,13 @@ test("tier 0: what a tool answers runs no model and costs no dollars, but its GP
   const again = l.ask({ kind: "benchmark-run", campaign: "c", needs: { gpuMinutes: 6 } });
   assert.equal(again.action, "refuse");
   assert.match(again.reasons[0], /campaign gpuMinutes: 6 used or reserved of 10, 6 asked for/);
+  const free = lane();
+  const isa = free.ask({ kind: "isa-inspection" });
+  assert.equal(isa.action, "tool");
+  assert.match(isa.reasons[0], /^isa-inspection is answered without a model: loom-pi kernel FILE/, "the command is named");
+  const none = free.ask({ kind: "mechanical-transform" });
+  assert.equal(none.action, "run", "no command does it, so a model does");
+  assert.match(none.reasons.join(), /no command is registered for mechanical-transform/);
 });
 
 test("the lane's state picks the policy, and high-leverage work goes up by itself without moving the lane", () => {

@@ -1,0 +1,138 @@
+[
+  {
+    "id": "kernel-report",
+    "version": 1,
+    "kinds": [
+      "isa-inspection",
+      "static-analysis"
+    ],
+    "command": "loom-pi kernel FILE.loom[@KERNEL] --target gfx1201 [--vs OLD.loom] [--json]",
+    "does": "registers, occupancy and what limits it, spills, instruction counts and waits of every kernel in a file, with the change against another version; compile errors with who has to act",
+    "input": "kernel sources, or compile reports that are there",
+    "output": "a table, or JSON with null for what the report does not say",
+    "devices": [
+      "gfx1151",
+      "gfx1201"
+    ],
+    "needs": [
+      "loom-compile",
+      "loom-link"
+    ],
+    "cost": "CPU, under a second for most kernels",
+    "changes": "nothing",
+    "validated": "4,320 values of 270 reports against loom-compile-report, 672 counts of 112 kernels against the disassembly, the occupancy steps against 2,712 reports (2027-01-02, hrx-loom 0.3.0)",
+    "limits": "static counts, not what runs; config values have to be given (--flag --config-file=FILE); reports of schema version 0",
+    "fallback": "loom-compile --compile-report=details --compile-report-output=R.json, then loom-compile-report show R.json",
+    "byHand": "--compile-report\\b[\\s\\S]*(?:python|\\bjq\\b|\\bgrep\\b)|(?:python|\\bjq\\b)[\\s\\S]*(?:--compile-report\\b|target_resources|occupancy_percent)"
+  },
+  {
+    "id": "package-compare",
+    "version": 1,
+    "kinds": [
+      "benchmark-run",
+      "statistics"
+    ],
+    "command": "loom-pi compare BASE CAND [--budget-s S] (statistics alone: loom-pi compare judge FILE)",
+    "does": "measures package folders against a base in one running server, several starts, and judges the difference with its uncertainty",
+    "input": "package folders that differ in what is compared",
+    "output": "a verdict per metric and the result file",
+    "needs": [
+      "loom-serve",
+      "the GPU lock"
+    ],
+    "cost": "GPU minutes, bounded by --budget-s",
+    "changes": "holds the GPU while it runs; writes the result file",
+    "limits": "needs whole packages; kernels alone go to loom_microbench",
+    "fallback": "loom_try"
+  },
+  {
+    "id": "shootout",
+    "version": 1,
+    "kinds": [
+      "parameter-enumeration"
+    ],
+    "command": "loom_shootout (up to the compile report: loom-pi kernel FILE@KERNEL for each variant)",
+    "does": "measures several variants of one idea against the champion in one locked run and ranks them",
+    "input": "commits, settings, or both",
+    "output": "per variant the difference with its interval, and leads, open, flat or rejected",
+    "needs": [
+      "a shootout recipe in submit.recipes"
+    ],
+    "cost": "GPU minutes of one run",
+    "changes": "holds the GPU while it runs; a clearly worse variant gets a closed door",
+    "limits": "never keeps anything",
+    "fallback": "loom_microbench"
+  },
+  {
+    "id": "knowledge-find",
+    "version": 1,
+    "kinds": [
+      "duplicate-check",
+      "ledger-query"
+    ],
+    "command": "loom-pi know find TEXT [--kernel K] [--gpu G]",
+    "does": "what this and other projects tried, measured and closed on the same subject",
+    "input": "the idea in words",
+    "output": "the nearest records with their outcome and source",
+    "needs": [
+      "the folders in knowledge.roots"
+    ],
+    "cost": "CPU, seconds",
+    "changes": "nothing",
+    "limits": "finds words, not meanings; --judge lets a small model pick, which costs",
+    "fallback": "KNOWLEDGE.md and loom_status"
+  },
+  {
+    "id": "gain-limits",
+    "version": 1,
+    "kinds": [
+      "admission",
+      "constraint-solve"
+    ],
+    "command": "loom-pi discover limits MODEL TABLE [--target 5,10,20] (sets of changes: loom-pi discover search MODEL TABLE CHANGES)",
+    "does": "what each family can give at zero time and at the hardware's limits, and which sets of changes reach a target",
+    "input": "a cost model and a measured table",
+    "output": "gains, required budgets, contradictions, or JSON",
+    "needs": [
+      "a cost model file of the lane"
+    ],
+    "cost": "CPU, seconds",
+    "changes": "nothing",
+    "limits": "as good as the table; an exclusion holds under the limits it names",
+    "fallback": "the bound-derivation role"
+  },
+  {
+    "id": "exclusion-proof",
+    "version": 1,
+    "kinds": [
+      "proof-check"
+    ],
+    "command": "loom-pi discover verify MODEL TABLE [--target 5,10,20]",
+    "does": "checks each exclusion of discover limits with the proved checker",
+    "input": "what discover limits takes",
+    "output": "proved, refused or outside the checker, by exit code",
+    "needs": [
+      "the Lean checker (proofs/)"
+    ],
+    "cost": "CPU, seconds",
+    "changes": "nothing",
+    "limits": "other proofs are checked by their own build",
+    "fallback": "the correctness-investigation role"
+  },
+  {
+    "id": "spending",
+    "version": 1,
+    "kinds": [
+      "accounting"
+    ],
+    "command": "loom-pi stats (by decision and role: loom-pi routing report)",
+    "does": "tokens, dollars, GPU time and waiting per run",
+    "input": "the lane's traces and routing records",
+    "output": "tables",
+    "needs": [],
+    "cost": "CPU, seconds",
+    "changes": "nothing",
+    "limits": "what a hosted session does not report stays unknown",
+    "fallback": "none"
+  }
+]

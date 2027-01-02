@@ -6,6 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { capabilityFor } from "../capabilities.ts";
 import { type Direction, type Scope, direction, resting } from "./adaptive.ts";
 import { type Ask, type Entry, type Owner, type Policy, type Refusal, type Remaining, check, laneHold, limitsInForce, remaining } from "./budget.ts";
 import { type Estimate, type PricedModel, estimateRun, estimateSession } from "./economics.ts";
@@ -198,12 +199,15 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   if (d.late) return refuse(d.late);
 
   // 2. A tool that can answer comes before any model.
-  if (a?.routing.deterministicFirst && q.kind && a.deterministic.kinds.includes(q.kind)) {
+  const byTool = a?.routing.deterministicFirst && q.kind && a.deterministic.kinds.includes(q.kind);
+  const capability = byTool ? capabilityFor(q.kind!) : undefined;
+  if (byTool && !capability) why.push(`no command is registered for ${q.kind} (config/capabilities.json)`);
+  if (capability) {
     const ask: Ask = { id: q.id, ts: q.ts, owner, amounts: { ...(q.needs ?? {}) } };
     const no = check(d.entries, ask, bp.limits);
     const out: Partial<Decision> = { tier: 0, tool: q.kind };
     if (no.length) return done({ ...out, action: "refuse", reasons: no.map((r) => r.why), refusals: no });
-    return done({ ...out, action: "tool", reasons: [`${q.kind} is answered by a harness tool: no model is needed`, ...why] }, ask);
+    return done({ ...out, action: "tool", reasons: [`${q.kind} is answered without a model: ${capability.command} (where it does not apply: ${capability.fallback})`, ...why] }, ask);
   }
 
   // 3. What already failed is not paid for again, unless something material changed.

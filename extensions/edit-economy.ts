@@ -1,11 +1,13 @@
 /**
  * Edit economy: tools whose arguments stay small however large the code is
  * (clone_block, replace_range, loom_symbol, loom_map), a nearest-match hint on
- * failed `edit` calls, and a nudge when any call's arguments were large.
+ * failed `edit` calls, a nudge when any call's arguments were large, and one
+ * when a command does by hand what a command of the harness does.
  */
 
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { byHandHint } from "../lib/capabilities.ts";
 import { loadConfig } from "../lib/config.ts";
 import { applyClone, applyReplace, editFailureHint, mapFile, symbolBody } from "../lib/edit-tools.ts";
 import { multiEditDenial, sizeNudge } from "../lib/edits.ts";
@@ -71,6 +73,7 @@ export default function (piBase: ExtensionAPI) {
     return { block: true, reason };
   });
 
+  const told = new Set<string>();
   pi.on("tool_result", (event: any, ctx: any) => {
     const cfg = loadConfig(ctx.cwd);
     const notes: string[] = [];
@@ -84,6 +87,11 @@ export default function (piBase: ExtensionAPI) {
     if (nudge) {
       notes.push(nudge);
       traceEmit("nudge", { tool: event.toolName, argChars });
+    }
+    const hint = event.toolName === "bash" ? byHandHint(String(event.input?.command ?? ""), told) : undefined;
+    if (hint) {
+      notes.push(hint);
+      traceEmit("nudge", { tool: "bash", rule: "by-hand" });
     }
     if (!notes.length) return undefined;
     return { content: [...(event.content ?? []), { type: "text", text: `\n${notes.join("\n")}` }] };

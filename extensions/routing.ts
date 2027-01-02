@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { capabilities } from "../lib/capabilities.ts";
 import { type Companion, prepareRun, resolveCompanions, saveBrief } from "../lib/companion.ts";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
 import { defaultRunner } from "../lib/exec.ts";
@@ -156,6 +157,7 @@ export default function (pi: ExtensionAPI) {
       measurements: list("Numbers with their uncertainty"),
       failureClass: Type.Optional(Type.String()),
       remaining: list("What is still open"),
+      kind: Type.Optional(Type.String({ description: `What kind of work it is, when a command may answer it: ${[...new Set(capabilities().flatMap((c) => c.kinds))].join(", ")}. You are then told the command, and no model runs` })),
       approach: Type.Optional(Type.String({ description: "The hypothesis family it is about; one that already failed needs `changed`" })),
       changed: Type.Optional(Type.String({ description: "What is materially different from the failed attempts" })),
       coverage: Type.Optional(Type.String({ description: "A: trusted verification covers the work; B: partly; C: not (default: the role's)" })),
@@ -164,7 +166,7 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id, p: any) {
       if (!cfg) return text("no execution preset is selected here", { status: "refused" });
-      const { role, approach, changed, coverage, leverage, escalate, ...sheet } = p;
+      const { role, kind, approach, changed, coverage, leverage, escalate, ...sheet } = p;
       const s = slotRouting(cfg)!;
       const r = s.d.ctx.roles.roles[role];
       if (!r) return text(`no role ${role}; roles: ${Object.keys(s.d.ctx.roles.roles).join(", ")}`, { status: "refused" });
@@ -179,7 +181,7 @@ export default function (pi: ExtensionAPI) {
       const base: Companion = resolveCompanions(own?.kind === "command" ? { ...cfg, companions: others } : cfg)[runner];
       let prep;
       try {
-        prep = await prepareRun(defaultRunner, cfg, base, { name: base.name, question: formatHandoff(sheet as Handoff) }, { ask: { role, ...(approach ? { approach } : {}), ...(changed ? { changed } : {}), ...(coverage ? { coverage } : {}), ...(leverage ? { leverage } : {}), ...(escalate ? { escalate } : {}) } }, { trace: getTrace() });
+        prep = await prepareRun(defaultRunner, cfg, base, { name: base.name, question: formatHandoff(sheet as Handoff) }, { ask: { role, ...(kind ? { kind } : {}), ...(approach ? { approach } : {}), ...(changed ? { changed } : {}), ...(coverage ? { coverage } : {}), ...(leverage ? { leverage } : {}), ...(escalate ? { escalate } : {}) } }, { trace: getTrace() });
       } catch (e) {
         if (e instanceof SlotRefused) return text(e.message, { status: "refused", decision: e.decision.id });
         throw e;

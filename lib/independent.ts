@@ -80,6 +80,6 @@ export function lookHow(l: Look, panel: boolean): string {
   const direction = (["mechanism", "bound", "assumptions"] as const)[(l.n - 1) % 3];
   const end = `When it is done, say what came of it: loom-pi work say round:look-${l.n} accepted WHAT CAME OF IT. Your other work goes on beside it.`;
   return panel
-    ? `It is time for an independent look: ${lookText(l)}. Ask with loom_round, direction ${direction}: give the facts, the measurements and the constraints, and not what you think or what failed. ${end}`
+    ? `It is time for an independent look: ${lookText(l)}. Ask with loom_round, direction ${direction}: give the facts, the measurements and the constraints, and not what you think or what failed. What it proposes comes back as open work. Your other work goes on beside it.`
     : `It is time for an independent look: ${lookText(l)}. Write the question down with the facts only: what has to be computed, the bytes and operations that takes, the hardware's rates, the time it takes today. Answer it from those before you read your notes again: ${{ mechanism: "three ways that differ in kind from today's, each with its arithmetic", bound: "how fast it can be at best, and which assumption sets that limit", assumptions: "which of the things taken as given (order, precision, placement, batch, what is computed at all) are not needed" }[direction]}. A companion or loom_ask_research that is told only the question is better than you alone. Record what is new as ideas (loom_note kind idea, with target and expected gain). ${end}`;
 }

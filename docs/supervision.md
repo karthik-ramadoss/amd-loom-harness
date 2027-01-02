@@ -125,10 +125,8 @@ harness pulls the next goal itself, in order:
    item is claimed (a file per item in `.loom-backlog/` beside the backlog, created atomically, so two lanes never
    take the same one) and added to the lane's queue, where auto-continue and its "stopped twice without progress"
    guard apply as to any item;
-2. every open lever of the opportunity map (`hotspot`, on; lib/opportunity.ts), largest first, once per champion each: a
-   message, not a queue item. Then the parked exact changes, if together they come to what a trial can resolve
-   (lib/stack.ts). Then, once per champion, what keeps it from being faster and what shows that it has to be so: the
-   largest remaining cost, and what its ceiling takes as fixed;
+2. the best of what is on record ("Choosing the work" below), once per champion each: a message, not a queue item. Last
+   comes the question what keeps the champion from being faster and what shows that it has to be so;
 3. a held-out re-measure of the champion (`remeasure`, off: it spends GPU time nobody asked for, on boxes where GPU
    time is the bottleneck), once per champion;
 4. only then `idle`, for the overseer, with what is still open: an idle lane is out of goals, not finished.
@@ -138,6 +136,54 @@ sooner. `supervise.doneWhen` is a lane's checkpoint ("Done when", from the Anthr
 guides): every goal message carries it, and a run whose last words have a line `DONE: summary` raises `checkpoint` with
 the summary, once. It ends nothing: the next goal follows. A lane stops when the user stops it or its budget is spent.
 lib/autofeed.ts (`trial.autoFeed`) is the runner-side counterpart: trial candidates for an idle GPU.
+
+`supervise.neverPark.mode` says where a lane's work comes from:
+
+| mode | takes |
+|---|---|
+| `overseer` | only what it is given: its queue and the backlog |
+| `autonomous` | the best of what is on record |
+| `hybrid` (default) | what it is given first, then the best of what is on record |
+
+Without a mode the older switch decides: `hotspot: false` means `overseer`. A lane somebody steers by hand stays that way.
+
+## Choosing the work (lib/work.ts, `loom-pi work`)
+
+One list over every store that knows a part of what could be done: answers, findings and objections of specialists that
+nobody has dealt with; the lane's ideas, leads and rework; the research list's techniques; what discovery rounds proposed;
+parts of the opportunity map with room; measurements the ranking lacks, or that are of something that has changed since;
+a model and a measurement that disagree; a ceiling that was beaten; parked small changes together; an independent look
+when one is due. Nothing is copied: the list is read from the records each time.
+
+    loom-pi work                        what is offered, best first, with the terms of each score
+    loom-pi work --all                  also what is not offered, and why
+    loom-pi work take ID                take one: other lanes of the project are not offered it for four hours
+    loom-pi work say ID rejected --ref RECORD WHY
+    loom-pi work say ID deferred --until WHAT WHY
+
+**The score** is what the item is expected to give the whole program in percent (its gain times its chance), plus what
+knowing the answer is worth, over the hours to find out. The chances are rough ones by the kind of evidence; the order
+matters, not the digits. A gain counts only as far as it is on the critical path, and a forecast only at what such
+forecasts came to here before (lib/forecastworth.ts): at least three measured ones, and never more than was said.
+
+**Decisions** are accepted, queued, requires-verification, rejected (with evidence), superseded or deferred (with what it
+waits for). What a specialist brought is offered until somebody decides. A rejection is looked at again on another SDK, a
+deferral at its time.
+
+**Lanes beside each other** (folders in one project folder) do not get the same part, technique or proof at the same time.
+A lane that wants to look at it on its own does: `--independent`. An idea whose like was measured next door is offered with
+what it came to there (lib/nextdoor.ts); it is told, never held back for it, since another build or workload may answer
+otherwise. What was rejected here and kept there since is offered again.
+
+### Independent looks (lib/independent.ts, `supervise.neverPark.looks`)
+
+A lane that keeps finding small gains never fails, so nothing that waits for a failure sends it back to first principles.
+A look is due after 40 experiments (`experiments`) or 72 hours (`hours`, with at least five experiments) since the last one.
+Each of these brings it forward by a quarter: most of the last 20 experiments were on one family; the last five gains came
+to less than half of the five before; the largest known part has under 5% left. It is offered with the other work, and a
+lane that is never idle is told of it once. With a routing preset it is a discovery round (docs/routing.md), which draws on
+the discovery reserve of the budgets; without one the lane answers the question itself from the facts. Mechanisms, bounds
+and assumptions take turns. The other work goes on beside it. `{"experiments": 0, "hours": 0}` turns it off.
 
 ## Tested end to end (2026-11-23)
 

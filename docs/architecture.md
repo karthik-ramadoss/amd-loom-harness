@@ -116,8 +116,9 @@ flags still wake). `--project NAME` takes the project's registered loom-pi agent
 The stuck detector (lib/stuck.ts, `supervise.stuck`, on): repeated failing calls, repeated looks and block cycles get
 one steer naming the loop, then one `stalled` if it goes on.
 Never park (lib/neverpark.ts, `supervise.neverPark`, on; `supervise.doneWhen`): an end with nothing queued, running
-or awaited takes the next goal (BACKLOG.md item into the queue, each open lever, the parked stack, what the ceilings
-take as fixed, optionally a champion re-measure) before raising idle with what is still open; a "DONE:" line under a
+or awaited takes the next goal (BACKLOG.md item into the queue, then the best of what is on record: lib/work.ts,
+`loom-pi work`; optionally a champion re-measure) before raising idle with what is still open; `mode` says which of these
+a lane takes, and an independent look (lib/independent.ts) is offered when one is due; a "DONE:" line under a
 doneWhen records a checkpoint and the next goal follows (docs/supervision.md).
 Lane waits (lib/lanewait.ts): `loom_block on:"lane"` takes an `artifact` (job, commit, file or glob); its landing in
 the awaited lane (or here, or a track) wakes the waiter; the block's acknowledgement suggests an open queue item or the

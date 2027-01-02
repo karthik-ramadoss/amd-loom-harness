@@ -774,8 +774,10 @@ export interface LoomConfig {
      * maxIdleContinues goals in a row that changed nothing it is idle sooner. mode: overseer (only what it is given: the
      * queue, and the backlog when `backlog` is on), autonomous (only what is on record), hybrid (both, in that order).
      * Without a mode `hotspot` says it: off is overseer, on is hybrid, or autonomous with `backlog` off.
+     * looks: an independent look is offered after this many experiments or hours without one (lib/independent.ts), sooner
+     * when the lane goes round in its own ideas; 0 and 0: never.
      */
-    neverPark: { enabled: boolean; mode?: "overseer" | "autonomous" | "hybrid"; backlog: boolean; backlogFile: string; hotspot: boolean; remeasure: boolean };
+    neverPark: { enabled: boolean; mode?: "overseer" | "autonomous" | "hybrid"; backlog: boolean; backlogFile: string; hotspot: boolean; remeasure: boolean; looks: { experiments: number; hours: number } };
     /** This lane's "Done when", a checkpoint: a "DONE: summary" line records it (event checkpoint), and the lane goes on. */
     doneWhen?: string;
     stuck: { enabled: boolean; errorRepeats: number; lookRepeats: number; blockCycles: number; blockWindowMin: number };
@@ -1444,7 +1446,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
       ...(raw.supervise ?? {}),
       overseer: { enabled: false, companion: "overseer", on: ["kept", "fix", "stalled", "plateau", "long-tool"], minIntervalMin: 20, ...(raw.supervise?.overseer ?? {}) },
       transientBackoff: { enabled: false, firstMin: 7, minMin: 5, maxMin: 10, ...(raw.supervise?.transientBackoff ?? {}) },
-      neverPark: { enabled: true, backlog: true, backlogFile: "BACKLOG.md", hotspot: true, remeasure: false, ...(raw.supervise?.neverPark ?? {}) },
+      neverPark: { enabled: true, backlog: true, backlogFile: "BACKLOG.md", hotspot: true, remeasure: false, ...(raw.supervise?.neverPark ?? {}), looks: { experiments: 40, hours: 72, ...(raw.supervise?.neverPark?.looks ?? {}) } },
       stuck: { enabled: true, errorRepeats: 3, lookRepeats: 4, blockCycles: 3, blockWindowMin: 10, ...(raw.supervise?.stuck ?? {}) },
       digest: { jobOverdueMin: 30, jobOverdueFactor: 2, idleWakeMin: 2, idleMin: 15, toolMin: 15, wakeOn: "actionable", wakeEvents: [...DEFAULT_DIGEST_WAKE_EVENTS], verdictDirs: ["jobs", "results", "submit"], ...(raw.supervise?.digest ?? {}) },
     },

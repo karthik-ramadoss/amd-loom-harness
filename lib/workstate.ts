@@ -95,12 +95,12 @@ export const CLAIM_HOURS = 4;
 /** Under LOOM_DISTRO_TEST never the user's. */
 export const workDir = (env: NodeJS.ProcessEnv = process.env, home = os.homedir()) => env.LOOM_WORK_DIR || (env.LOOM_DISTRO_TEST ? path.join(os.tmpdir(), `loom-work-${process.pid}`) : path.join(env.XDG_CACHE_HOME || path.join(home, ".cache"), "loom-harness", "work"));
 
-/** The state folders of the project's other lanes: those beside this one. */
+/** The state folders of the project's other lanes: those beside this one. What lies in the system's temp folder is no project. */
 export function lanesBeside(workspace: string, stateDir: string): string[] {
   const own = path.resolve(workspace);
   const parent = path.dirname(own);
   const rel = path.relative(own, path.resolve(own, stateDir));
-  if (rel.startsWith("..")) return [];
+  if (rel.startsWith("..") || parent === path.resolve(os.tmpdir())) return [];
   let names: string[] = [];
   try {
     names = fs.readdirSync(parent);

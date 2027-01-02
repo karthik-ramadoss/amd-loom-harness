@@ -8,6 +8,7 @@
  *   opportunities                   what discovery rounds and the lane proposed (lib/routing/campaign.ts)
  *   hot spots and levers            the opportunity map (lib/opportunity.ts): a part with room and no idea yet
  *   measurements                    what the map lacks to rank by, and what was measured on something that has changed
+ *   independent looks               when one is due (lib/independent.ts)
  *   discrepancies                   a model and a measurement that disagree
  *   bound, combination, ceilings    no proof of how far it goes; small changes together; what every ceiling takes as fixed
  *
@@ -19,6 +20,7 @@ import type { LoomConfig } from "./config.ts";
 import { sdkVersion } from "./conditions.ts";
 import { rankCandidates } from "./creativity.ts";
 import { type Calibrated, calibratedText, calibrator } from "./forecastworth.ts";
+import { lookHow, lookText, nextLook } from "./independent.ts";
 import { type LeverFamily, kernelStem, leverFamily, leverRows, sameFamily } from "./levernotes.ts";
 import type { Ledger, LedgerEntry } from "./ledger.ts";
 import { type Opportunity, boundText, mapGaps, opportunityMap } from "./opportunity.ts";
@@ -27,12 +29,13 @@ import { basisText, isProven } from "./routing/bounds.ts";
 import { WHICH_IS_WRONG, bestMeasured, boundsOf, contradictions, openOpportunities, readCampaign } from "./routing/campaign.ts";
 import { answers, findings } from "./routing/findings.ts";
 import { ledgerEvidence } from "./routing/signals.ts";
+import { type Door, doorText, doorsBeside, likeIt } from "./nextdoor.ts";
 import { mdeFor, stackSummary } from "./stack.ts";
 import { readState } from "./state.ts";
 import { RUNG_COST, type Technique, readTechniques, retestable } from "./techniques.ts";
 import { type Claim, type DispositionRow, claims, readDispositions, settled, workDir } from "./workstate.ts";
 
-export type WorkKind = "answer" | "finding" | "objection" | "idea" | "lead" | "rework" | "technique" | "opportunity" | "hotspot" | "measure" | "discrepancy" | "bound" | "stack" | "round" | "rethink";
+export type WorkKind = "answer" | "finding" | "objection" | "idea" | "lead" | "rework" | "technique" | "opportunity" | "hotspot" | "measure" | "discrepancy" | "bound" | "stack" | "round" | "reopen" | "rethink";
 
 export interface Work {
   /** kind:name; what loom-pi work and a claim call it. */
@@ -58,6 +61,8 @@ export interface Work {
   held?: string;
   /** Trials that went the same way before, here or in a lane beside this one (lib/closeddoors.ts). */
   prior?: string[];
+  /** What lanes beside this one got from the same idea (lib/nextdoor.ts): told, never a reason to hold it. */
+  beside?: string[];
   /** What was said it gives, and what it is counted as (lib/forecastworth.ts). */
   forecast?: Calibrated & { most?: number };
 }
@@ -73,6 +78,8 @@ export const PRIORS = {
   technique: { p: 0.2 },
   /** A proposal of a discovery round. That several models reached it is no evidence. */
   opportunity: { p: 0.15, hours: 2 },
+  /** Rejected here, kept since in a lane beside this one: something differs, and the other result is measured. */
+  reopen: { p: 0.3, hours: 2 },
   stack: { p: 0.8, hours: 1 },
   /** Paid for already: reading an answer, settling what was objected, the first step of what was admitted, a review. */
   answer: { info: 3, hours: 0.1 },
@@ -83,6 +90,8 @@ export const PRIORS = {
   profile: { info: 3, hours: 0.25 },
   /** What ranks the work is wrong somewhere. */
   beaten: { info: 2, hours: 0.5 },
+  /** An independent look that is due, and up to twice that when it is overdue. */
+  look: { info: 3, hours: 1 },
   /** Cheap measurements, worth a share of the bound they would settle. */
   exposure: { share: 0.1, hours: 0.25 },
   ceiling: { share: 0.05, hours: 0.5 },
@@ -197,6 +206,9 @@ export function workList(cfg: LoomConfig, ledger: Ledger, o: WorkOpts = {}): Wor
   }
   if (!map.some((x) => x.lever === "kernel" && !x.unknown) && rows.some((r) => r.kind === "lever" || r.kind === "note" || r.kind === "variant")) add({ id: "measure:profile", kind: "measure", title: "where the time of a step goes", ...PRIORS.profile, refs: [], because: "nothing ranks the kernels without it", how: `There is ${mapGaps(map)[0]}. Measure nothing new if a recording of what runs now exists.` });
 
+  const look = nextLook(cfg, rows, decided, now, map.some((x) => !x.unknown) ? Math.max(...levers.map((x) => x.boundPct), 0) : undefined);
+  if (look?.due) add({ id: `round:look-${look.n}`, kind: "round", title: "an independent look", info: PRIORS.look.info * Math.min(2, look.over), hours: PRIORS.look.hours, refs: [], because: lookText(look), how: lookHow(look, !!(cfg.routing as { preset?: string }).preset) });
+
   // The newest two disagreements between a model of the hardware and a measurement that nobody has taken up.
   for (const e of ledgerEvidence(rows).filter((x) => x.kind === "discrepancy" && isDiscrepancy(x, 2) && !rows.some((r) => r.ts > x.ts && JSON.stringify(r.text ?? r.reason ?? "").includes(x.refs![0].slice(7)))).slice(-2)) {
     add({ id: `discrepancy:${e.refs![0].slice(7)}`, kind: "discrepancy", title: e.text!.slice(0, 120), info: 1.5, hours: 1, refs: e.refs, how: `A prediction from a model of the hardware and its measurement disagree: ${e.text}. Find out which is wrong (the measurement, the model, or the change did not do what it should): the same model stands behind other forecasts. Name ${e.refs![0].slice(7)} in the note that says it.` });
@@ -215,11 +227,28 @@ export function workList(cfg: LoomConfig, ledger: Ledger, o: WorkOpts = {}): Wor
 
   if (map.length && champion) add({ id: "rethink", kind: "rethink", title: "what the ceilings take as fixed", info: 0.01, hours: 1, refs: [], how: `By now every open lever of ${champion} has been looked at. That is no end: ask what keeps ${champion} from being faster, and what shows that it has to be so. Take the largest cost that is left and question what its ceiling takes as fixed: is all of that work needed, can its traffic or an intermediate result go, can a dependency be relaxed, can it overlap or move to another device, does another algorithm or order have another bound, is the ceiling itself right? Record each answer that opens something as an idea (loom_note kind idea, with its target and expected gain), and each that closes something with its evidence and the assumption it rests on.` });
 
+  const doors = doorsBeside(cfg);
+  const mine = leverRows(ledger);
+  for (const r of doors.length ? mine.filter((x) => x.outcome === "rejected") : []) {
+    const kept = likeIt(doors, r.lever!).find((d) => d.outcome === "kept" && d.ts > r.ts);
+    if (kept) add({ id: `reopen:${r.id}`, kind: "reopen", title: `${r.lever!.slice(0, 80)}: rejected here, kept in ${kept.lane}`, ...(kept.gainPct !== undefined ? { gain: kept.gainPct, p: PRIORS.reopen.p } : { info: 0.5 }), hours: PRIORS.reopen.hours, refs: [r.id, `${kept.lane}:${kept.lever}`], how: `You rejected "${r.lever}" (${(r.reason ?? "no reason on record").slice(0, 200)}), and since then ${doorText(kept, sdk)}. Find out what differs (the build, the part's shape, the workload, what else was in it) before you build anything. If it may hold here now, test it; if not, say why: loom-pi work say reopen:${r.id} rejected --ref EVIDENCE WHY.` });
+  }
+  for (const w of doors.length ? out : []) {
+    if (!SHARED_KINDS.has(w.kind)) continue;
+    const like = likeIt(doors, w.title, w.part).slice(0, 2);
+    if (!like.length) continue;
+    w.beside = like.map((d: Door) => doorText(d, sdk));
+    w.how += ` The like of it was measured beside this lane: ${w.beside.join("; ")}. That was there, not here: read what decided it before you build this.`;
+  }
+
   enabling(out);
   const held = claims(cfg.workspace, now, o.dir ?? workDir());
   for (const w of out) w.held ??= settled(decided.get(w.id), { ts, sdk }) ?? (o.independent ? undefined : takenBy(w, held, cfg.workspace));
   return out.sort((a, b) => Number(!!a.held) - Number(!!b.held) || b.score - a.score);
 }
+
+/** What another lane may have tried already. */
+const SHARED_KINDS = new Set<WorkKind>(["idea", "lead", "technique", "opportunity"]);
 
 const topicOf = (x: Opportunity): string => `${x.metric}:${(x.lever === "kernel" ? kernelStem(x.target) : undefined) ?? x.target.toLowerCase()}`;
 
@@ -261,7 +290,7 @@ export function formatWork(list: Work[], o: { max?: number; all?: boolean; decid
   const held = list.filter((w) => w.held);
   if (!list.length) return "nothing on record to work on: no idea, no proposal, no finding and no profile";
   return [
-    ...open.slice(0, o.all ? undefined : (o.max ?? 12)).map((w) => `${w.score.toFixed(2).padStart(6)}  ${w.id}  ${w.title.slice(0, 90)}\n        ${w.why}${w.prior ? `; tried before: ${w.prior.join(", ")}` : ""}`),
+    ...open.slice(0, o.all ? undefined : (o.max ?? 12)).map((w) => `${w.score.toFixed(2).padStart(6)}  ${w.id}  ${w.title.slice(0, 90)}\n        ${w.why}${w.prior ? `; tried before: ${w.prior.join(", ")}` : ""}${w.beside ? `; beside this lane: ${w.beside.map((b) => b.slice(0, 120)).join("; ")}` : ""}`),
     ...(!o.all && open.length > (o.max ?? 12) ? [`        ${open.length - (o.max ?? 12)} more (--all)`] : []),
     ...(held.length ? [`not offered now: ${held.length}`, ...(o.all ? held.map((w) => `        ${w.id}  ${w.title.slice(0, 70)}: ${w.held}`) : [])] : []),
   ].join("\n");

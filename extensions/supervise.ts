@@ -47,7 +47,7 @@ import { type TrialExpectations, type TrialRun, trialExpectations, trialStalls }
 import { KEEP_FED, TRANSIENT_ORIENT, TRANSIENT_RESUME, TRANSIENT_RETRY, backingOffUntil, backoffMs, readTransient, transientWindowMs, requestHarnessSummary, writeTransient, type Running, decideEnd, overdue, reloadDue, reloadPending, takeReload, takeResume } from "../lib/supervise.ts";
 import { activeItem, finishItem, formatQueue, itemText, items, nextOpen, queueVersion, startItem } from "../lib/workqueue.ts";
 import { type StuckCall, detectLoop, stuckCall } from "../lib/stuck.ts";
-import { doneLine, modeOf, nextGoal, openText, pullKey, takeBacklog } from "../lib/neverpark.ts";
+import { doneLine, lookDue, modeOf, nextGoal, openText, pullKey, takeBacklog } from "../lib/neverpark.ts";
 import { workList } from "../lib/work.ts";
 import { formatArtifact, landed, parseArtifact, places } from "../lib/lanewait.ts";
 
@@ -55,6 +55,8 @@ const text = (t: string, details: unknown = {}) => ({ content: [{ type: "text" a
 const PROGRESS_TOOLS = new Set(["edit", "write", "apply_patch", "clone_block", "replace_range", "loom_try", "loom_submit", "loom_note", "loom_revert", "loom_finish"]);
 /** How often a lane that has nothing left looks whether there is something new. */
 const LOOK_AGAIN_MS = 60_000;
+/** How often a lane at work is checked for an independent look that is due (lib/independent.ts): it moves by the hour. */
+const LOOK_DUE_MS = 10 * 60_000;
 /** Work that changes no file here: a lane that does it has not stood still, though the stuck detector may still see a loop. */
 const WORK_TOOLS = new Set([...PROGRESS_TOOLS, "loom_profile", "loom_implement", "loom_handoff", "loom_round", "job_start"]);
 
@@ -69,6 +71,8 @@ interface Memo {
   rankTried?: string[];
   /** Never park (lib/neverpark.ts): hot spots and re-measures already pulled. */
   parkPulled?: string[];
+  /** The independent look the lane was told of while it was at work. */
+  lookTold?: string;
   /** The queue version at which the lane said its "Done when" was met: the checkpoint is raised once per version. */
   doneVersion?: number;
 }
@@ -120,6 +124,7 @@ export default function (piBase: ExtensionAPI) {
   let idleQueue: string | undefined;
   let idleKnown: string[] = [];
   let lookedAt = 0;
+  let lookDueAt = 0;
   /** Lead ids seen so far: a new card that takes the top of the ranking is announced once. */
   let knownLeads = new Set<string>();
   /** A blocking dialog in the pane (an extension's confirm or select): nobody away can answer it. */
@@ -439,6 +444,16 @@ export default function (piBase: ExtensionAPI) {
     if (dialog && !dialog.reported && now - dialog.since >= cfg.supervise.dialogAfterS * 1000) {
       dialog.reported = true;
       emitEvent(cfg, "question", `the session is waiting on a ${dialog.kind} dialog in its pane${dialog.title ? `: "${dialog.title}"` : ""}; only someone at the pane can answer it`);
+    }
+
+    // A lane that always has work never runs idle, so the list never gets to offer it a look at the whole.
+    if (Date.now() - lookDueAt >= LOOK_DUE_MS && !holdsWork(cfg.stateDir)) {
+      lookDueAt = Date.now();
+      const look = lookDue(cfg, ledger, { told: memo().lookTold, pulled: memo().parkPulled ?? [] });
+      if (look) {
+        setMemo({ lookTold: look.id });
+        post(cfg.stateDir, `${look.message}\nFinish what you are measuring first.`, { from: "the harness" });
+      }
     }
 
     // A new lead that is now the best open candidate, or a high-value one, is announced (even in pull mode).

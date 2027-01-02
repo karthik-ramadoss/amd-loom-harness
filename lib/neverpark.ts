@@ -125,6 +125,17 @@ export function openText(cfg: LoomConfig, ledger: Ledger, max = 4): string {
 }
 
 /**
+ * An independent look that is due, for a lane that always has work and so never asks for a goal (`told`: the one it was
+ * told of). Once per look, and not one it was given as a goal already.
+ */
+export function lookDue(cfg: LoomConfig, ledger: Ledger, o: { told?: string; pulled: string[]; now?: Date; dir?: string }): { id: string; message: string } | undefined {
+  if (!cfg.supervise.neverPark.enabled || !modeOf(cfg).registry) return undefined;
+  const w = workList(cfg, ledger, { now: o.now, dir: o.dir }).find((x) => x.kind === "round" && !x.held);
+  if (!w || w.id === o.told || o.pulled.includes(pullKey(w.id, readState(cfg.stateDir).champion?.label))) return undefined;
+  return { id: w.id, message: w.how };
+}
+
+/**
  * The next goal for a lane with nothing to do (a, b, c above; undefined: raise idle). `pulled`: keys already pulled. The
  * item is claimed for this lane, so that one beside it is offered something else.
  */

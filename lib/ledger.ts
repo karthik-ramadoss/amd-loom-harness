@@ -35,9 +35,16 @@ export interface Conditions {
   [k: string]: unknown;
 }
 
+/** The harness code of this process, once it says so (lib/version.ts recordLoaded): every record it writes carries it. */
+let harness: string | undefined;
+export const stampHarness = (version: string | undefined): void => void (harness = version);
+export const harnessStamp = (): { harness?: string } => (harness ? { harness } : {});
+
 export interface LedgerEntry {
   id: string;
   ts: string;
+  /** The harness version that wrote it, so that a change of the harness can be told apart afterwards. */
+  harness?: string;
   kind: Kind;
   label?: string;
   env?: Record<string, string>;
@@ -171,7 +178,7 @@ export class Ledger {
   append(entry: NewEntry): LedgerEntry {
     const ts = entry.ts ?? this.now().toISOString();
     const id = entry.id ?? `e${Date.parse(ts).toString(36)}${Math.random().toString(36).slice(2, 5)}`;
-    const full: LedgerEntry = { ...entry, id, ts };
+    const full: LedgerEntry = { ...harnessStamp(), ...entry, id, ts };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     fs.appendFileSync(this.file, JSON.stringify(full) + "\n");
     return full;

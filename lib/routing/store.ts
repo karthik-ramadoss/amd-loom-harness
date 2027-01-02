@@ -6,7 +6,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Ledger } from "../ledger.ts";
+import { Ledger, harnessStamp } from "../ledger.ts";
 import { withLock } from "../state.ts";
 import { type ControllerCfg, type Evidence, type Scope, type StepResult, type Transition, newScope, scopeKey, step } from "./adaptive.ts";
 import type { PastRun, Tokens } from "./economics.ts";
@@ -72,7 +72,7 @@ const append = (file: string, row: unknown) => {
 };
 
 export const readDecisionRows = (stateDir: string): StoreRow[] => read(path.join(storeDir(stateDir), "decisions.jsonl"));
-export const appendRow = (stateDir: string, row: StoreRow): void => append(path.join(storeDir(stateDir), "decisions.jsonl"), row);
+export const appendRow = (stateDir: string, row: StoreRow): void => append(path.join(storeDir(stateDir), "decisions.jsonl"), { ...harnessStamp(), ...row });
 
 /** The override a run has: its own, or the one of the run that started it. */
 export function overrideFor(rows: StoreRow[], id: string | undefined): Override | undefined {

@@ -28,8 +28,6 @@ export interface HarnessState {
   measuring?: { trial: string; stage: string; since: string; detail?: string; at?: string };
   /** Standing rules added by this time are in the system prompt; later ones went out as messages (lib/prompt.ts). */
   rulesFoldedAt?: string;
-  /** What the agent's conversation was last told the project is to be made fast for (lib/campaignfile.ts intentBrief). */
-  intentTold?: string;
   /** Every holder of the measuring hold (a trial, a calibration, a profile), by its own id: each clears only its own. */
   measuringAll?: Record<string, { trial: string; stage: string; since: string; detail?: string; at?: string }>;
   /** The harness code each long-lived process loaded, by role (lib/version.ts): session, runner, runner-<box>. */

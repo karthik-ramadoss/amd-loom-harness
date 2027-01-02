@@ -159,10 +159,12 @@ export function measurable(p: Profile, cfg: Pick<LoomConfig, "intent" | "command
       const there = kind === "perf" ? !!cfg.commands.perf : kind === "focus" ? !!cfg.commands.perfFocus?.[name] : kind === "guard" && !!g;
       if (!there) return { ...x, missing: `intent.measure.${x.id} says ${m.by}, which this project does not have` };
       if (g?.metrics?.length && !g.metrics.includes(m.metric)) return { ...x, missing: `guard ${name} does not report ${m.metric} (${g.metrics.join(", ")})` };
-      const asked = (["streams", "cache", "sampling", "drafted"] as const).filter((k) => w[k] !== undefined && !(k === "streams" && w[k] === 1 && m[k] === undefined));
-      const other = asked.find((k) => m[k] !== undefined && m[k] !== w[k]);
-      if (other) return { ...x, missing: `intent.measure.${x.id} is taken with ${other} ${m[other]}, the workload asks for ${w[other]}` };
-      const unsaid = asked.filter((k) => m[k] === undefined).map((k) => `${k} ${w[k]}`);
+      const want = { ...w, streams: w.streams ?? 1 };
+      const has = { ...m, streams: m.streams ?? (want.streams === 1 ? 1 : undefined) };
+      const asked = (["streams", "cache", "sampling", "drafted"] as const).filter((k) => want[k] !== undefined);
+      const other = asked.find((k) => has[k] !== undefined && has[k] !== want[k]);
+      if (other) return { ...x, missing: `intent.measure.${x.id} is taken with ${other} ${has[other]}, the workload asks for ${want[other]}` };
+      const unsaid = asked.filter((k) => has[k] === undefined).map((k) => `${k} ${want[k]}`);
       return { ...x, measure: m, ...(unsaid.length ? { unsaid } : {}) };
     }),
   );

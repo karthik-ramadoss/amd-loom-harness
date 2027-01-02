@@ -12,6 +12,7 @@ import * as path from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { HARNESS_ROOT, type LoomConfig } from "./config.ts";
+import { CHANGED } from "./inbox.ts";
 import { type Phase, type Profile, ProfileSchema, loadProfile, maxLossPct, profileErrors } from "./intent.ts";
 import type { LoadOpts } from "./routing/load.ts";
 
@@ -84,12 +85,19 @@ export function readLines(file: string): { lines: CampaignLine[]; unreadable: nu
 
 export const defaultLoad = (): LoadOpts => ({ root: HARNESS_ROOT });
 
-/** What the user wants now, or undefined when nobody chose a profile for this project. */
+/**
+ * What the user wants at `now`, by the lines written until then; undefined when nobody chose a profile for this project.
+ * Throws when that cannot be said: a profile that is not there, or nothing but lines that cannot be read.
+ */
 export function intentOf(cfg: Cfg, now: Date, load: LoadOpts = defaultLoad()): Intent | undefined {
-  const { lines, unreadable } = readLines(campaignFile(cfg));
+  const { lines: all, unreadable } = readLines(campaignFile(cfg));
+  const lines = all.filter((l) => l.ts <= now.toISOString());
   const at = lines.findLastIndex((l) => l.type === "profile");
   const chosen = at >= 0 ? (lines[at] as Extract<CampaignLine, { type: "profile" }>) : undefined;
-  if (!chosen && !cfg.intent.profile) return undefined;
+  if (!chosen && !cfg.intent.profile) {
+    if (unreadable) throw new Error(`${unreadable} line(s) of ${campaignFile(cfg)}, and no other one chooses a profile`);
+    return undefined;
+  }
   const profile = chosen?.profile ?? loadProfile(cfg.intent.profile!, load);
   // A new profile starts over: the phase and the focus were the old one's.
   const since = lines.slice(at + 1);
@@ -174,10 +182,14 @@ export function intentConstraint(cfg: Cfg, now: Date, load: LoadOpts = defaultLo
   }
 }
 
-/** The lines as one text; why there are none when the profile cannot be read; undefined without a profile. */
-export function intentBrief(cfg: Cfg, now: Date, load: LoadOpts = defaultLoad()): string | undefined {
+/**
+ * The lines as one text; why there are none when they cannot be read; undefined without a profile. `at`: as it was then.
+ * An agent's prompt has it as of its session's start or last compaction, as the standing rules are (extensions/
+ * supervise.ts): a change in between comes as a message, and costs no cache.
+ */
+export function intentBrief(cfg: Cfg, at: string | Date = new Date(), load: LoadOpts = defaultLoad()): string | undefined {
   try {
-    const i = intentOf(cfg, now, load);
+    const i = intentOf(cfg, new Date(at), load);
     return i && intentLines(i).join("\n");
   } catch (e) {
     return `What this project is to be made fast for cannot be read: ${(e as Error).message.split("\n")[0].slice(0, 300)}. Tell the user.`;
@@ -196,6 +208,8 @@ export interface CampaignIo {
   person: boolean;
   sender: string;
   out: (s: string) => void;
+  /** Tells the running lanes of this campaign (lib/inbox.ts post). */
+  tell?: (text: string) => void;
 }
 
 type Opts = Record<string, string[] | true | undefined> & { _: string[] };
@@ -221,9 +235,23 @@ export function campaignCmd(o: Opts, io: CampaignIo): number {
       if (!end) throw new Error("--for takes a time such as 90m, 3h or 2d, at most 30 days; for good it is a profile: loom-pi campaign set NAME");
       steer(io.cfg, { ...said, type: "focus", workloads: list("--focus"), ...(list("--protect").length ? { protect: list("--protect") } : {}), until: end }, load);
     } else throw new Error(USAGE);
+    io.tell?.(`${CHANGED} ${intentBrief(io.cfg, now, load)}`);
   }
   const i = intentOf(io.cfg, now, load);
   if (o["--json"]) io.out(JSON.stringify(i ?? null, null, 2));
   else io.out(i ? `${intentLines(i).join("\n")}\n\nOrder now: ${i.order.join(", ")}\nFile: ${campaignFile(io.cfg)}` : "This project has no profile. loom-pi profiles lists them, loom-pi campaign set NAME chooses one.");
   return 0;
+}
+
+/** The state folders of the lanes that share a campaign file: this one, and of `dirs` those that name the same file. */
+export function lanesOf(cfg: LoomConfig, dirs: string[], load: (dir: string) => LoomConfig): string[] {
+  const other = dirs.flatMap((d) => {
+    try {
+      const c = load(d);
+      return campaignFile(c) === campaignFile(cfg) ? [c.stateDir] : [];
+    } catch {
+      return []; // a lane whose folder is gone
+    }
+  });
+  return [...new Set([cfg.stateDir, ...other])];
 }

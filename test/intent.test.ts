@@ -75,6 +75,7 @@ test("a project's numbers: each length by itself; what has no number, or whose c
       intent: {
         measure: {
           "read_short@4096": { by: "perf", metric: "pf4k_tps" },
+          "read_short@32768": { by: "perf", metric: "pf32k_tps", streams: 4 },
           read_long: { by: "guard:long", metric: "pf128k_tps" },
           "read_long@131072": { by: "guard:long", metric: "pf128k_tps" },
           "write_long@131072": { by: "guard:long", metric: "dec128k_tps" },
@@ -100,6 +101,7 @@ test("a project's numbers: each length by itself; what has no number, or whose c
   // A number that is taken another way is another workload's; what the project leaves open is said.
   assert.match(at["first_word@4096"].missing!, /is taken with cache warm, the workload asks for cold/);
   assert.deepEqual(at["read_short@4096"].unsaid, ["cache cold"]);
+  assert.match(at["read_short@32768"].missing!, /is taken with streams 4, the workload asks for 1/);
   assert.match(at["next_turn@32768"].missing!, /needs by and metric/);
 });
 

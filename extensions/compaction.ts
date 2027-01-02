@@ -28,7 +28,6 @@ import { Ledger } from "../lib/ledger.ts";
 import { inFlight } from "../lib/queue.ts";
 import { emitEvent } from "../lib/events.ts";
 import { holdsWork } from "../lib/pause.ts";
-import { intentBrief } from "../lib/campaignfile.ts";
 import { directions, formatMessage, standingRules } from "../lib/inbox.ts";
 import { formatQueue, items } from "../lib/workqueue.ts";
 import { closedDoorsForQueueItem } from "../lib/closeddoors.ts";
@@ -377,7 +376,6 @@ export default function (piBase: ExtensionAPI) {
     const summary = buildSummary({
       userMessages: directives(event.branchEntries ?? [], cfg.stateDir),
       // Standing rules (rules.jsonl) and AGENTS.loom.md are already injected in the system prompt; do not repeat them here.
-      intent: intentBrief(cfg, new Date()),
       queue: formatQueue(items(cfg.stateDir), { detail: true, all: false }),
       ledger,
       champion: state.champion ? { label: state.champion.label, metrics: state.champion.metrics, env: state.champion.env } : undefined,
@@ -423,7 +421,6 @@ export default function (piBase: ExtensionAPI) {
     const state = readState(cfg.stateDir);
     const pack = buildSummary({
       userMessages: [],
-      intent: intentBrief(cfg, new Date()),
       queue: formatQueue(items(cfg.stateDir), { detail: true, all: false }),
       ledger,
       champion: state.champion ? { label: state.champion.label, metrics: state.champion.metrics, env: state.champion.env } : undefined,

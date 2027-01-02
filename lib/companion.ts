@@ -240,7 +240,8 @@ export async function prepareRun(run: Runner, cfg: LoomConfig, c: Companion, inp
   const w = o.on ?? cfg;
   const ledger = new Ledger(w.ledgerPath);
   // What the project is to be made fast for goes along with any work; a review judges evidence, not wishes.
-  const wanted = o.ask?.review || c.name === "reviewer" ? undefined : intentConstraint(w, new Date());
+  // It is the asking lane's, also for work on one of its tracks.
+  const wanted = o.ask?.review || c.name === "reviewer" ? undefined : intentConstraint(cfg, new Date());
   const first = await prepare(run, w, ledger, routedCompanion(cfg, c, o.overrides, io, o.ask?.role), input, undefined, wanted);
   // An escalation is asked anew: an answer of the model below it is what it escalates from.
   if ((first.cached !== undefined && !o.ask?.escalate && !o.ask?.leverage) || !routable(c, o.overrides ?? {})) return first;

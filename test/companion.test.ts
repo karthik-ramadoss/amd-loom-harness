@@ -124,6 +124,11 @@ test("what the project is to be made fast for goes along with any work once, and
   // The implementer has no state packet and hears of it all the same: it must know what may not get slower.
   assert.deepEqual([await times("designer"), await times("implementer")], [1, 1]);
   assert.deepEqual([await times("reviewer"), await times("designer", { role: "scientific-review", review: {} })], [0, 0]);
+  // Work on a track is the asking lane's, and so are its wishes.
+  const track = world().cfg;
+  track.intent = { profile: "coding" };
+  const there = (await prepareRun(defaultRunner, cfg, all.implementer, { name: "implementer", question: "q?" }, { on: track })).brief;
+  assert.match(there, /First until .*: read_long/);
   const review = (await prepareRun(defaultRunner, cfg, all.reviewer, { name: "reviewer", question: "q?" })).brief;
   assert.ok(!review.includes("whatever it takes") && !review.includes("read_long"));
 });

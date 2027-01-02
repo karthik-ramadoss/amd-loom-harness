@@ -74,9 +74,9 @@ loom-pi campaign resume-profile                         end that sooner
   Without a choice on file, `intent.profile` counts. Neighbouring folders are never guessed to be the same project.
 - **Who:** only the user, at a terminal. An overseer that passes it on adds `--say "the user's words"`, which are kept and shown with it. A lane reads it and cannot change it.
 - **Expiry** needs no process: the file is read when it is needed, and what has ended does not count. A phase never changes by itself.
-- **Agents** get it in at most twelve lines: with the first turn of a conversation (after a `/clear` too), in every compaction summary (hosted lanes: with the state they get then), and again when it
-  changed. Whoever works for an agent, implementer and handed-over work included, gets what comes first and what is protected. A review gets nothing of it: it judges evidence.
-- It waits for the next turn, or joins a run that is under way. It wakes nobody, and it is no part of the system prompt, so a change costs no cache.
+- **Agents** have it in their prompt, in at most twelve lines, as it was at the session's start or last compaction. This is the way of the standing rules: a change in between costs no cache. It comes as a
+  message (`loom-pi tell` does the same) to every registered lane that shares the file. What ends by itself is not announced: the lines say until when it counts.
+- Whoever works for an agent, implementer and handed-over work included, gets what comes first and what is protected, as the asking lane has it. A review gets nothing of it: it judges evidence.
 - A line that is not complete is counted and said, never half used, since a wish may be lost in it.
 - The newest focus counts alone: a short one over a longer one ends both.
 - A focus can protect what the profile lets go, and never lets go what the profile protects. Where the profile names a percentage and the focus protects, the tighter of the two counts. No line has a field for money, models, permissions or checks.

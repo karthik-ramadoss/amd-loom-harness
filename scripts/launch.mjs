@@ -1695,10 +1695,14 @@ export async function main(argv) {
   }
   if (opts.cmd === "campaign") {
     const { loadConfig } = await import("../lib/config.ts");
-    const { campaignCmd } = await import("../lib/campaignfile.ts");
-    const { atTerminal, senderOf } = await import("../lib/inbox.ts");
+    const { campaignCmd, lanesOf } = await import("../lib/campaignfile.ts");
+    const { atTerminal, post, senderOf } = await import("../lib/inbox.ts");
+    const { readRegistry, registryFile } = await import("../lib/agents.ts");
     const o = options(opts.rest, ["--focus", "--protect", "--for", "--say"], ["--json"]);
-    process.exitCode = campaignCmd(o, { cfg: loadConfig(findWorkspace(cwd)), env: process.env, now: () => new Date(), person: atTerminal(), sender: senderOf(atTerminal()), out: (s) => console.log(s) });
+    const cfg = loadConfig(findWorkspace(cwd));
+    const sender = senderOf(atTerminal());
+    const tell = (text) => lanesOf(cfg, readRegistry(registryFile()).map((e) => e.dir), (d) => loadConfig(findWorkspace(d))).forEach((stateDir) => post(stateDir, text, { when: "wake", from: sender }));
+    process.exitCode = campaignCmd(o, { cfg, env: process.env, now: () => new Date(), person: atTerminal(), sender, out: (s) => console.log(s), tell });
     return;
   }
   if (opts.cmd === "profiles") {

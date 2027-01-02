@@ -687,55 +687,29 @@ test("standing rules are their own prompt section in every run, a restarted sess
   assert.deepEqual(b.systemPromptOptions, a.systemPromptOptions, "the same sections every run: pi patches nothing, the prompt cache holds");
 });
 
-test("what the project is to be made fast for: with the first turn, after a compaction and when it changed; it wakes nobody", async () => {
-  mock.timers.enable({ apis: ["setInterval"] });
-  try {
-    const h = harness({ intent: { profile: "prefill" } });
-    const told = () => h.sent.filter((s) => s.type === "loom-intent").map((s) => [s.as, s.content.split(":")[0]]);
-    await h.fire("session_start", { reason: "startup" });
-    assert.deepEqual(told(), [["nextTurn", "What this project is to be made fast for"]]);
-    await tick();
-    assert.equal(told().length, 1, "said once");
-    steer(h.cfg, { ts: new Date().toISOString(), by: "user", type: "focus", workloads: ["four_chats"], until: new Date(Date.now() + 3_600_000).toISOString() });
-    await tick();
-    assert.deepEqual(told()[1], ["nextTurn", "What matters has changed. What this project is to be made fast for"], "idle: with its next turn");
-    await h.fire("agent_start");
-    steer(h.cfg, { ts: new Date().toISOString(), by: "user", type: "resume" });
-    await tick();
-    assert.equal(told()[2][0], "steer", "in the middle of a run: now");
-    await h.fire("session_compact", {});
-    await tick();
-    assert.equal(told().length, 3, "a compaction's summary carries it itself");
-    await h.fire("session_start", { reason: "reload" });
-    await tick();
-    assert.equal(told().length, 3, "a reload keeps the conversation, which has it");
-    // Changed while the harness was away: what the agent was last told decides, not what the file says now.
-    steer(h.cfg, { ts: new Date().toISOString(), by: "user", type: "phase", phase: "long" });
-    await h.fire("session_start", { reason: "reload" });
-    assert.equal(told().length, 4);
-    await h.fire("session_start", { reason: "reload" });
-    assert.equal(told().length, 5, "it waited for a turn that never came: said again");
-    await h.fire("agent_start");
-    await h.fire("session_start", { reason: "reload" });
-    assert.equal(told().length, 5);
-    // After the run's end nothing is steered in, which would start another request.
-    await h.fire("agent_start");
-    await h.fire("agent_end", { messages: [] });
-    steer(h.cfg, { ts: new Date().toISOString(), by: "user", type: "phase", phase: "rest" });
-    await tick();
-    assert.equal(told()[5][0], "nextTurn");
-    const print = harness({ intent: { profile: "prefill" } });
-    print.ctx.mode = "print";
-    await print.fire("session_start", { reason: "startup" });
-    await tick();
-    assert.equal(print.sent.length, 0, "a one-shot session has its own brief");
-    const none = harness();
-    await none.fire("session_start", { reason: "startup" });
-    await tick();
-    assert.equal(none.sent.length, 0, "no profile: nothing is said");
-  } finally {
-    mock.timers.reset();
-  }
+test("what the project is to be made fast for is in the prompt as of the session's start or last compaction; a change costs no cache", async () => {
+  const h = harness({ intent: { profile: "prefill" } });
+  const section = async () => {
+    const o = { systemPromptOptions: { selectedTools: [], toolGuidelines: {}, promptGuidelines: [], sections: {} as Record<string, string> } };
+    await h.fire("before_agent_start", o);
+    return o.systemPromptOptions.sections.intent;
+  };
+  const in_ = (ms: number) => new Date(Date.now() + ms);
+  await h.fire("session_start", { reason: "startup" });
+  const first = await section();
+  assert.match(first, /^What this project is to be made fast for: prefill v1/);
+  steer(h.cfg, { ts: in_(1000).toISOString(), by: "user", type: "focus", workloads: ["four_chats"], until: in_(3_600_000).toISOString() });
+  assert.equal(await section(), first, "not yet: it went out as a message (loom-pi campaign)");
+  await h.fire("session_start", { reason: "reload" });
+  assert.equal(await section(), first, "a reload keeps the conversation and its cache");
+  emitEvent(h.cfg, "compacted", "compacted with the harness summary", undefined, () => in_(2000));
+  assert.match(await section(), /\nFirst until .*: four_chats\./);
+  assert.equal(h.sent.length, 0, "nothing is sent by the session itself");
+  const none = harness();
+  await none.fire("session_start", { reason: "startup" });
+  const o = { systemPromptOptions: { selectedTools: [], toolGuidelines: {}, promptGuidelines: [], sections: {} as Record<string, string> } };
+  await none.fire("before_agent_start", o);
+  assert.equal(o.systemPromptOptions.sections.intent, undefined, "no profile: no section");
 });
 
 test("a rule added mid-conversation reaches the prompt only at the next compaction (it went out as a message); a reload does not fold it, a new session does", async () => {

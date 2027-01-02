@@ -88,6 +88,7 @@ test("what was sent with loom-pi tell survives a compaction, in order with what 
   tell(10, "4K context first now", "proj-overseer");
   tell(11, "a lead is waiting", "the harness", {});
   tell(12, "[fact] box-a is free");
+  tell(12, "What matters has changed. What this project is to be made fast for: x");
   tell(13, "New standing rule (it stays in force): no lossy formats");
   tell(20, `long ${"x".repeat(3000)}`);
   post(dir, "not delivered yet", { tell: true }, () => at(21));
@@ -107,6 +108,12 @@ test("what was sent with loom-pi tell survives a compaction, in order with what 
   branchEntries[1] = typed(1, brief);
   assert.ok((await summary()).includes("and never touch the sampler"));
   branchEntries[1] = typed(1, "32K context first");
+  // A summary that is too long loses the oldest first, never the newest direction.
+  const old = branchEntries.splice(1, 2, typed(1, "a".repeat(6000)), typed(2, "b".repeat(6000)), typed(3, "c".repeat(6000)));
+  for (let i = 0; i < 8; i++) tell(20 + i, `note ${i} ${"z".repeat(900)}`);
+  const full = await summary();
+  assert.ok(full.includes("note 7 ") && full.includes("note 0 ") && !full.includes("aaaa"));
+  branchEntries.splice(1, 3, ...old);
   // Many messages do not push out what was typed: the last eight stay.
   for (let i = 0; i < 30; i++) tell(30 + i, `step ${i}`, "proj-overseer");
   const many = await summary();

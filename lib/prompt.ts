@@ -98,10 +98,10 @@ export interface PromptOptions {
 }
 
 /**
- * Apply the prompt and the standing rules to pi's options, in place. Without a prompt only the standing rules are
+ * Apply the prompt, what the project is for (lib/campaignfile.ts) and the standing rules to pi's options, in place. Without a prompt only the standing rules are
  * set, as their own section.
  */
-export function applyPrompt(o: PromptOptions, prompt: PromptSections | undefined, rules: string[], limits?: string): void {
+export function applyPrompt(o: PromptOptions, prompt: PromptSections | undefined, rules: string[], limits?: string, intent?: string): void {
   o.sections ??= {};
   if (prompt) {
     // customPrompt drops pi's rules section: keep its per-tool guidance.
@@ -113,6 +113,8 @@ export function applyPrompt(o: PromptOptions, prompt: PromptSections | undefined
   // Late sections change most: the limits after a calibration, the rules at a compaction. Last keeps the prefix cached.
   delete o.sections.limits;
   if (limits) o.sections.limits = limits;
+  delete o.sections.intent;
+  if (intent) o.sections.intent = intent;
   delete o.sections.standing_rules;
   if (rules.length) o.sections.standing_rules = `Standing rules from the user (added during the run; they stay in force):\n${rules.map((r) => `- ${r}`).join("\n")}`;
 }

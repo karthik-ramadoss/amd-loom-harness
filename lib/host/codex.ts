@@ -90,7 +90,6 @@ export const codex: Adapter = {
       return undefined;
     }
     if (event === "SessionStart" && p.source === "compact") return context(event, await host.compacted());
-    if (event === "SessionStart" && p.source === "clear") return context(event, await host.cleared());
     return undefined;
   },
 

@@ -348,7 +348,6 @@ export default function (piBase: ExtensionAPI) {
     if (!holdsWork(cfg.stateDir)) ensureRunners(cfg, store, queued(cfg.stateDir).map((i) => i.input));
     for (const m of take(cfg.stateDir, ["now"])) send("loom-inbox", formatMessage(m), "steer");
     for (const m of take(cfg.stateDir, ["next"])) send("loom-inbox", formatMessage(m), "followUp");
-    tellIntent();
     // A block on a box's halt (loom_block on halt): look once a minute; when the HALT is gone, wake the agent.
     const blocked = readBlock(cfg.stateDir);
     if (blocked?.on === "halt" && blocked.box && !haltCheckInFlight && Date.now() - lastHaltCheck >= 60_000) {
@@ -503,33 +502,6 @@ export default function (piBase: ExtensionAPI) {
     }
   };
 
-  // What the project is to be made fast for (lib/campaignfile.ts): with the first turn of a conversation, and again when
-  // it changed; a compaction's summary carries it itself (extensions/compaction.ts). It rides on a turn that comes
-  // anyway, or joins a run that is under way: nothing is woken for it. What the agent was told is kept in the state, and
-  // what waits for the next turn counts as told only when that turn starts: a reload in between loses nothing.
-  let inRun = false;
-  let waitingIntent: string | undefined;
-  const intentTold = (text: string | undefined) => {
-    waitingIntent = undefined;
-    if (readState(cfg.stateDir).intentTold !== text) updateState(cfg.stateDir, (s) => void (s.intentTold = text));
-  };
-  const tellIntent = () => {
-    if (ctxRef?.mode === "print") return;
-    const text = intentBrief(cfg, new Date());
-    const last = waitingIntent ?? readState(cfg.stateDir).intentTold;
-    if (!text || text === last) return;
-    pi.sendMessage({ customType: "loom-intent", content: last === undefined ? text : `What matters has changed. ${text}`, display: true }, { deliverAs: inRun ? "steer" : "nextTurn" });
-    if (inRun) intentTold(text);
-    else waitingIntent = text;
-  };
-  pi.on("session_compact", () => void (cfg && intentTold(intentBrief(cfg, new Date()))));
-  // A hosted CLI's own /clear: a new conversation in the same session (lib/host/host.ts).
-  pi.on("session_clear" as any, () => {
-    if (!cfg) return;
-    intentTold(undefined);
-    tellIntent();
-  });
-
   pi.on("session_start", (e: any, ctx: any) => {
     cfg = loadConfig(ctx.cwd);
     // A new or resumed conversation starts with a cold cache: fold every standing rule into the prompt. A reload keeps
@@ -544,11 +516,6 @@ export default function (piBase: ExtensionAPI) {
     // 22:32 on 2026-11-25 overwrote it, so status and runnerStale named code the agent never ran).
     if (ctx?.mode !== "print") recordLoaded(cfg.stateDir, "session");
     ctxRef = ctx;
-    inRun = false;
-    waitingIntent = undefined;
-    // A reload keeps the conversation: it is told only what changed since.
-    if (e?.reason !== "reload" && ctx?.mode !== "print") intentTold(undefined);
-    tellIntent();
     cursor = eventCursor(cfg.stateDir);
     knownLeads = new Set(leadStates(cfg.stateDir).keys());
     askedUser = false;
@@ -605,8 +572,6 @@ export default function (piBase: ExtensionAPI) {
   });
 
   pi.on("agent_start", () => {
-    inRun = true;
-    if (cfg && waitingIntent) intentTold(waitingIntent);
     // Whatever woke the agent (an answer, mail, a job's end, a cleared halt) ends a block (loom_block).
     if (cfg) endBlock(cfg.stateDir);
     askedUser = false;
@@ -628,7 +593,7 @@ export default function (piBase: ExtensionAPI) {
     const compacted = readEvents(cfg.stateDir).filter((x) => x.type === "compacted").at(-1)?.ts;
     const folded = [readState(cfg.stateDir).rulesFoldedAt, compacted].filter((x): x is string => !!x).sort().at(-1);
     const floors = floorsFrom(readCalibration(cfg.stateDir, deviceKey(sdkVersion(cfg.venv))), cfg);
-    applyPrompt(e.systemPromptOptions, prompt, standingRules(cfg.stateDir, folded), limitsSection(cfg, floors));
+    applyPrompt(e.systemPromptOptions, prompt, standingRules(cfg.stateDir, folded), limitsSection(cfg, floors), intentBrief(cfg, folded));
     return undefined;
   });
 
@@ -677,7 +642,6 @@ export default function (piBase: ExtensionAPI) {
   // ended, and decide once it has settled.
   let lastEnd: { text: string; stopReason?: string; errorMessage?: string } = { text: "" };
   pi.on("agent_end", (event: any, ctx: any) => {
-    inRun = false;
     ctxRef = ctx ?? ctxRef;
     const msgs: any[] = Array.isArray(event?.messages) ? event.messages : [];
     const last = [...msgs].reverse().find((m) => m?.role === "assistant");

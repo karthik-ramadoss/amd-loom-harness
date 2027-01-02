@@ -307,8 +307,6 @@ export interface SummaryInput {
   rules?: string;
   /** Rules the user added during the run (loom-pi tell --rule). */
   standingRules?: string[];
-  /** What the project is to be made fast for (lib/campaignfile.ts intentBrief). */
-  intent?: string;
   /** The work queue, formatted (lib/workqueue.ts). */
   queue?: string[];
   ledger: Ledger;
@@ -349,8 +347,6 @@ interface Section {
 
 const noteLine = (e: LedgerEntry) => `- (${e.id}) ${trim(e.text ?? "", 400)}${e.evidence ? ` [${e.evidence}]` : ""}`;
 
-const WANTED = "What this is for";
-
 export function buildSummary(i: SummaryInput): string {
   const max = i.maxChars ?? 24_000;
   const sections: Section[] = [];
@@ -358,13 +354,12 @@ export function buildSummary(i: SummaryInput): string {
   // What the agent was told, verbatim: the directives that must survive every compaction.
   // A bare harness command (/loom-reload, sent as text by an older harness) is not something the user said.
   const msgs = i.userMessages.map((m) => (typeof m === "string" ? { text: shortenUserMessage(m), typed: true } : { text: m.told, typed: false })).filter((m) => m.text.trim() && !/^\/loom-[\w-]+\s*$/.test(m.text.trim()));
-  // The last three typed ones stay long and are never dropped, however many were sent after them.
+  // The last three typed ones stay long, however many were sent after them.
   const recent = msgs.flatMap((m, idx) => (m.typed ? [idx] : [])).slice(-3)[0] ?? msgs.length;
   const dir = msgs.map((m, idx) => `- ${trim(m.text.replace(/\n{3,}/g, "\n\n"), idx >= recent ? 6000 : 1500)}`);
-  sections.push({ title: "Directives (what you were told, verbatim, oldest first; the newest counts; follow them)", lines: dir, priority: 9, keep: Math.max(3, dir.length - recent) });
+  sections.push({ title: "Directives (what you were told, verbatim, oldest first; the newest counts; follow them)", lines: dir, priority: 9, keep: 3 });
 
   if (i.standingRules?.length) sections.push({ title: "Standing rules the user added during the run (follow them)", lines: i.standingRules.map((r) => `- ${trim(r, 800)}`), priority: 10, keep: i.standingRules.length });
-  if (i.intent) sections.push({ title: WANTED, lines: [i.intent], priority: 10, keep: 1 });
   if (i.queue?.length) sections.push({ title: "Work queue (the user's order; loom_queue to start, finish or stop items)", lines: i.queue, priority: 10, keep: i.queue.length });
   if (i.rules) sections.push({ title: "Harness rules", lines: [trim(i.rules, 2500)], priority: 8, keep: 1 });
 
@@ -473,7 +468,7 @@ export function buildSummary(i: SummaryInput): string {
     const removable = target.lines.length - target.keep;
     const drop = Math.max(1, Math.ceil(removable / 2));
     if (target.title.startsWith("Directives")) {
-      target.lines.splice(0, drop); // oldest directives first
+      target.lines.shift(); // oldest directives first, and no more than it takes
     } else {
       target.lines.splice(target.lines.length - drop, drop);
     }
@@ -482,7 +477,7 @@ export function buildSummary(i: SummaryInput): string {
   // Second pass: if keep floors alone still exceed maxChars, trim lower-priority sections below keep first
   // (keeping at least 2 findings/closed-doors if space allows, and never dropping priority-10 Handoff/State/Standing rules first).
   const minFloor = (s: Section) =>
-    s.title.startsWith("Handoff") || s.title === "State" || s.title === WANTED || s.title.startsWith("Standing rules")
+    s.title.startsWith("Handoff") || s.title === "State" || s.title.startsWith("Standing rules")
       ? s.lines.length
       : s.title.startsWith("Closed doors") || s.title.startsWith("Findings")
         ? 2
@@ -490,7 +485,8 @@ export function buildSummary(i: SummaryInput): string {
   for (let guard = 0; out.length > bodyBudget && guard < 500; guard++) {
     const target = byPriority.find((s) => s.lines.length > minFloor(s));
     if (!target) break;
-    target.lines.pop();
+    if (target.title.startsWith("Directives")) target.lines.shift(); // oldest first here too
+    else target.lines.pop();
     out = render();
   }
   if (out.length > bodyBudget) out = trim(out, bodyBudget);

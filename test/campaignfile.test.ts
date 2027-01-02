@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
-import { type CampaignIo, campaignCmd, campaignFile, intentBrief, intentConstraint, intentLines, intentOf, mayLose, until } from "../lib/campaignfile.ts";
+import { type CampaignIo, campaignCmd, campaignFile, intentBrief, intentConstraint, intentLines, intentOf, lanesOf, mayLose, until } from "../lib/campaignfile.ts";
 import { resolveConfig } from "../lib/config.ts";
 import { tmp } from "./helpers.ts";
 
@@ -114,6 +114,22 @@ test("what is refused: unknown names, no end, and nothing that could raise a lim
   assert.deepEqual(Object.keys(JSON.parse(lines[0])).sort(), ["by", "profile", "ts", "type"]);
 });
 
+test("a change is told to the lanes that share the file; what was so at an earlier time can still be said", () => {
+  const shared = path.join(tmp("project-"), "campaign.jsonl");
+  const [a, b, c] = [project({ intent: { file: shared } }), project({ intent: { file: shared } }), project()];
+  const told: string[] = [];
+  a.run(at(1), ["set", "prefill"], {}, { tell: (t) => told.push(t) });
+  a.run(at(2), ["steer"], { "--focus": "four_chats", "--for": "1h" }, { tell: (t) => told.push(t) });
+  a.run(at(2), ["status"], {}, { tell: (t) => told.push(t) });
+  assert.equal(told.length, 2, "looking changes nothing");
+  assert.match(told[1], /^What matters has changed\. What this project is to be made fast for: prefill[\s\S]*\nFirst until 01-02 03:00 UTC: four_chats/);
+  const cfgs = Object.fromEntries([a, b, c].map((p) => [p.cfg.workspace, p.cfg]));
+  const load = (d: string) => cfgs[d] ?? assert.fail("gone");
+  assert.deepEqual(lanesOf(a.cfg, [...Object.keys(cfgs), "/gone"], load), [a.cfg.stateDir, b.cfg.stateDir]);
+  assert.doesNotMatch(intentBrief(a.cfg, at(1, 30), a.load)!, /First until/);
+  assert.match(intentBrief(a.cfg, at(2, 30).toISOString(), a.load)!, /First until/);
+});
+
 test("a damaged line is said, and a project's lanes can share one file", () => {
   const shared = path.join(tmp("project-"), "campaign.jsonl");
   const [a, b] = [project({ intent: { file: shared } }), project({ intent: { file: shared } })];
@@ -134,6 +150,12 @@ test("a damaged line is said, and a project's lanes can share one file", () => {
   const after = b.now(at(6))!;
   assert.deepEqual([after.profile.name, after.phase.name, after.focus, after.unreadable], ["prefill", "long", undefined, 6]);
   assert.match(intentBrief(b.cfg, at(2), b.load)!, /6 line\(s\) of the campaign file cannot be read: tell the user/);
+  // Nothing but lines that cannot be read is not the same as no wish.
+  const lost = project();
+  fs.mkdirSync(path.dirname(campaignFile(lost.cfg)), { recursive: true });
+  fs.writeFileSync(campaignFile(lost.cfg), `${JSON.stringify({ ts: at(1).toISOString(), by: "user", type: "profile", profile: { ...b.now(at(4))!.profile, newField: 1 } })}\n`);
+  assert.match(intentBrief(lost.cfg, at(2), lost.load)!, /cannot be read: 1 line\(s\) of .*no other one chooses a profile\. Tell the user\.$/);
+  assert.throws(() => lost.run(at(2), ["status"]), /1 line\(s\)/);
   const gone = project({ intent: { profile: "nope" } });
   assert.match(intentBrief(gone.cfg, at(1), gone.load)!, /cannot be read: no profile nope.*Tell the user\.$/);
 });

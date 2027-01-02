@@ -34,6 +34,9 @@ export interface InboxMessage {
 
 const dir = (stateDir: string) => path.join(stateDir, "inbox");
 
+/** How the message begins that tells a lane of a change of its campaign (lib/campaignfile.ts). */
+export const CHANGED = "What matters has changed.";
+
 /** A person at a terminal: an agent's shell has the launcher's variable or its client's own, and no terminal. */
 export const atTerminal = (env: NodeJS.ProcessEnv = process.env, tty = !!process.stdin.isTTY && !!process.stdout.isTTY): boolean => tty && !env.LOOM_DISTRO_ROOT && !env.CLAUDECODE;
 
@@ -91,7 +94,8 @@ export function take(stateDir: string, when: When[], due: (m: InboxMessage) => b
 
 /**
  * The last `n` directions delivered since `since` (loom-pi tell: the user's or an overseer's word), oldest first. What the
- * harness itself posts, a report ([fact], [result]) and the announcement of a standing rule, which is kept anyway, are none.
+ * harness itself posts and a report ([fact], [result]) are none; nor is the announcement of a standing rule or of a change
+ * of the campaign, which the prompt has after the next compaction.
  */
 export function directions(stateDir: string, n: number, since = ""): InboxMessage[] {
   const done = path.join(dir(stateDir), "delivered");
@@ -105,7 +109,7 @@ export function directions(stateDir: string, n: number, since = ""): InboxMessag
     .flatMap((f) => {
       try {
         const m = JSON.parse(fs.readFileSync(path.join(done, f), "utf-8")) as InboxMessage;
-        return (m.tell || m.from === "user") && !/^(\[(fact|result)\]|New standing rule)/.test(m.text) ? [{ ...m, delivered: m.delivered ?? m.ts }] : [];
+        return (m.tell || m.from === "user") && !/^(\[(fact|result)\]|New standing rule)/.test(m.text) && !m.text.startsWith(CHANGED) ? [{ ...m, delivered: m.delivered ?? m.ts }] : [];
       } catch {
         return []; // not a message
       }

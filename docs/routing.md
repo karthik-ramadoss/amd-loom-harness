@@ -27,8 +27,9 @@ loom-pi routing demo                               # made-up campaigns, no model
 | `premium` | the four models side by side | open-ended research, fewer shared blind spots |
 | `adaptive` | a controller moves each lane between the three as its evidence changes | autonomous optimization campaigns |
 
-`adaptive` is the recommended choice for a new autonomous campaign. It is not the default anywhere: a workspace that
-names no preset stays as it is. `mix` in a preset is the share of runs per model it aims at over a large workload; it is
+`adaptive` is meant for new autonomous campaigns. So far it has been checked on made-up campaigns and on recorded
+decisions, not on a real campaign: until it has been, `balanced` is the safer start. No preset is a default: a workspace
+that names none stays as it is. `mix` in a preset is the share of runs per model it aims at over a large workload; it is
 reported (`loom-pi stats --group-by model`), never forced.
 
 ### Binding a model

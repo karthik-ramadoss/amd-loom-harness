@@ -32,6 +32,9 @@ export interface ResidencyConstraint {
   readonly units: EvidenceField<number>;
   readonly roundedUnits: EvidenceField<number>;
   readonly independentTier: EvidenceField<number>;
+  /** What waves share, and in what steps it is given out. */
+  readonly poolUnits: EvidenceField<number>;
+  readonly granularity: EvidenceField<number>;
   readonly limiting: EvidenceField<boolean>;
 }
 
@@ -315,6 +318,8 @@ function readResidency(report: Rec, aliases: Set<string>, single: boolean): Resi
     units: num(r.units),
     roundedUnits: num(r.rounded_units),
     independentTier: num(r.independent_tier),
+    poolUnits: num(r.pool_units),
+    granularity: num(r.allocation_granularity),
     limiting: bool(r.limiting),
   }));
 }

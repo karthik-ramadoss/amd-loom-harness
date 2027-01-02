@@ -190,6 +190,11 @@ usage:
               | replay freeze know|assign|plan ... --out FILE
                               offline deterministic replay cases for know_find, discover_assign, and discover_plan;
                               refuses incomplete snapshots and checks byte-identical repeats
+  loom-pi kernel FILE.loom[@KERNEL]|REPORT.json … --target gfx1201 [--vs FILE[@KERNEL]] [--kernel NAME]...
+              [--library FILE]... [--flag --sanitizer=access]... [--keep DIR] [--json]
+                              registers, occupancy and its limit, spills, instruction counts and waits of each kernel,
+                              compiled offline or read from a report, with the change against another version; what
+                              does not compile, as diagnostics with who has to act (docs/kernel.md)
   loom-pi compare BASE CAND [CAND...] [--starts 6] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json]
               | compare judge FILE [--allow-words-differ] [--json]
                               the standard comparison of package folders (a base and one to three candidates) in one
@@ -267,7 +272,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing", "improve"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing", "improve", "kernel"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1872,6 +1877,16 @@ export async function main(argv) {
       return void console.log(JSON.stringify(d, null, 2));
     }
     throw new Error("usage: loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson ...");
+  }
+  if (opts.cmd === "kernel") {
+    const K = await import("../lib/kernelreport.ts");
+    const o = options(opts.rest, ["--target", "--vs", "--kernel", "--library", "--flag", "--keep"], ["--json"]);
+    if (!o._.length) throw new Error("usage: loom-pi kernel FILE.loom[@KERNEL]|REPORT.json … --target gfx1201 [--vs FILE[@KERNEL]] [--kernel NAME]... [--library FILE]... [--flag --sanitizer=access]... [--keep DIR] [--json]");
+    const at = (x) => path.resolve(cwd, x);
+    const r = await K.kernelReport({ inputs: o._.map(at), vs: o["--vs"]?.map(at), targets: o["--target"]?.flatMap((t) => t.split(",")), kernels: o["--kernel"], libraries: o["--library"]?.map(at), flags: o["--flag"], keep: o["--keep"] && at(o["--keep"].at(-1)) });
+    console.log(o["--json"] ? JSON.stringify(r, null, 2) : K.formatKernels(r, !!o["--vs"]));
+    process.exitCode = r.rows.every((x) => x.numbers) ? 0 : 1;
+    return;
   }
   if (opts.cmd === "compare") {
     const C = await import("../lib/compare.ts");

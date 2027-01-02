@@ -79,7 +79,7 @@ export function formatSearchReport(rep: SearchReport): string {
   if (rep.workloadMismatch.length) return [...lines, `unknown: workload mismatch (${rep.workloadMismatch.join("; ")})`].join("\n");
   for (const [tp, t] of Object.entries(rep.targets)) {
     lines.push(`\nTarget +${tp}%: ${t.verdict} (${t.class}, ${t.scope}) — ${t.reason} [visited ${t.nodesVisited}, pruned ${t.nodesPruned}, coverage ${(t.coverage * 100).toFixed(1)}%]`);
-    for (const s of t.minimalSets) lines.push(`  set [${s.ids.join(" + ")}]: +${s.gainPct.lo.toFixed(2)} / +${s.gainPct.mid.toFixed(2)} / +${s.gainPct.hi.toFixed(2)}% (top sensitivity: ${s.sensitivity[0]?.id ?? "-"})`);
+    for (const s of t.minimalSets) lines.push(`  set [${s.ids.join(" + ")}]: +${s.gainPct.lo.toFixed(2)} / +${s.gainPct.mid.toFixed(2)} / +${s.gainPct.hi.toFixed(2)}% (top sensitivity: ${s.sensitivity[0]?.id ?? "-"})${s.conditions.filter((c) => c.id.startsWith("sync:")).map((c) => `; ${c.text}`).join("")}`);
     if (t.missing) for (const ms of t.missing.sets) {
       lines.push(`  still missing: ${ms.summary}`);
       const shown = ms.parts.filter((p) => p.counts >= 0.01 || p.goneMs > 1e-3 || p.needCut !== null);
@@ -99,7 +99,8 @@ export function formatSearchReport(rep: SearchReport): string {
     const rTxt = tps.map((tp) => c.result[tp]?.text).filter(Boolean).join("; ");
     const setsTxt = tps.flatMap((tp) => (c.worth.inTargetSets[tp] ?? []).map((s) => `[${s.join("+")}]`)).join(", ");
     const openTxt = tps.flatMap((tp) => c.worth.opensWayFor[tp] ?? []).join(",");
-    lines.push(`  ${c.id}: result: ${rTxt} | worth: alone ${c.worth.aloneGainPct ? `+${c.worth.aloneGainPct.mid.toFixed(2)}%` : "infeasible"}${setsTxt ? `, in ${setsTxt}` : ""}${openTxt ? `, opens ${openTxt}` : ""}`);
+    const enTxt = c.worth.enables.map((e) => (e.gainPct ?? 0) > 1e-9 ? `${e.id} (+${e.gainPct!.toFixed(2)}% together)` : e.id).join(", ");
+    lines.push(`  ${c.id}: result: ${rTxt} | worth: alone ${c.worth.aloneGainPct ? `+${c.worth.aloneGainPct.mid.toFixed(2)}%` : c.worth.notModelled.length ? `not modelled (traffic on ${c.worth.notModelled.join(",")})` : "infeasible"}${setsTxt ? `, in ${setsTxt}` : ""}${openTxt ? `, opens ${openTxt}` : ""}${enTxt ? `, enables ${enTxt}` : ""}${c.worth.overlaps.length ? `, may save the same as ${c.worth.overlaps.join(",")} (counted once)` : ""}`);
   }
   return lines.join("\n");
 }

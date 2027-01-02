@@ -12,7 +12,7 @@ import { Ledger } from "../ledger.ts";
 import { readGpuUse } from "../rdna/gpu-use.ts";
 import { type SessionCli, type SessionFilter, type SessionRoots, defaultSessionRoots, sessionTurns } from "../session-usage.ts";
 import { type Transition, resting, scopeKey } from "./adaptive.ts";
-import { type Amounts, CONSUMED, type Remaining, entries, readRows, remaining, routingDir, settle } from "./budget.ts";
+import { type Amounts, type Reached, entries, reached, readRows, routingDir, settle } from "./budget.ts";
 import { openOpportunities, readCampaign } from "./campaign.ts";
 import { type Decision, budgetPolicy } from "./decide.ts";
 import { type Tokens, costOf } from "./economics.ts";
@@ -26,6 +26,8 @@ import { type StoreRow, appendRow, overrideFor, readDecisionRows, storeDir } fro
 export interface LaneSession {
   cli: SessionCli;
   ids: string[];
+  /** The process that charges it: gone, and so is the session. */
+  pid?: number;
 }
 
 /** `override`: the operator lets this session, and what it starts, go past the budgets. */
@@ -98,8 +100,8 @@ function allSessions(stateDir: string, id: string, now: LaneSession | undefined)
     // its first session
   }
   if (!now) return was;
-  const all = { cli: now.cli, ids: [...new Set([...(was?.ids ?? []), ...now.ids])] };
-  if (all.ids.length !== was?.ids.length) {
+  const all = { cli: now.cli, ids: [...new Set([...(was?.ids ?? []), ...now.ids])], pid: process.pid };
+  if (all.ids.length !== was?.ids.length || all.pid !== was?.pid) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(all));
   }
@@ -111,7 +113,8 @@ async function laneUse(cfg: LoomConfig, d: Decision, ses: LaneSession | undefine
   const since = Date.parse(d.ts);
   const headless = !!(io.env ?? process.env).LOOM_DISTRO_HEADLESS;
   const roots = rootsOf(cfg, io);
-  const filters: SessionFilter[] = headless ? [{ cli: "pi", sinceMs: since }] : (ses?.ids ?? []).map((session) => ({ cli: ses!.cli, session }));
+  // A session that never said its id: all this folder had since then.
+  const filters: SessionFilter[] = headless ? [{ cli: "pi", sinceMs: since }] : ses && !ses.ids.length ? [{ cli: ses.cli, sinceMs: since }] : (ses?.ids ?? []).map((session) => ({ cli: ses!.cli, session }));
   const turns = (await Promise.all(filters.map((f) => sessionTurns(cfg.workspace, f, roots).catch(() => [])))).flat().filter((t) => t.tsMs >= since);
   const gpu = readGpuUse({ locks: [cfg.stateDir], since: d.ts }).total;
   return {
@@ -124,12 +127,50 @@ async function laneUse(cfg: LoomConfig, d: Decision, ses: LaneSession | undefine
 
 const decisionOf = (cfg: LoomConfig, id: string): Decision | undefined => readDecisionRows(cfg.stateDir).flatMap((r) => (r.type === "decision" ? [r as Decision] : [])).findLast((x) => x.id === id);
 
-const spentOf = (s: SlotRouting, d: Decision, now: Date, dir: string): Remaining | undefined =>
-  remaining(entries(readRows(dir), now), { assignment: d.id, lane: d.lane, ...(d.campaign ? { campaign: d.campaign } : {}), ...(d.project ? { project: d.project } : {}) }, budgetPolicy(s.d.ctx).limits, now).find((r) => CONSUMED.has(r.key) && r.left <= 0);
+/** A budget of which this much is used is worth a word, while the session can still act on it. */
+const NEARLY = 0.8;
+
+const reachedText = (r: Reached) => `${r.level} ${r.key}: ${Number(r.used.toFixed(2))} of ${Number(r.limit.toFixed(2))} used${r.kept ? `; ${Number(r.kept.toFixed(2))} more is kept for frontier work and discovery` : ""}`;
+
+/**
+ * Lane runs whose session died without saying so (killed, a crash, a reboot) are ended with what their CLI recorded, so
+ * that they hold no budget. Asked when the lane starts again. Returns their ids.
+ */
+export async function endDead(cfg: LoomConfig, io: SlotIo = {}, alive: (pid: number) => boolean = pidAlive): Promise<string[]> {
+  const s = slotRouting(cfg, io);
+  if (!s) return [];
+  const now = io.now?.() ?? new Date();
+  const open = new Map(entries(readRows(io.budgetDir ?? routingDir(io.env, io.home)), now).filter((e) => e.state !== "settled").map((e) => [e.id, e]));
+  const out: string[] = [];
+  for (const d of readDecisionRows(cfg.stateDir).flatMap((r) => (r.type === "decision" && r.slot === "lane" && r.action === "run" && open.has(r.id) ? [r as Decision] : []))) {
+    const e = open.get(d.id)!;
+    const ses = allSessions(cfg.stateDir, d.id, undefined);
+    // Without a session on record it may only be starting.
+    if (ses?.pid !== undefined ? alive(ses.pid) && e.state === "running" : e.state === "running" && now.getTime() - Date.parse(e.at) < STARTING_MS) continue;
+    const use = await laneUse(cfg, d, ses ?? { cli: d.backend as SessionCli, ids: [] }, new Date(e.at), io);
+    if (!use.requests && !e.charged) cancel(s.d, d, "its session ended before its first request");
+    else finish(s.d, d, { ...use, ...(use.requests || e.spent.usd === undefined ? {} : { cost: { usd: e.spent.usd, kind: "estimated" } }), result: "unknown", text: "its session ended without saying so" });
+    out.push(d.id);
+  }
+  return out;
+}
+
+const STARTING_MS = 10 * 60_000;
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 
 export interface Charge {
   /** The budget that is spent, in words; the caller pauses the lane. */
   spent?: string;
+  /** The one that is nearly spent. */
+  nearly?: string;
   /** What the lane's state did since the last look, whoever's record moved it. */
   transitions: Transition[];
   /** Where the next look goes on (`seen`). */
@@ -153,6 +194,8 @@ export async function chargeLane(cfg: LoomConfig, o: { id?: string; session?: La
   const rows = readDecisionRows(cfg.stateDir);
   const held = d?.action === "run" && !overrideFor(rows, d.id);
   let spent: string | undefined;
+  let nearly: string | undefined;
+  let shareOnly = false;
   if (d?.action === "run") {
     const use = await laneUse(cfg, d, allSessions(cfg.stateDir, d.id, o.session), now, io);
     if (o.final) finish(s.d, d, { ...use, result: "unknown" });
@@ -163,18 +206,23 @@ export async function chargeLane(cfg: LoomConfig, o: { id?: string; session?: La
       const amounts: Amounts = { ...(usd !== undefined ? { usd } : {}), ...(use.requests ? { inputTokens: sum("input") + sum("cacheRead") + sum("cacheWrite"), outputTokens: sum("output") } : {}), wallMinutes: use.wallMinutes, experiments: use.experiments, gpuMinutes: use.gpuMinutes, ...startsOf(s.d.ctx, d) };
       // What was charged stays charged: a session file that is gone gives nothing back.
       const before = entries(readRows(dir), now).find((e) => e.id === d.id);
-      if (before?.charged) for (const [k, v] of Object.entries(before.counts) as Array<[keyof Amounts, number]>) if (!before.unknown.includes(k) && v > (amounts[k] ?? 0)) amounts[k] = v;
+      for (const [k, v] of Object.entries(before?.spent ?? {}) as Array<[keyof Amounts, number]>) if (v > (amounts[k] ?? 0)) amounts[k] = v;
       settle(dir, d.id, ts, amounts, { ...(amounts.usd === undefined ? { unknown: ["usd"] as BudgetKey[] } : {}), running: true });
     }
-    const r = spentOf(s, d, now, dir);
-    if (r && held) spent = `${r.level} ${r.key}: ${Number((r.used + r.reserved).toFixed(2))} of ${r.limit} used`;
+    const bp = budgetPolicy(s.d.ctx);
+    const at = (part?: number) => (held ? reached(entries(readRows(dir), now), d.id, bp.limits, bp.policy, now, part) : undefined);
+    const r = at();
+    // Its own share is used up, and the budget is not: the session pauses, and the lane's search may go on in discovery.
+    shareOnly = !!r?.kept;
+    if (r) spent = reachedText(r);
+    else if (!o.final) nearly = ((x) => x && reachedText(x))(at(NEARLY));
   }
   let step = laneState(s.d, s.lane);
   if (held) spent ??= pastDeadline(s.d.ctx, { scope: step?.scope, past: rows.flatMap((r) => (r.type === "decision" ? [r as Decision] : [])), lane: s.lane, ts });
-  if (spent && step && !resting(step.scope.state)) step = laneState(s.d, s.lane, undefined, [{ id: `paused:${d!.id}:${ts}`, ts, kind: "paused", by: "harness", cause: `budget: ${spent}`, text: `budget: ${spent}` }]);
+  if (spent && !shareOnly && step && !resting(step.scope.state)) step = laneState(s.d, s.lane, undefined, [{ id: `paused:${d!.id}:${ts}`, ts, kind: "paused", by: "harness", cause: `budget: ${spent}`, text: `budget: ${spent}` }]);
   const after = readDecisionRows(cfg.stateDir);
   const moved = after.slice(o.seen ?? rows.length).flatMap((r) => (r.type === "transition" && r.scope === scopeKey(s.lane) ? [r as Transition] : []));
-  return { ...(spent ? { spent } : {}), transitions: moved, seen: after.length, next: step ? nextSteps(step.scope, false, openOpportunities(readCampaign(cfg.stateDir)).length) : [] };
+  return { ...(spent ? { spent } : {}), ...(nearly ? { nearly } : {}), transitions: moved, seen: after.length, next: step ? nextSteps(step.scope, false, openOpportunities(readCampaign(cfg.stateDir)).length) : [] };
 }
 
 /** Where a session starts to look for moves of its lane's state. */

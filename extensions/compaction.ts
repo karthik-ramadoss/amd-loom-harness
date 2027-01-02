@@ -13,6 +13,7 @@
 
 import { track as findTrack, trackSummary, tracks } from "../lib/tracks.ts";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -30,6 +31,7 @@ import { holdsWork } from "../lib/pause.ts";
 import { standingRules } from "../lib/inbox.ts";
 import { formatQueue, items } from "../lib/workqueue.ts";
 import { closedDoorsForQueueItem } from "../lib/closeddoors.ts";
+import { sdkVersion } from "../lib/conditions.ts";
 import { analyseLever, appendNoteDoor, doorFromNote, leverAdvice, rulesNowInForce } from "../lib/levernotes.ts";
 import { recordRecipe } from "../lib/recipes.ts";
 import { traceEmit } from "../lib/shared.ts";
@@ -146,14 +148,19 @@ export default function (piBase: ExtensionAPI) {
     name: "loom_note",
     label: "Loom note",
     description:
-      "Write something down so it survives compaction. kind finding/gotcha/decision: a hard-won fact (under 600 chars, with evidence like file:line). kind lever: your conclusion on a lever with outcome kept/rejected/inconclusive and the MEASURED reason in text (name the kernels as @name; for a reject, say where it died and add HELD-FIXED:, NEGATIVES: and DISPROOF: lines when you know them: it becomes a closed door other lanes see); outcome open proposes one. kind handoff: goal, what you were doing, next three steps (only when asked for a checkpoint). kind idea: an optimization idea of your own, with target (the kernel or family) and the reasoning from the profile; record ideas before reading leads. kind ceiling: a measured fraction of a kernel's hardware ceiling (target, ceilingPct, evidence): it replaces the ranking's estimate.",
+      "Write something down so it survives compaction. kind finding/gotcha/decision: a hard-won fact (under 600 chars, with evidence like file:line). kind lever: your conclusion on a lever with outcome kept/rejected/inconclusive and the MEASURED reason in text (name the kernels as @name; for a reject, say where it died and add HELD-FIXED:, NEGATIVES: and DISPROOF: lines when you know them: it becomes a closed door other lanes see); outcome open proposes one. kind handoff: goal, what you were doing, next three steps (only when asked for a checkpoint). kind idea: an optimization idea of your own, with target (the kernel or family) and the reasoning from the profile; record ideas before reading leads. kind ceiling: a measured fraction of a kernel's hardware ceiling (target, ceilingPct, evidence; with timeMs, exposedMs and wallMs when you have them): it replaces the ranking's estimate. kind profile: where the time of a step or request goes, from your own recording (wallMs, parts with timeMs and, when you know it, exposedMs; evidence; metric; workload): what to work on next is ranked from it.",
     parameters: Type.Object({
-      kind: StringEnum(["finding", "gotcha", "decision", "handoff", "lever", "idea", "ceiling"] as const),
+      kind: StringEnum(["finding", "gotcha", "decision", "handoff", "lever", "idea", "ceiling", "profile"] as const),
       target: Type.Optional(Type.String({ description: "kind idea: the kernel or family it targets (e.g. g_ink_moe_gu); kind ceiling: the kernel or family measured" })),
       ceilingPct: Type.Optional(Type.Number({ description: "kind ceiling: measured percent of its bandwidth or compute ceiling (from a microbenchmark or roofline, with the numbers in evidence). At 95% or more the kernel is closed in the ranking" })),
+      wallMs: Type.Optional(Type.Number({ description: "kind profile or ceiling: the time of the whole step or request the parts are parts of" })),
+      parts: Type.Optional(Type.Array(Type.Object({ name: Type.String({ description: "The kernel or family" }), timeMs: Type.Number({ description: "How long it runs" }), exposedMs: Type.Optional(Type.Number({ description: "What the step would lose if it took no time: 0 for a part hidden behind a longer one. Leave it out when you have not worked it out" })), ceilingPct: Type.Optional(Type.Number({ description: "Measured percent of its ceiling" })) }), { description: "kind profile: the largest parts first" })),
+      timeMs: Type.Optional(Type.Number({ description: "kind ceiling: how long the target runs, of wallMs" })),
+      exposedMs: Type.Optional(Type.Number({ description: "kind ceiling: what of it is on the critical path (see parts)" })),
+      spreadPct: Type.Optional(Type.Number({ description: "kind profile or ceiling: spread of the times over runs, percent" })),
       expectedGainPct: Type.Optional(Type.Number({ description: "kind idea: the end-to-end gain you expect, percent (for levers with no single hot spot, e.g. draft acceptance)" })),
       expectedGainRange: Type.Optional(Type.Tuple([Type.Number(), Type.Number()], { description: "Optional [low, high] forecast range in unit (default %)" })),
-      metric: Type.Optional(Type.String({ description: "kind idea: the metric of expectedGainPct (default dec_tps)" })),
+      metric: Type.Optional(Type.String({ description: "kind idea: the metric of expectedGainPct; kind profile or ceiling: the metric wallMs is the time of (default dec_tps)" })),
       unit: Type.Optional(Type.String({ description: "Optional forecast unit (default %)" })),
       basis: Type.Optional(StringEnum(FORECAST_BASES, { description: "Optional forecast basis: kernel_test, model, roofline, reference, or guess (inferred when omitted)" })),
       threadId: Type.Optional(Type.String({ description: "Optional thread id (attached automatically for the common case)" })),
@@ -168,7 +175,7 @@ export default function (piBase: ExtensionAPI) {
       gainPct: Type.Optional(Type.Number({ description: "kind lever, kept: the end-to-end gain, percent" })),
       supersedes: Type.Optional(Type.String({ description: "Id of an earlier note this replaces" })),
       artifact: Type.Optional(Type.String({ description: "The results file that backs a quality number in the note (KL, TV, n/N identical, bit-identical, lossless): required for such a claim; its hash is recorded" })),
-      workload: Type.Optional(Type.String({ description: "kind lever: workload where this lever was measured" })),
+      workload: Type.Optional(Type.String({ description: "kind lever, profile or ceiling: the workload it was measured on" })),
       withParts: Type.Optional(Type.Array(Type.String(), { description: "kind lever: companion parts tested together with this lever (omit if tested alone)" })),
       track: Type.Optional(Type.String({ description: "A track of this main (tracks in loom-distro.json): record it in that lane's ledger, where the track's history lives; omit for this workspace" })),
     }),
@@ -198,7 +205,9 @@ export default function (piBase: ExtensionAPI) {
           ...(t ? { extraStateDirs: [main.stateDir] } : {}),
         }),
       );
-      const e = recordNote(into, { ...note, artifact, ...(lev?.fields ?? {}), ...(th ?? {}) });
+      const champion = readState(c.stateDir).champion?.label;
+      const measured = note.kind === "profile" || note.kind === "ceiling" ? { conditions: { sdk: sdkVersion(c.venv), host: os.hostname() }, ...(champion ? { vs: champion } : {}) } : {};
+      const e = recordNote(into, { ...note, artifact, ...(lev?.fields ?? {}), ...(th ?? {}), ...measured });
       const advice = lev ? lev.after(e) : [];
       if (note.kind === "lever" && note.outcome && note.outcome !== "open")
         emitConcluded(c.stateDir, { noteId: e.id, lever: String(note.lever ?? ""), outcome: note.outcome, gainPct: note.gainPct, stage: lev?.fields.stage ?? note.stage, workload: note.workload, withParts: note.withParts, text: `${note.text ?? ""}\n${note.evidence ?? ""}\n${note.artifact ?? ""}`, ...(e.threadId ? { threadId: e.threadId } : {}), ...(t ? { extraStateDirs: [main.stateDir], track: t.name } : {}) });

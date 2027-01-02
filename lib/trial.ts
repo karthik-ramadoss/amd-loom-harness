@@ -1896,8 +1896,8 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
     }
   }
   if (input.stack?.length && champ) {
-    recordStackResult(cfg.stateDir, input.stack, trial, status === "kept", champ.label);
-    if (status !== "kept") stackNote = `the stack did not win against ${champ.label}: its ${input.stack.length} members stay parked (not retried one by one), and this set is not tried again against ${champ.label}`;
+    recordStackResult(cfg.stateDir, input.stack, trial, status === "kept", champ.label, sdkVersion(cfg.venv));
+    if (status !== "kept") stackNote = `the stack did not win against ${champ.label}: its ${input.stack.length} members stay parked (not retried one by one), this set is not tried again against ${champ.label}, and the next stack leaves one of them out`;
   }
 
   if (status === "kept" || status === "baseline") {

@@ -79,15 +79,25 @@ export interface PastRun {
   tokens?: Tokens;
   gpuMinutes?: number;
   wallMinutes?: number;
+  /** A lane's whole session, not one question: the two cost differently by orders of magnitude. */
+  session?: boolean;
 }
 
 export interface Estimate {
   usd: number | null;
   /** How the number was reached; "none": there is no basis and it is not guessed. */
-  basis: "role-history" | "model-history" | "registry" | "one-full-request" | "none";
+  basis: "role-history" | "model-history" | "registry" | "one-full-request" | "full-requests" | "none";
   n: number;
   note: string;
+  /** A lane session: below this it is not worth starting (one full request). */
+  least?: number;
 }
+
+/**
+ * A lane session before this machine has records of its own: as many requests with a full context. A session runs for
+ * hours on hundreds of requests; the cheapest of a dozen measured ones came to about 16 of these, the middle one to 60.
+ */
+export const SESSION_REQUESTS = 20;
 
 /** The value below which a share of the observations lie. */
 export function quantile(xs: number[], q: number): number {
@@ -101,7 +111,7 @@ export function quantile(xs: number[], q: number): number {
  * reservation that is too small overruns the budget.
  */
 export function estimateRun(alias: string, role: string, m: ModelEntry, p: PricedModel | undefined, past: PastRun[], min = 5): Estimate {
-  const known = past.filter((r) => r.model === alias && typeof r.usd === "number");
+  const known = past.filter((r) => r.model === alias && typeof r.usd === "number" && !r.session);
   const same = known.filter((r) => r.role === role);
   if (same.length >= min) return { usd: quantile(same.map((r) => r.usd!), 0.8), basis: "role-history", n: same.length, note: `80th percentile of ${same.length} ${role} runs` };
   if (known.length >= min) return { usd: quantile(known.map((r) => r.usd!), 0.8), basis: "model-history", n: known.length, note: `80th percentile of ${known.length} runs of ${alias} in any role` };
@@ -111,4 +121,19 @@ export function estimateRun(alias: string, role: string, m: ModelEntry, p: Price
     return { usd: c.usd, basis: "one-full-request", n: 0, note: "no runs yet: one request with a full context and the longest answer" };
   }
   return { usd: null, basis: "none", n: known.length, note: p ? "no runs yet and no context size to bound one" : "no price for this model" };
+}
+
+/** The same for a lane session: from sessions only, and before there are five, at least the dearest so far. */
+export function estimateSession(alias: string, m: ModelEntry, p: PricedModel | undefined, past: PastRun[], min = 5): Estimate {
+  const known = past.filter((r) => r.model === alias && typeof r.usd === "number" && r.session).map((r) => r.usd!);
+  // Its unit: a request with a full context, or what the registry says one question costs.
+  const full = estimateRun(alias, "", { ...m, observed: undefined }, p, []);
+  const one = full.usd !== null ? full : estimateRun(alias, "", m, p, []);
+  const least = one.usd !== null ? { least: one.usd } : {};
+  if (known.length >= min) return { usd: quantile(known, 0.8), basis: "model-history", n: known.length, note: `80th percentile of ${known.length} lane sessions on ${alias}`, ...least };
+  const seen = Math.max(0, ...known);
+  const prior = m.observed?.usdPerSession;
+  if (prior !== undefined) return { usd: Math.max(prior, seen), basis: "registry", n: known.length, note: `the registry's observed cost of a session (${m.observed!.source}, ${m.observed!.date})`, ...least };
+  if (one.usd === null) return { ...one, n: known.length };
+  return { usd: Math.max(one.usd * SESSION_REQUESTS, seen), basis: "full-requests", n: known.length, note: `too few sessions yet: ${SESSION_REQUESTS} times ${full.usd !== null ? "a request with a full context" : "the registry's cost of one question"}${seen ? `, and the dearest session so far cost $${seen.toFixed(2)}` : ""}`, ...least };
 }

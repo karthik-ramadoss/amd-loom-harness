@@ -28,8 +28,13 @@ import { matchPriorAttempts, readClosedDoors } from "./closeddoors.ts";
 import { type Lead, leadStates } from "./leads.ts";
 import { fmtGainPct, fmtRegressedPct, openReworkItems } from "./rework.ts";
 import { type Ledger, type LedgerEntry, UNMEASURED, rowIdeas } from "./ledger.ts";
-import { withCeilings } from "./ceilings.ts";
-import { opportunityMap } from "./opportunity.ts";
+import { ceilingBeaten, withCeilings } from "./ceilings.ts";
+import { partFamilies, partsOnRecord } from "./parts.ts";
+import { isWhole, mostOf, opportunityMap } from "./opportunity.ts";
+import { type ForecastBasis, forecastFromEntry } from "./forecast.ts";
+import { type Calibrated, calibratedText, calibrator } from "./forecastworth.ts";
+import { progressMetrics, readState } from "./state.ts";
+import { higherIsBetter } from "./stats.ts";
 import { calibration, forecastScore, forecastTrust, latestForecasts, leverBonus } from "./ranker.ts";
 
 export { rowIdeas };
@@ -99,6 +104,8 @@ export function hotSpots(ledger: Ledger, champion?: string): NonNullable<LedgerE
   const row = rows.filter((r) => r.label === champion && (r.profileFamilies?.length || r.profileTop?.length)).at(-1) ?? rows.filter((r) => r.profileFamilies?.length || r.profileTop?.length).at(-1);
   // Measured ceilings (loom_note kind ceiling) replace the profile's estimate.
   if (row?.profileFamilies?.length) return withCeilings(row.profileFamilies, ledger);
+  // A lane that measures by itself has its times in its notes.
+  if (!row) return withCeilings(partFamilies(partsOnRecord(ledger)), ledger);
   return withCeilings((row?.profileTop ?? []).map((k) => ({ name: k.name, sharePct: k.sharePct, kernels: [k.name] })), ledger);
 }
 
@@ -107,7 +114,7 @@ function spotOf(families: NonNullable<LedgerEntry["profileFamilies"]>, pattern: 
   if (!pattern) return { sharePct: 0, bwPct: undefined as number | undefined, found: false };
   const re = safeRe(pattern);
   const hit = families.filter((f) => re.test(f.name) || f.kernels.some((k) => re.test(k)));
-  const bw = hit.map((f) => f.bwPct).filter((x): x is number => x !== undefined);
+  const bw = hit.map((f) => f.bwPct).filter((x): x is number => x !== undefined && !ceilingBeaten(x));
   return { sharePct: hit.reduce((a, f) => a + f.sharePct, 0), bwPct: bw.length ? Math.max(...bw) : undefined, found: hit.length > 0, measured: hit.some((f) => (f as { ceilingMeasured?: boolean }).ceilingMeasured) };
 }
 
@@ -152,7 +159,12 @@ export function ideasFor(ledger: Ledger, hotspot: string | undefined): LedgerEnt
 }
 
 /** The low end of an expected end-to-end gain, percent (a range counts by its low end: claims run optimistic). */
-export const gainPct = (g?: Lead["expectedGain"]) => (g === undefined ? undefined : Array.isArray(g.pct) ? Math.min(...g.pct) : g.pct);
+export function gainPct(g?: Lead["expectedGain"]): number | undefined {
+  if (g === undefined) return undefined;
+  const ps = [g.pct].flat();
+  // Less of a time is a gain.
+  return Math.min(...(!higherIsBetter(g.metric) && ps.every((p) => p <= 0) ? ps.map((p) => -p) : ps));
+}
 
 /** A lead too valuable to hold behind the own-ideas gate: priority 1, or an expected gain at least leads.bypassGainPct. */
 export const highValue = (cfg: LoomConfig, lead?: Pick<Lead, "priority" | "expectedGain">) => !!lead && (lead.priority === 1 || (gainPct(lead.expectedGain) ?? 0) >= cfg.leads.bypassGainPct);
@@ -226,6 +238,8 @@ export interface Candidate {
   locked?: string;
   /** Prior closed-door trial ids matching this idea or lead (lib/closeddoors.ts). */
   priorTrials?: string[];
+  /** Its own estimate as it was written, and what it is counted as: corrected by what such forecasts came to, and no more than its part can give. */
+  forecast?: Calibrated & { most?: number };
 }
 
 /** A verdict that says nothing about the idea: it was not measured, not resolved, or waits. */
@@ -255,15 +269,26 @@ export function rankCandidates(stateDir: string, ledger: Ledger, cfg: LoomConfig
   const forecasts = latestForecasts(stateDir);
   const map = opportunityMap(cfg, ledger);
   // Forecasts count by how well they have ranked so far; the less they are trusted, the more the exploration bonus.
-  const trust = forecastTrust(calibration(ledger, stateDir));
+  const cal = calibration(ledger, stateDir);
+  const trust = forecastTrust(cal);
   const bonus = leverBonus(ledger, stateDir, cfg.ranker.explore * (2 - trust));
   const blend = (fcScore: number, prior: number, why: string) => ({ score: trust * fcScore + (1 - trust) * prior, why: trust < 0.7 ? `${why} [forecast weight ${(trust * 100).toFixed(0)}%]` : why });
-  const score = (hotspot: string | undefined, p: number, gain?: Lead["expectedGain"]) => {
-    // An explicit end-to-end estimate is in the same units as share x gap (the fraction of the metric to gain).
+  const calibrate = calibrator(cfg);
+  const st = readState(stateDir);
+  const known = new Set([...Object.keys(progressMetrics(st)), ...Object.keys(st.targets ?? {}), ...map.map((o) => o.metric), ...cfg.measure.primary]);
+  const score = (hotspot: string | undefined, p: number, gain: Lead["expectedGain"] | undefined, basis: ForecastBasis) => {
     const g = gainPct(gain);
-    if (g !== undefined) return { score: (g / 100) * p, why: `expected ${g}% on ${gain!.metric} end to end, P ${p.toFixed(2)}` };
     const spot = spotOf(fams, hotspot);
     const share = hotspot ? (spot.found ? spot.sharePct / 100 : 0.02) : 0.1;
+    // An explicit end-to-end estimate is in the same units as share x gap (the fraction of the metric to gain); one of a
+    // part's own time is worth the part's share of it.
+    if (g !== undefined) {
+      const c = calibrate(basis, g);
+      const whole = isWhole(gain!.metric, known);
+      const most = whole ? mostOf(map, gain!.metric, hotspot) : undefined;
+      const e = whole ? Math.min(c.pct, most ?? Infinity) : c.pct * share;
+      return { score: (e / 100) * p, why: `expected ${calibratedText(c)} on ${gain!.metric}${whole ? " end to end" : `, a part's own number: times ${hotspot && spot.found ? "its" : "an assumed"} ${(share * 100).toFixed(0)}% of the step`}${most !== undefined && c.pct > most ? `, no more than ${most.toFixed(1)}%: all of ${hotspot}` : ""}, P ${p.toFixed(2)}`, forecast: { ...c, pct: e, ...(most !== undefined ? { most } : {}) } };
+    }
     const near = spot.bwPct !== undefined && spot.bwPct >= (spot.measured ? cfg.leads.closedAtCeilingPct : cfg.leads.saturatedPct);
     // At its roof the gap of local tuning is nearly gone, not that of a change the roof does not bound.
     const gap = spot.bwPct === undefined ? 0.5 : Math.max(near ? 0.1 : 0, 1 - spot.bwPct / 100);
@@ -276,8 +301,8 @@ export function rankCandidates(stateDir: string, ledger: Ledger, cfg: LoomConfig
     // Tried means measured: a trial that decided nothing leaves the idea open.
     if (rows.some((r) => rowIdeas(r).includes(n.id) && !undecided(r.verdict))) continue;
     const hotspot = n.target;
-    const fc = forecastScore(forecasts.get(n.id), map, bonus);
-    const prior = score(hotspot, 0.3 + 0.1, n.expectedGain);
+    const fc = forecastScore(forecasts.get(n.id), map, bonus, cal.scale);
+    const prior = score(hotspot, 0.3 + 0.1, n.expectedGain, forecastFromEntry(n)?.basis ?? "guess");
     const priorTrials = priorsFor(n.text ?? "", hotspot);
     out.push({ kind: "idea", id: n.id, title: (n.text ?? "").slice(0, 100), hotspot, ...prior, ...(fc ? blend(fc.score, prior.score, fc.why) : {}), ...(priorTrials ? { priorTrials } : {}) });
   }
@@ -293,8 +318,8 @@ export function rankCandidates(stateDir: string, ledger: Ledger, cfg: LoomConfig
     const p = Math.min(0.95, (0.3 * fit * evidence * parked * (1 + wins)) / (1 + fails));
     const locked = s.status === "new" ? leadLocked(stateDir, ledger, cfg, s.lead) : undefined;
     const pr = s.lead.priority === 1 ? 1.5 : s.lead.priority === 3 ? 0.8 : 1;
-    const base = score(s.lead.hotspot, Math.min(0.95, p * pr), s.lead.expectedGain);
-    const fc = forecastScore(forecasts.get(s.lead.id), map, bonus);
+    const base = score(s.lead.hotspot, Math.min(0.95, p * pr), s.lead.expectedGain, "reference");
+    const fc = forecastScore(forecasts.get(s.lead.id), map, bonus, cal.scale);
     const priorTrials = locked ? undefined : priorsFor(`${s.lead.title} ${s.lead.idea ?? ""} ${s.lead.mechanism ?? ""}`, s.lead.hotspot);
     // A forecast refines the score; a lead's own failures here still discount it (piBO: a prior that keeps failing fades).
     out.push({ kind: "lead", id: s.lead.id, title: s.lead.title, hotspot: s.lead.hotspot, locked, ...base, ...(fc ? blend((fc.score * (1 + wins)) / (1 + fails), base.score, fc.why) : {}), ...(priorTrials ? { priorTrials } : {}) });

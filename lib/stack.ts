@@ -8,7 +8,8 @@
  * estimates add up to stack.triggerMdes (2) times the MDE, the harness applies every parked change onto the champion
  * and queues that as one trial. Only that trial's own end-to-end measurement decides: parked estimates are not credited
  * and their pairs are not pooled in (six individually winning changes once stacked to a slower step). A stack that
- * loses leaves its members parked, and the same set is not tried again against the same champion.
+ * loses leaves its members parked; the next one leaves one of them out, and no combination is measured twice against the
+ * same champion, on the same SDK, with the same implementations.
  */
 
 import * as crypto from "node:crypto";
@@ -59,7 +60,11 @@ export function park(stateDir: string, e: Omit<StackEntry, "id" | "ts">, now = n
   return entry;
 }
 
-const setKey = (ids: string[]) => [...ids].sort().join(",");
+/** An entry's implementation (its change and its own knobs), whatever id it was parked under. */
+const impl = (ledger: Ledger | undefined, e: StackEntry) => {
+  const d = memberDiff(ledger, e);
+  return JSON.stringify([e.base.commit, e.commit, Object.entries(d.set).sort(), [...d.removed].sort()]);
+};
 
 /** The focus a group of entries is judged under: their own, else the focus whose primaries hold their metric. */
 function groupFocus(cfg: LoomConfig, metric: string, entries: StackEntry[]): string | undefined {
@@ -101,8 +106,10 @@ export const formatStack = (cfg: LoomConfig) => {
 
 /**
  * If the parked estimates reach the trigger, apply every parked change onto the champion and queue that as one trial.
- * A change that does not apply, or whose env knob clashes with an earlier one's, waits for the next stack. A set that
- * already lost against this champion is not queued again.
+ * A change that does not apply, or whose env knob clashes with an earlier one's, waits for the next stack. While the
+ * parked changes still hold a stack that lost against this champion, one of them is left out, the one with the weakest
+ * evidence first (a forecast before a measurement, then the smaller estimate): at most one try per member, and never a
+ * set already measured.
  */
 export async function maybeQueueStack(d: { cfg: LoomConfig; git: Git; ledger?: Ledger; startRunner?: () => void }): Promise<{ trial: string; ids: string[]; skipped: string[] } | undefined> {
   const { cfg, git } = d;
@@ -115,29 +122,46 @@ export async function maybeQueueStack(d: { cfg: LoomConfig; git: Git; ledger?: L
   if (inFlight(cfg.stateDir).some((i) => i.input.stack?.length)) return undefined; // one stack at a time
   const all = rows(cfg.stateDir);
   const voided = new Set(all.flatMap((r) => (r.op === "void" ? [r.trial] : [])));
-  const lost = new Set(all.flatMap((r) => (r.op === "done" && !r.kept && r.champion === champ.label && !voided.has(r.trial) ? [setKey(r.ids)] : [])));
-  // Env: the current champion's knobs plus each member's own change (not the knobs it carried when it was parked).
-  const built = stackEnv(championEnv(d.ledger ?? ({ query: () => [] } as unknown as Ledger), champ), s.entries.map((e) => ({ id: e.id, diff: memberDiff(d.ledger, e) })));
-  const env = built.env;
-  const usable = s.entries.filter((e) => built.usable.includes(e.id));
-  const applied = await git.applyChanges(champ.commit, usable.map((e) => ({ from: e.base.commit, to: e.commit })), "refs/loom-distro/stack/candidate", `stack of ${usable.length} exact changes on ${champ.label}`);
-  const members = usable.filter((_, i) => !applied.skipped.includes(i));
+  const sdk = sdkVersion(cfg.venv);
+  const entryOf = new Map(all.flatMap((r) => (r.op === "park" ? [[r.entry.id, impl(d.ledger, r.entry)] as const] : [])));
+  const here = all.flatMap((r) => (r.op === "done" && !r.kept && r.champion === champ.label && (!r.sdk || !sdk || r.sdk === sdk) ? [{ set: r.ids.flatMap((id) => entryOf.get(id) ?? []), voided: voided.has(r.trial) }] : []));
+  const within = (a: string[], b: string[]) => a.every((x) => b.includes(x));
+  const lost = here.flatMap((r) => (!r.voided && r.set.length ? [r.set] : []));
+  // A lost set that was a stack of its own, not a try with a member left out of a larger one (voided or not).
+  const whole = lost.filter((m) => !here.some((o) => o.set.length > m.length && within(m, o.set)));
+  const weakest = [...s.entries].sort((a, b) => Number(a.from === "measured") - Number(b.from === "measured") || a.estimatePct - b.estimatePct);
+  let pick: { out?: StackEntry; env: Record<string, string>; commit: string; members: StackEntry[] } | undefined;
+  for (const out of [undefined, ...weakest]) {
+    const entries = s.entries.filter((e) => e !== out);
+    // Env: the current champion's knobs plus each member's own change (not the knobs it carried when it was parked).
+    const built = stackEnv(championEnv(d.ledger ?? ({ query: () => [] } as unknown as Ledger), champ), entries.map((e) => ({ id: e.id, diff: memberDiff(d.ledger, e) })));
+    const usable = entries.filter((e) => built.usable.includes(e.id));
+    const applied = await git.applyChanges(champ.commit, usable.map((e) => ({ from: e.base.commit, to: e.commit })), "refs/loom-distro/stack/candidate", `stack of ${usable.length} exact changes on ${champ.label}`);
+    const members = usable.filter((_, i) => !applied.skipped.includes(i));
+    const set = members.map((e) => impl(d.ledger, e));
+    if (members.length < 2 && !out) break; // nothing to leave out of a stack that does not go together
+    // No set is measured twice; and while everything parked still holds a whole stack that lost, a member is left out.
+    if (members.length < 2 || lost.some((m) => m.length === set.length && within(m, set)) || (!out && whole.some((m) => within(m, set)))) continue;
+    pick = { ...(out ? { out } : {}), env: built.env, commit: applied.commit, members };
+    break;
+  }
+  if (!pick) return undefined;
+  const { members, env } = pick;
   const skipped = s.entries.filter((e) => !members.includes(e)).map((e) => e.id);
-  if (members.length < 2 || lost.has(setKey(members.map((e) => e.id)))) return undefined;
   const trial = `t${updateState(cfg.stateDir, (x) => {
     x.trialSeq = (x.trialSeq ?? 0) + 1;
   }).trialSeq!}`;
-  await git.setRef(`refs/loom-distro/trials/${trial}`, applied.commit);
+  await git.setRef(`refs/loom-distro/trials/${trial}`, pick.commit);
   const input: TryInput = {
     lever: `stack: ${members.map((e) => e.lever).join(" + ")}`.slice(0, 200),
     ...(s.focus ? { focus: s.focus } : {}),
-    hypothesis: `${members.length} parked exact changes together (${members.map((e) => `${e.id} +${e.estimatePct.toFixed(2)}%`).join(", ")}); decided only by this trial's own measurement`,
+    hypothesis: `${members.length} parked exact changes together (${members.map((e) => `${e.id} +${e.estimatePct.toFixed(2)}%`).join(", ")})${pick.out ? `, leaving out ${pick.out.id} after a stack lost` : ""}; decided only by this trial's own measurement`,
     exact: true,
     stack: members.map((e) => e.id),
     ...(members.some((e) => e.ideas.length) ? { idea: [...new Set(members.flatMap((e) => e.ideas))] } : {}),
   };
-  const hash = crypto.createHash("sha256").update(`${applied.commit}:${JSON.stringify(Object.entries(env).sort())}`).digest("hex");
-  const frozen: Frozen = { trial, hash, commit: applied.commit, env, submittedAt: new Date().toISOString(), base: { label: champ.label, commit: champ.commit }, flying: inFlight(cfg.stateDir).map((i) => ({ trial: i.frozen.trial, commit: i.frozen.commit, base: i.frozen.base?.commit })) };
+  const hash = crypto.createHash("sha256").update(`${pick.commit}:${JSON.stringify(Object.entries(env).sort())}`).digest("hex");
+  const frozen: Frozen = { trial, hash, commit: pick.commit, env, submittedAt: new Date().toISOString(), base: { label: champ.label, commit: champ.commit }, flying: inFlight(cfg.stateDir).map((i) => ({ trial: i.frozen.trial, commit: i.frozen.commit, base: i.frozen.base?.commit })) };
   enqueue(cfg.stateDir, { frozen, input });
   d.startRunner?.();
   return { trial, ids: members.map((e) => e.id), skipped };
@@ -161,9 +185,9 @@ export async function parkUnderMde(d: { cfg: LoomConfig; ledger: Ledger; git: Gi
 const ideaList = (input: TryInput) => (input.idea === undefined ? [] : Array.isArray(input.idea) ? input.idea : [input.idea]);
 
 /** A stack trial's verdict: kept, its members leave the stack; not kept, they stay parked and this set is not retried
- * against this champion. */
-export function recordStackResult(stateDir: string, ids: string[], trial: string, kept: boolean, champion: string): void {
-  append(stateDir, { op: "done", ids, trial, kept, champion, ts: new Date().toISOString() });
+ * against this champion on this SDK. */
+export function recordStackResult(stateDir: string, ids: string[], trial: string, kept: boolean, champion: string, sdk?: string): void {
+  append(stateDir, { op: "done", ids, trial, kept, champion, ...(sdk ? { sdk } : {}), ts: new Date().toISOString() });
 }
 
 /**

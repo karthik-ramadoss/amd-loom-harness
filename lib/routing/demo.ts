@@ -4,6 +4,7 @@
  * no network, and nothing outside a temporary folder. The same scenarios are checked by test/routing-demo.test.ts.
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,6 +14,7 @@ import type { Evidence, EvidenceKind } from "./adaptive.ts";
 import { entries, readRows, remaining } from "./budget.ts";
 import { appendCampaign } from "./campaign.ts";
 import { type Decision, type Request, budgetPolicy } from "./decide.ts";
+import type { Proof } from "./proof.ts";
 import { decisionLine, formatEconomics, formatReview, groupStats } from "./report.ts";
 import { type Probe, type RuntimeRouting, routingContext } from "./resolve.ts";
 import { type RunDeps, type Used, finish, laneState, route } from "./run.ts";
@@ -113,10 +115,18 @@ function stage(dir: string, say: (s: string) => void): Demo {
 const cheap = (o: Used = {}): Used => ({ requests: [{ input: 150_000, cacheRead: 1_200_000, output: 40_000 }], wallMinutes: 20, ...o });
 const deep = (o: Used = {}): Used => ({ requests: [{ input: 250_000, cacheRead: 900_000, output: 60_000, reasoning: 45_000 }], wallMinutes: 35, ...o });
 
+/** What a checked proof leaves on record (lib/routing/proof.ts), made up like the rest. */
+function madeUpProof(dir: string): Proof {
+  const file = path.join(dir, "weights-once.json");
+  fs.writeFileSync(file, "made up\n");
+  const of = { path: file, sha256: createHash("sha256").update("made up\n").digest("hex") };
+  return { ts: START, files: [of], device: "gpu0", group: "all", targetPct: 60, todayNs: 10_000_000, leastNs: 6_250_000, checker: of };
+}
+
 /** The campaign of the specification: analysis, mechanism, admission, variants, a surprise, its cause, a review, more. */
 function campaign(s: Demo): Record<string, unknown> {
   const l = s.lane("decode", { budgets: { campaign: { usd: 60, gpuMinutes: 240 } }, checkpoints: ["+5% decode_tps"] });
-  appendCampaign(l.stateDir, { type: "bound", id: "weights-once", ts: START, subject: { metric: "decode_tps", workload: SUBJECT.workload, hardware: SUBJECT.hardware, semantics: SUBJECT.semantics, region: "program", name: SUBJECT.name }, ceiling: "fundamental", basis: "proven", ms: 1000 / 160, assumptions: [{ text: "every weight is read once per token from memory", holds: true }], refs: ["proofs/weights-once"] });
+  appendCampaign(l.stateDir, { type: "bound", id: "weights-once", ts: START, subject: { metric: "decode_tps", workload: SUBJECT.workload, hardware: SUBJECT.hardware, semantics: SUBJECT.semantics, region: "program", name: SUBJECT.name }, ceiling: "fundamental", basis: "proven", ms: 1000 / 160, assumptions: [{ text: "every weight is read once per token from memory", holds: true }], refs: ["proofs/weights-once"], proof: madeUpProof(l.stateDir) });
   s.say("1. The strategist analyses the lane.");
   const analyse = l.ask({ role: "bottleneck-decomposition", task: "What limits decode, and what is known about it?" }, cheap({ result: "useful", kind: "analysis", refs: ["profile:p1"] }));
   s.say("2. No known mechanism gets further: a new one is derived, and reviewed by another model.");

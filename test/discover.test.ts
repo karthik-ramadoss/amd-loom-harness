@@ -419,6 +419,9 @@ test("3. dropping an order edge shortens the step; dropping a data or sync edge 
   // Dropping a sync edge must also be refused
   m.edges[1].kind = "sync";
   assert.throws(() => replay(m, table, { dropEdges: ["e_data"] }), /sync.*edge|only order/i);
+  // A sync edge goes only by a reference that says it is one (a change declaring that it removes the synchronization).
+  assert.throws(() => replay(m, table, { dropEdges: [{ from: "arm_b", to: "tail" }], allowOverlap: true }), /sync.*edge|only order/i);
+  assert.equal(replay(m, table, { dropEdges: [{ from: "arm_b", to: "tail", kind: "sync" }], allowOverlap: true }).stepUs.mean, 160);
 
   // Exclusive device: two independent 10 us nodes on dev0 give 20 us with and without order edge
   const mExcl = baseModel();

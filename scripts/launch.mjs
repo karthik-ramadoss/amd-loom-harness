@@ -101,6 +101,11 @@ usage:
                               lanes again with --continue; install prints the systemd commands (runs nothing)
   loom-pi queue [add TITLE [--detail TEXT] [--goal TEXT] [--metric M --target T] [--constraints TEXT] [--bound TEXT] [--at N] | move ID N | drop ID | reopen ID]
                               the work queue the agent follows, in order (no arguments: list it)
+  loom-pi work [--all] [--json] [--independent] | take ID | say ID DISPOSITION [--ref R]... [--until WHAT] WHY
+                              what there is to work on, best first, from everything on record, with the reasons: ideas,
+                              techniques, proposals, findings, the parts with room, missing measurements. take: claim
+                              it against the lanes beside this one and print what to do. say: accepted, queued,
+                              requires-verification, rejected, superseded or deferred, and why
   loom-pi row [add FILE | list | move NAME POSITION | drop NAME | pause [REASON] | resume | run [--once]]
                               ordered row of reviewed jobs; nothing starts unless row run is invoked
   loom-pi events [--wait] [--from N] [--type T]... [--timeout MIN] [--json]
@@ -258,7 +263,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -559,7 +564,8 @@ async function routingIo(cwd, rawCfg, flags) {
   // A model's own shell has LOOM_DISTRO_ROOT from the launcher: what it says needs refs, and it cannot pause the lane.
   const by = process.env.LOOM_DISTRO_ROOT ? "agent" : "user";
   const { Trace } = await import("../lib/trace.ts");
-  return { ctx: at(), stateDir: cfg.stateDir, lane: workspaceTag(cfg.workspace), project: path.basename(path.dirname(cfg.workspace)), trace: new Trace(cfg.traceDir, { session: "routing" }), by, out: (s) => console.log(s), other: (o) => at(Object.fromEntries(Object.entries(o).filter(([, v]) => v))) };
+  const { worldOf } = await import("../lib/routing/slots.ts");
+  return { ctx: at(), stateDir: cfg.stateDir, world: worldOf(cfg), lane: workspaceTag(cfg.workspace), project: path.basename(path.dirname(cfg.workspace)), trace: new Trace(cfg.traceDir, { session: "routing" }), by, out: (s) => console.log(s), other: (o) => at(Object.fromEntries(Object.entries(o).filter(([, v]) => v))) };
 }
 
 /** Pull `--flag VALUE` and bare `--flag` options out of the rest arguments. */
@@ -747,7 +753,9 @@ async function doPane(opts, cwd) {
     const cli = cfg && (route ? (route.backend === "pi" ? undefined : route.backend) : (opts.cli ?? (cfg.agents.cli === "pi" ? undefined : cfg.agents.cli)));
     if (route) {
       console.log(`${target}: ${route.role} on ${route.model} (${route.backend}, ${route.cliModel}, ${route.effort}), preset ${route.preset}${route.fallback ? `; FALLBACK ${route.fallback.from} -> ${route.fallback.to}: ${route.fallback.reason}` : ""}`);
-      const no = cfg && (await import("../lib/routing/lanerun.ts")).laneRefusal(cfg, { role: route.role, coverage: route.coverage, ...(opts.overrideBudget ? { override: {} } : {}) }, { env: { ...process.env, ...routed.env } });
+      const L = await import("../lib/routing/lanerun.ts");
+      if (cfg) await L.endDead(cfg, { env: { ...process.env, ...routed.env } }).catch((e) => console.error(`loom-pi: an earlier session's budget: ${e.message}`));
+      const no = cfg && L.laneRefusal(cfg, { role: route.role, coverage: route.coverage, ...(opts.overrideBudget ? { override: {} } : {}) }, { env: { ...process.env, ...routed.env } });
       if (no) throw new Error(`${target} is not started (routing): ${no}`);
       if (routed.plain) console.log(`${target}: a plain pane runs without the harness, so its use is not charged to a budget`);
     }
@@ -896,6 +904,43 @@ async function doQueue(opts, cwd) {
   else if (sub) throw new Error("usage: loom-pi queue [add TITLE [--detail TEXT] [--goal TEXT] [--metric M --target T] [--constraints TEXT] [--bound TEXT] [--at N] | move ID N | drop ID | reopen ID]");
   const list = q.formatQueue(q.items(cfg.stateDir), { detail: true });
   console.log(list.length ? list.join("\n") : "the queue is empty");
+}
+
+async function doWork(opts, cwd) {
+  const { loadConfig } = await import("../lib/config.ts");
+  const { sdkVersion } = await import("../lib/conditions.ts");
+  const { Ledger } = await import("../lib/ledger.ts");
+  const { modeOf } = await import("../lib/neverpark.ts");
+  const { readState } = await import("../lib/state.ts");
+  const { formatWork, workList } = await import("../lib/work.ts");
+  const ws = await import("../lib/workstate.ts");
+  const cfg = loadConfig(findWorkspace(cwd));
+  const o = options(opts.rest, ["--ref", "--until"], ["--all", "--json", "--independent"]);
+  const [sub, id, ...rest] = o._;
+  const list = workList(cfg, new Ledger(cfg.ledgerPath), { independent: !!o["--independent"] });
+  const find = () => list.find((w) => w.id === id) ?? fail(`no such item: ${id ?? ""} (loom-pi work --all lists them)`);
+  const fail = (m) => {
+    throw new Error(m);
+  };
+  if (sub === "take") {
+    const w = find();
+    if (w.held) fail(`${w.id} is not offered now: ${w.held}`);
+    if (w.topic && !ws.claim(cfg.workspace, { topic: w.topic }, new Date())) fail(`${w.id}: another lane has just taken it`);
+    return void console.log(`${w.how}\n${w.id}: ${w.why}`);
+  }
+  if (sub === "say") {
+    const [disposition, ...why] = rest;
+    const sdk = sdkVersion(cfg.venv), champion = readState(cfg.stateDir).champion?.label;
+    // An objection is a finding: its decision is kept under one name.
+    const key = find().id.replace(/^objection:/, "finding:");
+    ws.dispose(cfg.stateDir, { ts: new Date().toISOString(), id: key, disposition, why: why.join(" "), by: process.env.LOOM_DISTRO_ROOT ? "agent" : "user", ...(o["--ref"] ? { refs: o["--ref"] } : {}), ...(o["--until"] ? { until: o["--until"][0] } : {}), ...(champion ? { champion } : {}), ...(sdk ? { sdk } : {}) });
+    return void console.log(`${id}: ${disposition}: ${why.join(" ")}`);
+  }
+  if (sub) fail("usage: loom-pi work [--all] [--json] [--independent] | take ID | say ID DISPOSITION [--ref R]... [--until WHAT] WHY");
+  if (o["--json"]) return void console.log(JSON.stringify(list, null, 2));
+  const m = modeOf(cfg);
+  console.log(`mode ${m.mode}: ${[m.backlog ? "assigned work first (the queue, then the backlog)" : "the queue", m.registry ? "then the best of this list when nothing is assigned" : "nothing of this list is offered by itself"].join(", ")}`);
+  console.log(formatWork(list, { all: !!o["--all"] }));
 }
 
 async function doRow(opts, cwd) {
@@ -1147,6 +1192,7 @@ async function doHeadless(opts, cwd) {
     env: { ...p.env, LOOM_DISTRO_HEADLESS: "1", PI_OFFLINE: process.env.PI_OFFLINE },
     baseArgs: ["--mode", "json", "--session-dir", sessionDir, ...p.args],
     prompt: buildTaskPrompt(task, orientation),
+    budgetMs: totalMin ? totalMin * 60000 : undefined,
     deadlineMs: totalMin ? (totalMin * 1.5 + 60) * 60000 : undefined,
     log: (m) => console.error(`loom-pi: ${m}`),
     onEvent: (e) => {
@@ -1218,6 +1264,7 @@ async function laneStart(opts, cwd) {
   const { RUN_ENV, slotRouting } = await import("../lib/routing/slots.ts");
   const dir = findWorkspace(opts.dir ? path.resolve(cwd, opts.dir) : cwd);
   const env = { ...process.env, LOOM_ROUTING: JSON.stringify(runtimeRouting(opts.routing, process.env, dir)) };
+  await L.endDead(loadConfig(dir), { env }).catch((e) => console.error(`loom-pi: an earlier session's budget: ${e.message}`));
   L.syncLane(loadConfig(dir), { env });
   return {
     routeStart: (p, more = {}) => {
@@ -1268,6 +1315,7 @@ export async function main(argv) {
   if (opts.cmd === "tell") return doTell(opts, cwd);
   if (opts.cmd === "pane") return doPane(opts, cwd);
   if (opts.cmd === "queue") return doQueue(opts, cwd);
+  if (opts.cmd === "work") return doWork(opts, cwd);
   if (opts.cmd === "row") return doRow(opts, cwd);
   if (opts.cmd === "events") return doEvents(opts, cwd);
   if (opts.cmd === "release") return doRelease(opts, cwd);

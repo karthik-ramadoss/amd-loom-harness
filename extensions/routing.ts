@@ -18,7 +18,7 @@ import { sessionFile } from "../lib/host/launch.ts";
 import { post } from "../lib/inbox.ts";
 import { JobStore } from "../lib/jobs.ts";
 import { Ledger } from "../lib/ledger.ts";
-import { pauseRun } from "../lib/pause.ts";
+import { holdsWork, pauseRun } from "../lib/pause.ts";
 import { DIRECTIONS } from "../lib/routing/adaptive.ts";
 import { type Handoff, formatHandoff, handoffErrors } from "../lib/routing/handoff.ts";
 import { type LaneSession, chargeLane, seenNow, transitionText } from "../lib/routing/lanerun.ts";
@@ -45,6 +45,8 @@ export default function (pi: ExtensionAPI) {
   let lastMs = 0;
   let charging = false;
   let seen: number | undefined;
+  let warned = false;
+  let timer: NodeJS.Timeout | undefined;
 
   const sessionNow = (): LaneSession | undefined => {
     if (!process.env.LOOM_HOSTED) {
@@ -72,8 +74,12 @@ export default function (pi: ExtensionAPI) {
       const c = await chargeLane(cfg, { id: process.env[RUN_ENV], session, final: o.final, seen }, { trace: getTrace() });
       if (!c || o.final) return;
       seen = c.seen;
+      if (c.nearly && !warned) {
+        warned = true;
+        post(cfg.stateDir, `Routing: most of what this session may use is spent (${c.nearly}). Hand over the open question that matters most while you can (loom_handoff, loom_round), and write down what would be lost: the lane pauses when the rest is spent.`, { from: "routing" });
+      }
       if (c.spent) {
-        await pauseRun(cfg, { run: defaultRunner, store: new JobStore(path.join(cfg.stateDir, "jobs")) }, { reason: `routing budget spent: ${c.spent}. Everything is kept; loom-pi resume goes on once the budget in loom-distro.json (routing.budgets) has room, or after the operator's loom-pi routing override` });
+        if (!holdsWork(cfg.stateDir)) await pauseRun(cfg, { run: defaultRunner, store: new JobStore(path.join(cfg.stateDir, "jobs")) }, { reason: `routing budget spent: ${c.spent}. Everything is kept; loom-pi resume goes on once the budget in loom-distro.json (routing.budgets) has room, or after the operator's loom-pi routing override` });
         return;
       }
       const t = transitionText(c);
@@ -102,6 +108,10 @@ export default function (pi: ExtensionAPI) {
     piId = ctx.sessionManager?.getSessionId?.();
     lastMs = 0;
     seen = seenNow(cfg.stateDir);
+    // A turn can last for hours and a lane can wait for one: both are charged, and neither looks like a session that died.
+    clearInterval(timer);
+    timer = setInterval(() => void charge({ now: true }), CHARGE_EVERY_MS);
+    timer.unref();
   });
   // A change to what trust rests on is reviewed by another model before it is measured (docs/routing.md "Review").
   pi.on("tool_call", async (event: any) => {
@@ -117,7 +127,10 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("turn_end", () => charge());
   // Another session in the same lane (/new, /resume, /fork) or a reload goes on with the run.
-  pi.on("session_shutdown", (e: any) => charge(["new", "resume", "fork", "reload"].includes(e?.reason) ? { now: true } : { final: true }));
+  pi.on("session_shutdown", (e: any) => {
+    clearInterval(timer);
+    return charge(["new", "resume", "fork", "reload"].includes(e?.reason) ? { now: true } : { final: true });
+  });
 
   const list = (d: string) => Type.Optional(Type.Array(Type.String(), { description: d }));
   pi.registerTool({
@@ -183,7 +196,7 @@ export default function (pi: ExtensionAPI) {
         const files = (await trustedChanges(cfg, new Git(defaultRunner, cfg.workspace))).filter((t) => sheet.sources?.some((x: string) => x.includes(t.file)));
         if (files.length) recordReview(cfg.stateDir, { ts: new Date().toISOString(), decision: d.id, model: d.model!, answer: prep.file, files });
       }
-      new Ledger(cfg.ledgerPath).append({ kind: "consult", label: `${role}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, verdict: "started" });
+      new Ledger(cfg.ledgerPath).append({ kind: "consult", label: `${role}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, run: d.id, verdict: "started" });
       return text(`${d.id}: ${d.role} on ${d.model} (${d.backend}, ${d.effort}${d.level ? `, escalation level ${d.level}` : ""}) is working on it in the background (job ${job}): ${d.reasons.join("; ")}. Its answer arrives as a message and is saved to ${prep.file}; do not poll.`, { job, decision: d.id, id: prep.id });
     },
   });

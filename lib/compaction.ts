@@ -16,7 +16,8 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { capVerdict, formatEnvDiff, type Ledger, type LedgerEntry, type NoteKind, type Outcome } from "./ledger.ts";
+import { capVerdict, type Conditions, formatEnvDiff, type Ledger, type LedgerEntry, type NoteKind, type Outcome } from "./ledger.ts";
+import { type PartsNote, partsError, partsText } from "./parts.ts";
 import type { ForecastBasis, ForecastOutcome, ForecastSpec } from "./forecast.ts";
 import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
@@ -210,6 +211,16 @@ export interface NoteParams {
   target?: string;
   /** For a ceiling: the measured percent of the hardware ceiling (bandwidth or compute) the target reaches. */
   ceilingPct?: number;
+  /** For a profile or ceiling: the part's time, what of it is exposed, and the whole they are part of (lib/parts.ts). */
+  timeMs?: number;
+  exposedMs?: number;
+  wallMs?: number;
+  spreadPct?: number;
+  parts?: PartsNote["parts"];
+  workload?: string;
+  /** What it was measured with and on which champion: the harness's own knowledge, never the model's. */
+  conditions?: Conditions;
+  vs?: string;
   /** For an idea: the end-to-end gain expected, percent on a metric (ranks it when it has no single hot spot). */
   expectedGainPct?: number;
   metric?: string;
@@ -248,6 +259,17 @@ const threadFields = (p: NoteParams) =>
 const MAX_NOTE = 1200;
 const MAX_HANDOFF = 3000;
 
+/** The times a profile or ceiling note gives; throws when they cannot be used. */
+function partsOf(p: NoteParams): PartsNote | undefined {
+  const one = p.target && p.timeMs !== undefined ? [{ name: p.target, timeMs: p.timeMs, ...(p.exposedMs !== undefined ? { exposedMs: p.exposedMs } : {}), ...(p.ceilingPct !== undefined ? { ceilingPct: p.ceilingPct } : {}) }] : undefined;
+  const parts = p.parts ?? one;
+  if (p.kind === "ceiling" && !parts) return undefined;
+  const note = { metric: p.metric ?? "dec_tps", wallMs: p.wallMs!, ...(p.workload ? { workload: p.workload } : {}), ...(p.spreadPct !== undefined ? { spreadPct: p.spreadPct } : {}), parts: parts! };
+  const bad = partsError(note);
+  if (bad) throw new Error(`kind ${p.kind} needs ${bad}`);
+  return note;
+}
+
 /** Validate and record a note or lever conclusion. Throws with a message the model can act on. */
 export function recordNote(ledger: Ledger, p: NoteParams): LedgerEntry {
   const text = (p.text ?? "").trim();
@@ -264,13 +286,15 @@ export function recordNote(ledger: Ledger, p: NoteParams): LedgerEntry {
     }
     return ledger.append({ kind: "lever", lever: p.lever, outcome, reason: text || undefined, evidence: p.evidence, ...(expectedGain ? { expectedGain } : {}), ...(p.artifact ? { artifact: p.artifact } : {}), ...leverFields(p), ...threadFields(p) });
   }
-  if (!text) throw new Error("`text` is required");
+  const profile = p.kind === "profile" || p.kind === "ceiling" ? partsOf(p) : undefined;
+  if (p.kind === "profile" && !p.evidence) throw new Error("kind profile needs `evidence`: the recording or log the times come from");
+  if (!text && !profile) throw new Error("`text` is required");
   if (p.kind === "ceiling" && (!p.target || !(typeof p.ceilingPct === "number" && p.ceilingPct > 0 && p.ceilingPct <= 150) || !p.evidence)) {
     throw new Error("kind ceiling needs `target` (the kernel or family), `ceilingPct` (measured percent of its bandwidth or compute ceiling) and `evidence` (the microbenchmark or roofline numbers)");
   }
   const max = p.kind === "handoff" ? MAX_HANDOFF : MAX_NOTE;
   if (text.length > max) throw new Error(`${p.kind} notes are limited to ${max} characters (got ${text.length}); say it shorter`);
-  return ledger.append({ kind: "note", noteKind: p.kind, text, evidence: p.evidence, supersedes: p.supersedes, lever: p.lever, ...(p.target ? { target: p.target } : {}), ...(p.kind === "ceiling" ? { ceilingPct: p.ceilingPct } : {}), ...(expectedGain ? { expectedGain } : {}), ...(p.artifact ? { artifact: p.artifact } : {}), ...(p.kind === "idea" ? leverFields(p) : {}), ...threadFields(p) });
+  return ledger.append({ kind: "note", noteKind: p.kind, text: text || partsText(profile!).slice(0, max), evidence: p.evidence, supersedes: p.supersedes, lever: p.lever, ...(p.target ? { target: p.target } : {}), ...(p.kind === "ceiling" ? { ceilingPct: p.ceilingPct } : {}), ...(profile ? { profile } : {}), ...((p.kind === "ceiling" || profile) && p.conditions ? { conditions: p.conditions } : {}), ...((p.kind === "ceiling" || profile) && p.vs ? { vs: p.vs } : {}), ...(expectedGain ? { expectedGain } : {}), ...(p.artifact ? { artifact: p.artifact } : {}), ...(p.kind === "idea" ? leverFields(p) : {}), ...threadFields(p) });
 }
 
 /* ------------------------------------------------------------------------------------------ */

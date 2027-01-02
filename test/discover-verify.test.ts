@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { analyzeLimits, type GroupLimitSpec } from "../lib/discover/limits.ts";
 import { MODEL_FORMAT_VERSION, type ExecutionModel, type Quantity, parseTable } from "../lib/discover/model.ts";
 import { buildCertV2, formatVerifyReport, resolveChecker, verifyLimits } from "../lib/discover/verify.ts";
-import { tmp } from "./helpers.ts";
+import { makeFakeChecker, tmp } from "./helpers.ts";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const LAUNCH = path.join(REPO, "scripts/launch.mjs");
@@ -33,44 +33,6 @@ const mkModel = (nodes: ExecutionModel["nodes"], edges: ExecutionModel["edges"],
   devices: devices ?? [...new Set(nodes.map((n) => n.device))].map((id) => ({ id, kind: "gpu" as const, exclusive: true, capacities: {} })),
   nodes, edges, residents: [], assumptions: [],
 });
-
-function makeFakeChecker(dir: string, mode: "accept" | "refuse" | "mismatch"): string {
-  const fp = path.join(dir, `fake_${mode}.mjs`);
-  const body = `#!/usr/bin/env node
-import fs from "node:fs";
-const toks = fs.readFileSync(process.argv[2], "utf-8").trim().split(/\\s+/);
-if (toks[0] !== "v2") { console.error("parse error"); process.exit(2); }
-let i = 1; const next = () => BigInt(toks[i++]);
-const N = Number(next()), E = Number(next()), C = Number(next()), S = Number(next()), P = next();
-const preds = Array.from({ length: N }, () => []);
-for (let e = 0; e < E; e++) { const a = Number(next()), b = Number(next()); preds[b].push(a); }
-const ord = Array.from({ length: N }, () => Number(next()));
-const ch = new Set(Array.from({ length: C }, () => Number(next())));
-let tot = 0n, base = 0n;
-for (let s = 0; s < S; s++) {
-  const ns = Array.from({ length: N }, () => next());
-  const lim = next(), lam = next(), k = Number(next());
-  let wt = 0n, wk = 0n;
-  for (let j = 0; j < k; j++) {
-    const w = next(), len = Number(next()); wt += w;
-    let ks = 0n; for (let t = 0; t < len; t++) { const u = Number(next()); if (!ch.has(u)) ks += ns[u]; }
-    wk += w * ks;
-  }
-  tot += (wk + lam * lim) / wt;
-  const end = new Array(N).fill(0n); let ms = 0n;
-  for (const u of ord) { let st = 0n; for (const p of preds[u]) if (end[p] > st) st = end[p]; end[u] = st + ns[u]; if (end[u] > ms) ms = end[u]; }
-  base += ms;
-}
-const mode = ${JSON.stringify(mode)};
-if (mode === "refuse") { console.log(\`check=false nodes=\${N} changed=\${C} steps=\${S}/\${S} percent=\${P} chain_ns=\${tot} today_ns=\${base}\`); process.exit(1); }
-const ok = mode === "accept" ? base * 100n < tot * (100n + P) : true;
-const outTot = mode === "mismatch" ? tot + 999999n : tot;
-console.log(\`check=\${ok} nodes=\${N} changed=\${C} steps=\${S}/\${S} percent=\${P} chain_ns=\${outTot} today_ns=\${base}\`);
-if (!ok) process.exit(1);
-`;
-  fs.writeFileSync(fp, body, { mode: 0o755 });
-  return fp;
-}
 
 function chain4Model() {
   const nodes = [mkNode("p0", "dev0", "fixed"), mkNode("g1", "dev0", "target"), mkNode("g2", "dev0", "target"), mkNode("p1", "dev0", "fixed")];

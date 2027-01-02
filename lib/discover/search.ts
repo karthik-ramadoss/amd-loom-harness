@@ -1,5 +1,5 @@
 /** Backwards branch-and-bound search, minimal sets, sensitivity, and Rule 6 enablers (`Step 2b`). */
-import { type BoundSpec, type Change, type ChangesFile, type Effect, type ModelCtx, type SetEvalResult, checkChanges, effScale, evalSet, fastPerStepUs, forecastVal, isShareUnit, prepModel, resolveTargets, stepMatches, toCandidate } from "./changes.ts";
+import { type BoundSpec, type Change, type ChangesFile, type Effect, type ModelCtx, type SetEvalResult, checkChanges, effScale, evalSet, fastPerStepUs, forecastVal, isShareUnit, notModelled, prepModel, resolveTargets, stepMatches, toCandidate } from "./changes.ts";
 import { type CertAssumption, type EvidenceClass, type EvidenceScope, type Workload, classify, escapes, levelToClass, mayPrune } from "./evidence.ts";
 import { type GroupLimitSpec, analyzeLimits } from "./limits.ts";
 import { type MissingReport, computeMissing } from "./missing.ts";
@@ -13,7 +13,7 @@ export interface MinimalSetEntry { ids: string[]; gainPct: { lo: number; mid: nu
 export interface ChangeSummary {
   id: string; text: string; optional: boolean;
   result: Record<number, { status: "reaches" | "excluded" | "unlikely" | "infeasible" | "unknown"; text: string; maxGainPct: number | null; class: EvidenceClass; scope: EvidenceScope }>;
-  worth: { status: "examined" | "not examined"; aloneGainPct: { lo: number; mid: number; hi: number } | null; bestSetWith: { ids: string[]; gainPct: number } | null; bestSetWithout: { ids: string[]; gainPct: number } | null; inTargetSets: Record<number, string[][]>; frees: { memoryBytes: Record<string, number>; conditions: string[]; breaks: string[] }; opensWayFor: Record<number, string[]>; onTopOf: Record<string, number | null>; };
+  worth: { status: "examined" | "not examined"; aloneGainPct: { lo: number; mid: number; hi: number } | null; bestSetWith: { ids: string[]; gainPct: number } | null; bestSetWithout: { ids: string[]; gainPct: number } | null; inTargetSets: Record<number, string[][]>; frees: { memoryBytes: Record<string, number>; conditions: string[]; breaks: string[] }; opensWayFor: Record<number, string[]>; enables: Array<{ id: string; gainPct: number | null }>; overlaps: string[]; notModelled: string[]; onTopOf: Record<string, number | null>; };
 }
 export interface TargetSearchResult { targetPct: number; verdict: TargetVerdict; class: EvidenceClass; scope: EvidenceScope; reason: string; minimalSets: MinimalSetEntry[]; bestSet: MinimalSetEntry | null; coverage: number; maxOpenBoundPct: number | null; nodesVisited: number; nodesPruned: number; certificates: PruneCertificate[]; missing: MissingReport | null; }
 export interface WithoutDiff { dropped: string[]; byTarget: Record<number, { reopened: boolean; beforeVerdict: TargetVerdict; afterVerdict: TargetVerdict; addedSets: string[][]; removedSets: string[][] }>; }
@@ -55,7 +55,7 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
   const mkCert = (cls: EvidenceClass, boundNs: number, boundGainPct: number, reason: string, assumptions: CertAssumption[]): PruneCertificate => ({ node: { used: [...U].sort(), excluded: [...X].sort(), open: [...O].sort() }, class: cls, scope: "traces", boundGainPct, todayNs, boundNs, targetNs, reason, assumptions });
   if (!closeNode(U, X, O, byId)) return { prune: true, boundGainPct: -Infinity, cls: "proven", cert: mkCert("proven", Infinity, -Infinity, "needs/excludes conflict", []) };
   const uList = [...U].map((id) => byId.get(id)!), oList = [...O].map((id) => byId.get(id)!), uoList = [...uList, ...oList];
-  if (uoList.some((c) => c.unknownEffects?.length)) return { prune: false, boundGainPct: Infinity, cls: "unknown" };
+  if (uoList.some((c) => c.unknownEffects?.length || c.effects.some((e) => notModelled(ctx, file, c, e) && !resolveTargets(ctx, e.target).length))) return { prune: false, boundGainPct: Infinity, cls: "unknown" };
   const useB = (b: BoundSpec | undefined, cid: string, key?: string) => boundUsable(b, cid, uoList, cands, allParts, without, key ? badBounds.has(key) : false);
   const whenPoss = (w?: Effect["when"]) => (!w?.allOf || w.allOf.every((id) => U.has(id) || O.has(id))) && (!w?.noneOf || w.noneOf.every((id) => !U.has(id)));
   const whenGuar = (w?: Effect["when"]) => (!w?.allOf || w.allOf.every((id) => U.has(id))) && (!w?.noneOf || w.noneOf.every((id) => !U.has(id) && !O.has(id)));
@@ -100,6 +100,7 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
   };
   const brokenOrder: EdgeRef[] = (dropAllOrder ? realOrder : realOrder.filter((e) => uoList.some((c) => (c.breaks ?? []).some((b) => b.kind === "order-kept" && ordHit(e, b.on))))).map((e) => ({ from: e.from, to: e.to, kind: "order" as const }));
   const dropEdges: Array<string | EdgeRef> = [...brokenOrder, ...uoList.flatMap((c) => c.dropEdges ?? [])];
+  if (dropEdges.some((r) => typeof r !== "string" && r.kind === "sync")) clsIn.push({ class: "conditional", reason: "synchronization removed" });
   const costByNode = new Map<string, Array<{ cid: string; e: Effect }>>();
   for (const c of uList) for (const e of c.effects) if (e.kind === "time" && e.atLeastCost && whenGuar(e.when) && !e.where) { const t = resolveTargets(ctx, e.target); if (t.length === 1) (costByNode.get(t[0]) ?? costByNode.set(t[0], []).get(t[0])!).push({ cid: c.id, e }); }
 
@@ -108,7 +109,8 @@ function nodeBound(ctx: ModelCtx, file: ChangesFile, U0: Set<string>, X0: Set<st
     const bf = sh.busFloors[n.id], disp = sh.dispFloorUs[n.id] ?? 0;
     if (disp > 0 && sh.dispFloorClass[n.id]) clsIn.push({ class: sh.dispFloorClass[n.id], reason: `disp ${n.id}` });
     const readsBroken = without.has("reads") || without.has("rate") || badFams.has(`${n.device}\0${n.group}`) || uoList.some((c) => breaksKind(c, "reads", [n.id, n.group]) || breaksKind(c, "rate", [n.device]) || (c.uses ?? []).some((u) => u.node === n.id && u.amount < 0));
-    const timeBroken = without.has("time-kept") || uoList.some((c) => breaksKind(c, "time-kept", [n.id, n.group]) || breaksKind(c, "overlap-free", [n.id, n.group, n.device]));
+    // Traffic nothing carries can move the part's time: it is held at its floor, not at its recorded time.
+    const timeBroken = [...(bytesByNode.get(n.id) ?? [])].some(([id, es]) => es.some((e) => notModelled(ctx, file, byId.get(id)!, e))) || without.has("time-kept") || uoList.some((c) => breaksKind(c, "time-kept", [n.id, n.group]) || breaksKind(c, "overlap-free", [n.id, n.group, n.device]));
     let floorScale = 1, hasFloor = false, fCol: Float64Array | null = null, fVal = 0, fUnit = 1;
     if (!readsBroken && (isColumnRef(n.floor) || n.floor.value !== null)) {
       const fc = levelToClass(n.floor.level, "bound"), bMap = bytesByNode.get(n.id), bIds = bMap ? [...bMap.keys()] : [];
@@ -227,6 +229,8 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
     else if (truncated) { verdict = "not found"; cls = "unknown"; reason = `stopped at ${maxNodes} nodes (${(coverage * 100).toFixed(1)}% covered)`; }
     else if (unprunedLeaves === 0) { verdict = "excluded"; cls = classify(certs.map((c) => ({ class: c.class, reason: c.reason }))).class; reason = certs[0]?.reason ?? "certified below target"; }
     else { verdict = "unlikely"; reason = bestSet ? `best set reaches +${bestSet.gainPct.mid.toFixed(2)}% (range +${bestSet.gainPct.lo.toFixed(2)}..+${bestSet.gainPct.hi.toFixed(2)}%)` : "no feasible set"; }
+    const unpriced = file.changes.filter((c) => c.effects.some((e) => notModelled(ctx, file, c, e))).map((c) => c.id);
+    if (!minimalSets.length && unpriced.length) reason += `; traffic of ${unpriced.join(", ")} is not modelled`;
     const weak = minimalSets.length > 0 && minimalSets.every((s) => s.gainPct.lo < targetPct);
     const missSets = feas.length ? feas.slice(0, 3).map((x) => x.ids) : fallbackSets(ctx, file, mand, byId, without, ref);
     const missing = (verdict !== "possible in the model" || weak) ? computeMissing(ctx, file, missSets, targetPct, [...certs, ...(famCerts[targetPct] ?? [])], without, { targetMs: targetUsFor(targetPct, ref) / ctx.table.steps / 1e3, refGainPct: (u) => gainFor(u, ref) }) : null;
@@ -240,27 +244,38 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
     const sel = new Set([...mand, c.id]), ev = closeNode(sel, new Set(), new Set(), byId) ? evalSet(ctx, file, sel, "mid", { without, fast: true }) : null;
     aloneMap.set(c.id, ev?.feasible ? { lo: g(evalSet(ctx, file, sel, "lo", { without, fast: true })), mid: g(ev), hi: g(evalSet(ctx, file, sel, "hi", { without, fast: true })) } : null);
   }
+  // What a change cannot be taken without, transitively: its `needs`, and (`conds`) whoever meets a condition one of its effects waits for.
+  const providers = (b: Change) => b.effects.flatMap((e) => { const id = e.requiresCondition, cd = b.conditions?.find((x) => x.id === id); return id && (!cd || cd.unmetByDefault) ? file.changes.filter((a) => cd?.satisfiedBy?.includes(a.id) || a.enablesConditions?.includes(id)).map((a) => a.id) : []; });
+  const restsOn = (id: string, conds: boolean, seen = new Set<string>()): Set<string> => { const b = byId.get(id)!; for (const p of [...b.needs, ...(conds ? providers(b) : [])]) if (!seen.has(p)) { seen.add(p); restsOn(p, conds, seen); } return seen; };
+  const needs = new Map(allIds.map((id) => [id, restsOn(id, false)])), rests = new Map(allIds.map((id) => [id, restsOn(id, true)]));
   const changes: ChangeSummary[] = file.changes.map((c) => {
     const resMap: ChangeSummary["result"] = {}, inTgt: Record<number, string[][]> = {}, opens: Record<number, string[]> = {}, alone = aloneMap.get(c.id) ?? null;
+    const dark = [...new Set(c.effects.filter((e) => notModelled(ctx, file, c, e)).map((e) => e.target))];
     for (const tp of targets) {
       const Ua = new Set([...mand, c.id]), nb = nodeBound(ctx, file, Ua, new Set(allIds.filter((x) => !Ua.has(x))), new Set(), tp, without, byId, cands, allParts, badFams, badBounds, ref);
       if (alone && alone.mid >= tp - 1e-9) resMap[tp] = { status: "reaches", text: `reaches +${tp}% alone (+${alone.mid.toFixed(2)}%)`, maxGainPct: alone.hi, class: "predicted", scope: "traces" };
       else if (nb.prune) resMap[tp] = { status: "excluded", text: `excluded alone for +${tp}%, at most +${Number.isFinite(nb.boundGainPct) ? nb.boundGainPct.toFixed(2) : "0"}% (${nb.cls}, scope: traces)`, maxGainPct: Number.isFinite(nb.boundGainPct) ? nb.boundGainPct : null, class: nb.cls, scope: "traces" };
+      else if (dark.length) resMap[tp] = { status: "unknown", text: `not modelled for +${tp}%: no modelled resource carries its traffic on ${dark.join(", ")}`, maxGainPct: null, class: "unknown", scope: "traces" };
       else if (!alone) resMap[tp] = { status: "infeasible", text: `infeasible alone for +${tp}%`, maxGainPct: null, class: nb.cls, scope: "traces" };
       else resMap[tp] = { status: "unlikely", text: `unlikely alone for +${tp}% (+${alone.mid.toFixed(2)}%)`, maxGainPct: Number.isFinite(nb.boundGainPct) ? nb.boundGainPct : alone.hi, class: "predicted", scope: "traces" };
+      for (const r of c.dropEdges ?? []) if (typeof r !== "string" && r.kind === "sync") resMap[tp].text += `, conditional on removing sync ${r.from}->${r.to}`;
       inTgt[tp] = targetRes[tp].minimalSets.filter((s) => s.ids.includes(c.id)).map((s) => s.ids);
-      opens[tp] = allIds.filter((b) => b !== c.id && (hitByTarget.get(tp) ?? []).some((h) => h.includes(c.id) && h.includes(b)) && (aloneMap.get(b)?.mid ?? -Infinity) < tp - 1e-9);
+      // What needs c is opened by it, however well it does once taken; what has no gain of its own is never what its dependents open.
+      opens[tp] = allIds.filter((b) => b !== c.id && (hitByTarget.get(tp) ?? []).some((h) => h.includes(c.id) && h.includes(b)) && (needs.get(b)!.has(c.id) || ((aloneMap.get(b)?.mid ?? -Infinity) < tp - 1e-9 && !(rests.get(c.id)!.has(b) && (aloneMap.get(b)?.mid ?? 0) <= 1e-9))));
     }
-    const onTopOf: Record<string, number | null> = {}, memFrees: Record<string, number> = {};
+    // Whatever rests on c, whether or not any target is reached: an enabler with no gain of its own is not worthless.
+    const enables = allIds.filter((b) => b !== c.id && rests.get(b)!.has(c.id)).map((b) => { const s = new Set([...mand, c.id, b]), ev = closeNode(s, new Set(), new Set(), byId) ? evalSet(ctx, file, s, "mid", { without, fast: true }) : null; return { id: b, gainPct: ev?.feasible ? g(ev) : null }; });
+    const onTopOf: Record<string, number | null> = {}, memFrees: Record<string, number> = {}, overlaps: string[] = [];
     if (examinedPairs) for (const o of allIds) if (o !== c.id) {
       const sO = new Set([...mand, o]), sOB = new Set([...mand, o, c.id]);
       const eO = closeNode(sO, new Set(), new Set(), byId) ? evalSet(ctx, file, sO, "mid", { without, fast: true }) : null;
       const eOB = closeNode(sOB, new Set(), new Set(), byId) ? evalSet(ctx, file, sOB, "mid", { without, fast: true }) : null;
       onTopOf[o] = eO?.feasible && eOB?.feasible ? g(eOB) - g(eO) : null;
+      if (eOB?.activeConditions.some((x) => x.id === `overlap:${c.id}:${o}` || x.id === `overlap:${o}:${c.id}`)) overlaps.push(o);
     }
     for (const e of c.effects) if (e.kind === "memory" && forecastVal(e, "mid") > 0) memFrees[e.target] = (memFrees[e.target] ?? 0) + forecastVal(e, "mid");
     const condFrees = [...new Set([...(c.enablesConditions ?? []), ...file.changes.flatMap((x) => (x.conditions ?? []).filter((cd) => cd.satisfiedBy?.includes(c.id)).map((cd) => cd.id))])];
-    return { id: c.id, text: c.text, optional: c.optional, result: resMap, worth: { status: examinedPairs ? "examined" : "not examined", aloneGainPct: alone, bestSetWith: feasList.find((f) => f.ids.includes(c.id)) ?? null, bestSetWithout: feasList.find((f) => !f.ids.includes(c.id)) ?? null, inTargetSets: inTgt, frees: { memoryBytes: memFrees, conditions: condFrees, breaks: (c.breaks ?? []).map((b) => `${b.kind}:${b.on.join(",")}`) }, opensWayFor: opens, onTopOf } };
+    return { id: c.id, text: c.text, optional: c.optional, result: resMap, worth: { status: examinedPairs ? "examined" : "not examined", aloneGainPct: dark.length && alone && Math.abs(alone.mid) <= 1e-9 ? null : alone, bestSetWith: feasList.find((f) => f.ids.includes(c.id)) ?? null, bestSetWithout: feasList.find((f) => !f.ids.includes(c.id)) ?? null, inTargetSets: inTgt, frees: { memoryBytes: memFrees, conditions: condFrees, breaks: (c.breaks ?? []).map((b) => `${b.kind}:${b.on.join(",")}`) }, opensWayFor: opens, enables, overlaps, notModelled: dark, onTopOf } };
   });
   return { targets: targetRes, changes };
 }
@@ -278,7 +293,7 @@ export function searchChanges(model: ExecutionModel, table: StepTable, file: Cha
     let refTotalUs = ctx.baseTotalUs, mandUncertain = false;
     if (opts.fromMandatory && mand0.size && closeNode(new Set(mand0), new Set(), new Set(), byId0)) {
       const mM = evalSet(ctx, file, mand0, "mid", { without: wo, fast: true }), mL = evalSet(ctx, file, mand0, "lo", { without: wo, fast: true }), mH = evalSet(ctx, file, mand0, "hi", { without: wo, fast: true });
-      if (mM.feasible) { refTotalUs = mM.totalUs; mandUncertain = !mL.feasible || !mH.feasible || Math.abs(mH.totalUs - mL.totalUs) > 1e-6; }
+      if (mM.feasible) { refTotalUs = mM.totalUs; mandUncertain = !mL.feasible || !mH.feasible || Math.abs(mH.totalUs - mL.totalUs) > 1e-6 || mM.activeConditions.some((x) => x.id.startsWith("overlap:")); }
     }
     return { refTotalUs, anchorTotalUs, mandUncertain, custom: !!opts.fromMandatory || anchorTotalUs != null };
   };

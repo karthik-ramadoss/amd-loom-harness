@@ -13,6 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ForecastOutcome, ForecastSpec } from "./forecast.ts";
+import type { PartsNote } from "./parts.ts";
 import type { ThreadBy, ThreadIdentity } from "./thread.ts";
 
 export type Kind = "variant" | "lever" | "note" | "consult" | "lab" | "task" | "reclass" | "amend";
@@ -23,7 +24,7 @@ export type Outcome = "kept" | "rejected" | "inconclusive" | "open";
 /** The idea ids a trial row tried (several when stacked; older rows have one). */
 export const rowIdeas = (r: LedgerEntry): string[] => r.ideas ?? (r.idea ? [r.idea] : []);
 
-export type NoteKind = "finding" | "gotcha" | "decision" | "handoff" | "idea" | "ceiling";
+export type NoteKind = "finding" | "gotcha" | "decision" | "handoff" | "idea" | "ceiling" | "profile";
 
 export interface Conditions {
   sdk?: string;
@@ -67,6 +68,8 @@ export interface LedgerEntry {
   vs?: string;
   /** kind ceiling: the measured percent of its hardware ceiling (bandwidth or compute) the target reaches. */
   ceilingPct?: number;
+  /** kind profile, or a ceiling with its times: where a step's or request's time goes (lib/parts.ts). */
+  profile?: PartsNote;
   /** The trial's focus (which benchmark its paired rounds ran). */
   focus?: string;
   /** The kernels it declared, and their compile-report limiting resource. */
@@ -136,6 +139,8 @@ export interface LedgerEntry {
   runs?: string[];
   results?: string[];
   identity?: ThreadIdentity;
+  /** kind consult: the routed run that answers (lib/routing/decide.ts). */
+  run?: string;
   /** Forecast (T2): expected value/range/unit/basis written before a run, and its outcome added at conclusion. */
   forecast?: ForecastSpec;
   forecastOutcome?: ForecastOutcome;

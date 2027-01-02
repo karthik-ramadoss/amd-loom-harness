@@ -41,13 +41,14 @@ export function verdictOf(answer: string): "admit" | "object" | undefined {
   return [...answer.matchAll(/^\W*VERDICT:\W*(admit|object)\b/gim)].at(-1)?.[1].toLowerCase() as "admit" | "object" | undefined;
 }
 
+const trustedGlobs = (cfg: Pick<LoomConfig, "routing">) => Object.entries((cfg.routing as ProjectRouting).review?.paths ?? {}).flatMap(([kind, ps]) => ps.map((p) => ({ kind: kind as ReviewKind, rx: globToRegExp(p) })));
+
 /**
  * The trusted files that differ from the champion (or from the last commit without one), with what they hold now; or in
  * `commit`, when that is what will be measured.
  */
 export async function trustedChanges(cfg: LoomConfig, git: Git, commit?: string): Promise<Trusted[]> {
-  const paths = (cfg.routing as ProjectRouting).review?.paths ?? {};
-  const globs = Object.entries(paths).flatMap(([kind, ps]) => ps.map((p) => ({ kind: kind as ReviewKind, rx: globToRegExp(p) })));
+  const globs = trustedGlobs(cfg);
   if (!globs.length || !(await git.isRepo().catch(() => false))) return [];
   const base = readState(cfg.stateDir).champion?.commit;
   const kindOf = (f: string) => globs.find((g) => g.rx.test(f))?.kind;
@@ -71,6 +72,30 @@ export function recordReview(stateDir: string, r: ReviewRow): void {
   fs.appendFileSync(file(stateDir), `${JSON.stringify(r)}\n`);
 }
 
+/** Who may review what no model is left to review: the operator, whose word is kept as a review's answer is. */
+const OPERATOR = "the operator";
+
+/**
+ * The operator's own review of trusted files as they are now, for when no independent model is left. The gate stays what
+ * it is: these bytes, by somebody other than the author, with the reason on record. Returns the files it covers.
+ */
+export function admitFiles(cfg: Pick<LoomConfig, "stateDir" | "workspace" | "routing">, files: string[], why: string, now: Date): Trusted[] {
+  const globs = trustedGlobs(cfg);
+  const trusted = files.map((f): Trusted => {
+    const rel = path.relative(cfg.workspace, path.resolve(cfg.workspace, f));
+    const kind = globs.find((g) => g.rx.test(rel))?.kind;
+    if (!kind) throw new Error(`${rel} is not a trusted file here (routing.review.paths)`);
+    const full = path.join(cfg.workspace, rel);
+    return { kind, file: rel, sha256: fs.existsSync(full) ? createHash("sha256").update(fs.readFileSync(full)).digest("hex") : "" };
+  });
+  const id = `operator-${now.toISOString().replace(/[^0-9]/g, "")}`;
+  const answer = path.join(storeDir(cfg.stateDir), "reviews", `${id}.md`);
+  fs.mkdirSync(path.dirname(answer), { recursive: true });
+  fs.writeFileSync(answer, `${why}\n\nVERDICT: admit\n`);
+  recordReview(cfg.stateDir, { ts: now.toISOString(), decision: id, model: OPERATOR, answer, files: trusted });
+  return trusted;
+}
+
 /** Why a change to trusted files may not go on, or undefined when each was admitted as it is. */
 export function reviewRefusal(stateDir: string, changed: Trusted[]): string | undefined {
   let rows: ReviewRow[] = [];
@@ -89,5 +114,5 @@ export function reviewRefusal(stateDir: string, changed: Trusted[]): string | un
     const why = state(t);
     return why ? [`${t.file} (${t.kind}): ${why}`] : [];
   });
-  return open.length ? `trusted files changed and need an independent review first (routing.review.paths):\n- ${open.join("\n- ")}\nAsk for it with loom_handoff, role assumption-review (or scientific-review), naming these files in sources; the author's model never reviews its own work.` : undefined;
+  return open.length ? `trusted files changed and need an independent review first (routing.review.paths):\n- ${open.join("\n- ")}\nAsk for it with loom_handoff, role assumption-review (or scientific-review), naming these files in sources; the author's model never reviews its own work. When no other model can run, the operator reviews them: loom-pi routing admit FILE... WHY.` : undefined;
 }

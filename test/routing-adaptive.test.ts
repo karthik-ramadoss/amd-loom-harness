@@ -72,9 +72,80 @@ test("discover, validate and back: a finding is reviewed by another model, then 
 test("hysteresis: straight back up is held until two runs have finished, then happens by itself", () => {
   const r = start(known(), ev("spec-suspect"), fixed(), ev("mechanism-mismatch"));
   assert.equal(r.scope.state, "exploit");
-  assert.match(r.held[0].why, /back to investigate only after 2 runs in exploit \(0 so far\)/);
+  assert.match(r.held[0].why, /back to investigate only after 2 runs or trials in exploit \(0 so far\)/);
   const later = step(r.scope, [ran(), ran()], CFG);
   assert.equal(later.scope.state, "investigate", "the evidence was kept and is judged again");
+});
+
+test("hysteresis: the lane's own trials count as work, a run decided in another state does not", () => {
+  const back = [known(), ev("spec-suspect", { approach: "@a" }), fixed()];
+  const own = start(...back, fail("@b", "x"), fail("@c", "y"), ev("mechanism-mismatch", { approach: "@d" }));
+  assert.equal(own.scope.state, "investigate", "two trials of its own");
+  assert.equal(start(...back, fail("@a"), fail("@b"), fail("@c")).scope.state, "investigate", "and three that fail alike are two");
+  const late = start(...back, ev("assignment-ended", { model: "astra", began: "investigate" }), ev("assignment-ended", { model: "astra", began: "investigate" }));
+  assert.deepEqual([late.scope.assignments, late.scope.specialists], [0, 0], "they belong to the state they were decided in");
+});
+
+test("a circle is the same thing coming back: another level, another subject or new approaches are progress", () => {
+  const work = () => [ran(), ran()];
+  const round = (...es: Evidence[]) => es.flatMap((e) => [...work(), e, fixed()]);
+  const level = (l: Level) => ev("saturated", { level: l });
+  assert.deepEqual(states(start(known(), ...round(level(0), level(1)), ...work(), level(2))).at(-1), "exploit>discover", "parameters, kernels, then dataflow is used up");
+  const about = (k: string) => ev("spec-suspect", { text: `the spec of ${k} is wrong` });
+  assert.equal(start(known(), ...round(about("@moe"), about("@kv")), ...work(), about("@attn")).scope.state, "investigate");
+  assert.equal(start(known(), ...round(about("@moe"), about("@moe")), ...work(), about("@moe")).scope.rest?.condition.startsWith("spec-suspect came up again"), true);
+  const six = (p: string) => [1, 2, 3, 4, 5, 6].map((i) => fail(`@${p}${i}`, `c${i}`));
+  assert.equal(start(known(), ...six("a"), fixed(), ...six("b"), fixed(), ...six("c")).scope.state, "investigate", "eighteen different approaches");
+  assert.equal(start(known(), ...six("a"), fixed(), ...six("a"), fixed(), ...six("a")).scope.state, "paused", "the same six three times");
+});
+
+test("what another model found is heard whatever state the lane is in by then", () => {
+  const f = (text: string, model = "astra") => ev("finding", { text, model });
+  const late = start(known(), f("a 9% mechanism"));
+  assert.deepEqual([late.scope.state, late.scope.author], ["validate", "astra"]);
+  assert.equal(start(f("before triage is over")).scope.state, "validate");
+  assert.equal(start(known(), ev("spec-suspect"), fixed(), f("straight back")).scope.state, "validate", "never held as a swing back");
+  for (const [k, to] of [["objection", "investigate"], ["assumption-revision", "investigate"], ["unexplained-bottleneck", "investigate"], ["new-mechanism-needed", "discover"]] as const) assert.equal(start(known(), ev(k)).scope.state, to, k);
+
+  // Two findings: the second is reviewed after the first, with its own author.
+  const two = start(ev("scoped", { openEnded: true }), f("A"), f("B", "strategist"));
+  assert.deepEqual([two.scope.state, two.scope.author, two.scope.open.map((e) => e.text)], ["validate", "astra", ["B"]]);
+  const next = step(two.scope, [ev("admitted", { plan: true, model: "opus" })], CFG);
+  assert.deepEqual([states(next), next.scope.author, next.scope.open], [["validate>exploit", "exploit>validate"], "strategist", []]);
+  assert.equal(step(next.scope, [ev("admitted", { plan: true, model: "opus" })], CFG).scope.state, "exploit");
+
+  // Without anybody to review it, the finding waits on record and the lane goes on.
+  const none = step(late.scope, [ev("review-unavailable")], CFG);
+  assert.deepEqual([states(none), none.scope.open], [["validate>exploit"], []]);
+  // A rest without a justified action ends with it, and it is not lost on the way.
+  const rest = start(known(), ...[1, 2, 3].flatMap(() => [fixed(), ran(), ran(), ev("spec-suspect")]));
+  assert.equal(rest.scope.state, "paused");
+  assert.deepEqual(states(step(rest.scope, [f("found elsewhere")], CFG)), ["paused>investigate", "investigate>validate"]);
+});
+
+test("a handed back result opens the account for the next frontier run", () => {
+  const r = start(known(), ran("astra"), ran("astra"));
+  assert.equal(r.scope.specialists, 2);
+  assert.equal(step(r.scope, [fixed()], CFG).scope.specialists, 0);
+  const o = { id: "h2", ts: "2027-01-01T00:00:00.000Z", model: "astra" };
+  assert.equal(handbackEvidence("exploit", { resolved: "the bound is 30% higher", artifact: "b.md" }, o)?.kind, "finding");
+  assert.equal(handbackEvidence("exploit", { resolved: "r", artifact: "b.md", bounded: "pad it", criteria: "gate" }, o)?.kind, "understood");
+  assert.equal(handbackEvidence("exploit", { artifact: "b.md", bounded: "pad it" }, o), undefined, "nothing was settled");
+});
+
+test("changed ground reopens what rested on the old one, and no pause for money or by the operator", () => {
+  const all = ([0, 1, 2, 3, 4] as Level[]).map((l) => ev("saturated", { level: l }));
+  const done = start(known(), ...all, ev("exhausted", { by: "agent" })).scope;
+  assert.equal(done.state, "exhausted");
+  const champion = step(done, [ev("reopened", { level: 1, text: "a new champion" })], CFG).scope;
+  assert.deepEqual([champion.state, unsearched(champion)], ["investigate", ["parameters", "kernel"]]);
+  assert.equal(unsearched(step(done, [ev("reopened", { level: 4, text: "another SDK" })], CFG).scope).length, 5);
+  assert.equal(step(start(known(), ev("optimal")).scope, [ev("reopened", { level: 4, text: "its bound was withdrawn" })], CFG).scope.state, "investigate");
+  for (const e of [ev("paused", { cause: "budget: usd" }), ev("paused", { by: "user", cause: "stop" })]) assert.equal(step(start(known(), e).scope, [ev("reopened", { level: 4 })], CFG).scope.state, "paused");
+  const busy = start(known(), ev("reopened", { level: 4 })).scope;
+  assert.deepEqual([busy.state, busy.open], ["exploit", []]);
+  const blocked = start(known(), fail("@a"), ev("blocked", { cause: "no quota", until: "the quota is back on Monday" })).scope;
+  assert.deepEqual([blocked.rest?.until, step(blocked, [ev("unblocked")], CFG).scope.open.length], ["the quota is back on Monday", 1]);
 });
 
 test("limits: moves up per day, one cause again and again, and discovery rounds", () => {

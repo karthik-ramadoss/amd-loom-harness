@@ -98,7 +98,7 @@ export const familyKeys = (f: LeverFamily): string[] => [...f.stems.map((s) => `
 /** The keys that define membership: the kernel stems, or the lever prefix when no kernel is named. */
 const primaryKeys = (f: LeverFamily): string[] => (f.stems.length ? f.stems.map((s) => `@${s}`) : f.prefix ? [`lever:${f.prefix}`] : []);
 
-function familyFromKeys(keys: string[] | undefined): LeverFamily | undefined {
+export function familyFromKeys(keys: string[] | undefined): LeverFamily | undefined {
   if (!keys?.length) return undefined;
   return { stems: keys.filter((k) => k.startsWith("@")).map((k) => k.slice(1)), prefix: keys.find((k) => k.startsWith("lever:"))?.slice(6) ?? "" };
 }
@@ -304,7 +304,7 @@ export function familyDoors(cfg: DoorCfg, q: { lever?: string; family: LeverFami
 export function leverRows(ledger: Ledger): LedgerEntry[] {
   const last = new Map<string, LedgerEntry>();
   for (const e of ledger.read()) if (e.kind === "lever" && e.lever && e.source !== "harness") last.set(normLever(e.lever), e);
-  return [...last.values()].sort((a, b) => a.ts.localeCompare(b.ts));
+  return [...last.values()].sort((a, b) => (a.ts ?? "").localeCompare(b.ts ?? ""));
 }
 
 const rowFamily = (e: LedgerEntry): LeverFamily => familyFromKeys(e.family) ?? leverFamily(e.lever ?? "", e.reason ?? "");

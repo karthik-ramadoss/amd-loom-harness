@@ -19,16 +19,17 @@ import { Ledger } from "../lib/ledger.ts";
 import { readPause, writePause } from "../lib/pause.ts";
 import { entries, readRows } from "../lib/routing/budget.ts";
 import { laneRouting, newAgentRouting, paneArgs, routingFlag } from "../lib/routing/lane.ts";
-import { abandonLane, chargeLane, giveOverride, laneRefusal, lastLaneRun, startLane, transitionText } from "../lib/routing/lanerun.ts";
-import { type Trusted, recordReview, reviewRefusal, trustedChanges, verdictOf } from "../lib/routing/review.ts";
+import { abandonLane, chargeLane, endDead, giveOverride, laneRefusal, lastLaneRun, startLane, transitionText } from "../lib/routing/lanerun.ts";
+import { admitFiles, type Trusted, recordReview, reviewRefusal, trustedChanges, verdictOf } from "../lib/routing/review.ts";
+import { budgetPolicy } from "../lib/routing/decide.ts";
 import { laneState } from "../lib/routing/run.ts";
 import { type SlotIo, openSlot, slotRouting } from "../lib/routing/slots.ts";
-import { readDecisionRows } from "../lib/routing/store.ts";
+import { readDecisionRows, readScopes } from "../lib/routing/store.ts";
 import { tmp } from "./helpers.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const price = (input: number, output: number) => ({ input, output, cacheRead: input / 10, unit: "USD per 1M tokens", source: "test", date: "2027-01-01" });
-const observed = (usd: number) => ({ assignments: 20, usdPerAssignment: usd, source: "test", date: "2027-01-01" });
+const observed = (usd: number) => ({ assignments: 20, usdPerAssignment: usd, usdPerSession: usd, source: "test", date: "2027-01-01" });
 const bound = (id: string, tier: string, usd: number, p: unknown) => ({ name: id, provider: "example", tier, prefer: ["agy"], backends: { agy: { bin: "agy-wrap", model: id, efforts: ["xhigh"], effortFlag: false } }, pricing: p, observed: observed(usd) });
 const OVERLAY = { models: { worker: bound("example-worker", "economy", 1, price(1, 5)), strategist: bound("example-strategist", "standard", 3, price(3, 15)), astra: { pricing: price(8, 40), observed: observed(8) }, opus: { observed: observed(6) } } };
 
@@ -137,14 +138,109 @@ test("a lane with a review role starts in whatever state the lane is in, on the 
     }
 });
 
-test("a session that died stops counting as running, and its use stays charged", async () => {
+test("a session that died stops counting as running, and its use stays charged; the next start ends it with what its CLI recorded", async () => {
   const w = world({ preset: "balanced" });
   const d = startLane(w.cfg, LANE, w.io)!;
   w.session("mine", [[0.5, 1_000_000]]);
   w.hours(1);
-  await chargeLane(w.cfg, { id: d.id, session: { cli: "agy", ids: ["mine"] } }, w.io);
+  const charge = () => chargeLane(w.cfg, { id: d.id, session: { cli: "agy", ids: ["mine"] } }, w.io);
+  await charge();
+  const entry = () => entries(readRows(w.io.budgetDir!), w.io.now!())[0];
+  assert.deepEqual([w.spent(), entry().held], [[["running", 1]], {}]);
+  assert.deepEqual(await endDead(w.cfg, w.io, () => true), [], "its process is alive");
   w.hours(3);
-  assert.deepEqual(w.spent(), [["settled", 1]]);
+  assert.deepEqual(w.spent(), [["lapsed", 1]]);
+  // It had asked more before it was killed.
+  w.session("mine", [[0.5, 1_000_000], [1.5, 2_000_000]]);
+  assert.deepEqual([await endDead(w.cfg, w.io, () => false), await endDead(w.cfg, w.io, () => false)], [[d.id], []]);
+  assert.deepEqual(w.spent(), [["settled", 3]]);
+
+  // Killed before its first request: what it held is free again. One that is only starting is left alone.
+  const e = startLane(w.cfg, LANE, w.io)!;
+  fs.rmSync(path.join(w.base, "agy"), { recursive: true });
+  assert.deepEqual(await endDead(w.cfg, w.io, () => false), []);
+  w.hours(1);
+  assert.deepEqual(await endDead(w.cfg, w.io, () => false), [e.id]);
+  assert.deepEqual(w.spent(), [["settled", 3]]);
+});
+
+test("lanes on one budget: each needs room for all it is expected to use, and the rest goes to one that is alone", async () => {
+  const w = world({ preset: "balanced", budgets: { campaign: { usd: 100 } }, campaign: "c" });
+  const big = JSON.parse(JSON.stringify(OVERLAY));
+  Object.assign(big.models.worker, { contextTokens: 1_000_000 });
+  big.models.worker.observed.usdPerSession = 40;
+  fs.writeFileSync(path.join(w.xdg, "loom-harness", "models.json"), JSON.stringify(big));
+  const lane = (n: string): LoomConfig => {
+    const ws = path.join(w.base, "demo", n);
+    fs.mkdirSync(ws, { recursive: true });
+    fs.copyFileSync(path.join(w.ws, "loom-distro.json"), path.join(ws, "loom-distro.json"));
+    return loadConfig(ws);
+  };
+  const lanes = ["l1", "l2", "l3", "l4", "l5", "l6"].map(lane);
+  const started = lanes.map((cfg) => {
+    try {
+      return startLane(cfg, LANE, w.io)!;
+    } catch (e) {
+      return (e as Error).message;
+    }
+  });
+  assert.deepEqual(started.map((x) => typeof x), ["object", "object", "string", "string", "string", "string"], "two of six at $40 on $100");
+  assert.match(started[2] as string, /80 used or reserved of 100, 40 asked for.*give each lane its own part \(budgets\.lane\.usd\)/s);
+  // A part of it is charged: the rest stays set aside.
+  const [a, b] = started as Array<{ id: string }>;
+  w.session("sa", [[0.1, 5_000_000]]);
+  w.hours(1);
+  const roots = (cfg: LoomConfig, sid: string) => {
+    const f = path.join(w.base, "agy", "conversation_summaries.json");
+    fs.writeFileSync(f, JSON.stringify([...JSON.parse(fs.readFileSync(f, "utf-8")).filter((r: any) => r.conversation_id !== sid), { conversation_id: sid, workspace_uris: [`file://${cfg.workspace}`] }]));
+  };
+  roots(lanes[0], "sa");
+  const charge = (cfg: LoomConfig, id: string, sid: string, final = false) => chargeLane(cfg, { id, session: { cli: "agy", ids: [sid] }, final }, w.io);
+  assert.equal((await charge(lanes[0], a.id, "sa"))!.spent, undefined);
+  assert.deepEqual(w.spent(), [["running", 40], ["running", 40]]);
+  assert.match(laneRefusal(lanes[2], LANE, w.io)!, /80 used or reserved/);
+  // Past its own estimate it goes on, up to what the other still holds.
+  w.session("sa", [[0.1, 59_000_000]]);
+  roots(lanes[0], "sa");
+  const near = (await charge(lanes[0], a.id, "sa"))!;
+  assert.deepEqual([near.spent, near.nearly], [undefined, "campaign usd: 99 of 100 used"]);
+  w.session("sa", [[0.1, 60_000_000]]);
+  roots(lanes[0], "sa");
+  assert.match((await charge(lanes[0], a.id, "sa"))!.spent!, /^campaign usd: 100 of 100 used$/);
+  await charge(lanes[0], a.id, "sa", true);
+  // The other ends early; the third lane is alone with the 20 that are left, and pauses there.
+  w.session("sb", [[0.1, 20_000_000]]);
+  roots(lanes[1], "sb");
+  await charge(lanes[1], b.id, "sb", true);
+  const c = startLane(lanes[2], LANE, w.io)!;
+  assert.ok(c.reasons.some((r) => /^\$20\.00 is what its budget leaves of the \$40\.00/.test(r)), c.reasons.join("\n"));
+  assert.match(laneRefusal(lanes[3], LANE, w.io)!, /100 used or reserved of 100/);
+  // With a part of its own, a lane sets aside no more than that, whatever it is expected to use.
+  const own = lanes.map((cfg) => ({ ...cfg, routing: { ...cfg.routing, campaign: "d", budgets: { campaign: { usd: 100 }, lane: { usd: 16 } } } }));
+  assert.deepEqual(own.slice(3).map((cfg) => startLane(cfg, LANE, w.io)!.action), ["run", "run", "run"]);
+  assert.equal(laneRefusal(own[2], LANE, w.io) === undefined, false, "and this one has used its part already");
+});
+
+test("a running lane leaves what is kept for frontier work and discovery, and what it starts may use what it set aside", async () => {
+  const w = world({ preset: "adaptive", budgets: { campaign: { usd: 20 } } });
+  const big = JSON.parse(JSON.stringify(OVERLAY));
+  big.models.worker.contextTokens = 1_000_000;
+  big.models.worker.observed.usdPerSession = 40;
+  fs.writeFileSync(path.join(w.xdg, "loom-harness", "models.json"), JSON.stringify(big));
+  const s = slotRouting(w.cfg, w.io)!;
+  laneState(s.d, s.lane, undefined, [{ id: "scoped", ts: w.io.now!().toISOString(), kind: "scoped", by: "user", established: true, criteria: true, bounded: true }]);
+  const { reserveFraction = 0, discoveryFraction = 0 } = budgetPolicy(s.d.ctx).policy;
+  const share = 20 * (1 - reserveFraction - discoveryFraction);
+  const d = startLane(w.cfg, LANE, w.io)!;
+  assert.deepEqual(w.spent(), [["running", share]], "alone, it has all of its share");
+  const child = openSlot(w.cfg, { slot: "companion:implementer", task: "a bounded step" }, { ...w.io, env: { ...w.io.env, LOOM_ROUTING_RUN: d.id } })!;
+  assert.equal(child.decision.action, "run");
+  w.session("mine", [[0.1, (share - 1) * 1_000_000]]);
+  w.hours(1);
+  const c = (await chargeLane(w.cfg, { id: d.id, session: { cli: "agy", ids: ["mine"] } }, w.io))!;
+  assert.match(c.spent!, new RegExp(`^campaign usd: ${share} of ${share} used; ${20 - share} more is kept for frontier work and discovery$`));
+  assert.deepEqual([c.transitions, readScopes(w.cfg.stateDir)[0].state], [[], "exploit"], "the session pauses, the search does not");
+  assert.match(laneRefusal(w.cfg, LANE, w.io)!, new RegExp(`campaign usd: ${share + 1} used or reserved of 20`), "with the 1 its session had not used yet");
 });
 
 test("a spent budget is said once to the lane's state and refuses the next start, until the operator gives more", async () => {
@@ -310,6 +406,14 @@ test("loom-pi routing override: the operator's for the lane's last start, shown 
   assert.match(run(agent, "routing", "decide", "--role", "records", "--task", "t", "--override-budget"), /failed: .*an agent's own shell cannot lift its budget/);
   assert.match(run(agent, "headless", "--override-budget", "do it"), /failed: .*an agent's own shell cannot lift its budget/);
   assert.match(run(agent, "pane", "new", "x", w.ws, "--override-budget"), /failed: .*an agent's own shell cannot lift its budget/);
+  assert.match(run(agent, "routing", "admit", "gates/tol.json", "it is fine"), /failed: .*admit is the operator's own review/);
+  // What an agent closes needs something that exists behind it; the operator's word does not.
+  const close = (env: Record<string, string>, ref: string) => run(env, "routing", "close", "--level", "0", "--assume", "this layout", "--ref", ref, "tile sizes: all measured");
+  assert.match(close(agent, "trial:nothing"), /failed: .*no such record or file: trial:nothing/);
+  assert.match(close(agent, d.id), /^c1: /);
+  fs.writeFileSync(path.join(w.ws, "sweep.csv"), "");
+  assert.match(close(agent, "sweep.csv:12"), /^c2: /);
+  assert.match(close({}, "my notes"), /^c3: /);
   run({}, "routing", "override", "--off");
   assert.doesNotMatch(run({}, "routing", "status"), /overridden/);
   assert.equal(w.rows().filter((r) => r.type === "override").length, 2, "the refused ones left nothing");
@@ -479,6 +583,12 @@ test("a trusted file that changed is not measured until another model admitted e
   fs.writeFileSync(answer, "The bound allows it.\n**VERDICT: admit**");
   assert.equal(await why(), undefined);
   put("gates/tol.json", "1e-2");
+  assert.match((await why())!, /changed since its review/);
+  // With no model left to ask, the operator's own review of these bytes counts, and only of these.
+  assert.throws(() => admitFiles(w.cfg, ["kernel.loom"], "it is fine", new Date(0)), /kernel\.loom is not a trusted file here/);
+  assert.deepEqual(admitFiles(w.cfg, ["gates/tol.json"], "checked by hand against the reference", new Date(0)).map((x) => x.kind), ["tolerance-weakening"]);
+  assert.equal(await why(), undefined);
+  put("gates/tol.json", "1e-1");
   assert.match((await why())!, /changed since its review/);
   // The extension holds the trial, and only the trial.
   await session(w, { PATH: `${path.join(w.base, "bin")}:${process.env.PATH}` }, async (h) => {

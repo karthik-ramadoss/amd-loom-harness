@@ -768,12 +768,16 @@ export interface LoomConfig {
      */
     /**
      * Never park (lib/neverpark.ts): a run that ends with nothing queued, running or awaited takes the next goal itself:
-     * backlog (the queue, then backlogFile, relative to the workspace; each item claimed by one lane), hotspot (every
-     * open lever, largest first, then the parked stack, then what the ceilings assume; each once per champion), remeasure (a held-out re-measure of the champion, once per
-     * champion; off: it spends GPU time nobody asked for); only then idle, with what is still
-     * open. After maxIdleContinues goals in a row that changed nothing it is idle sooner.
+     * the backlog (backlogFile, relative to the workspace; each item claimed by one lane), then the best of what is on
+     * record (lib/work.ts; each once per champion), then remeasure (a held-out re-measure of the champion, once per
+     * champion; off: it spends GPU time nobody asked for); only then idle, with what is still open. After
+     * maxIdleContinues goals in a row that changed nothing it is idle sooner. mode: overseer (only what it is given: the
+     * queue, and the backlog when `backlog` is on), autonomous (only what is on record), hybrid (both, in that order).
+     * Without a mode `hotspot` says it: off is overseer, on is hybrid, or autonomous with `backlog` off.
+     * looks: an independent look is offered after this many experiments or hours without one (lib/independent.ts), sooner
+     * when the lane goes round in its own ideas; 0 and 0: never.
      */
-    neverPark: { enabled: boolean; backlog: boolean; backlogFile: string; hotspot: boolean; remeasure: boolean };
+    neverPark: { enabled: boolean; mode?: "overseer" | "autonomous" | "hybrid"; backlog: boolean; backlogFile: string; hotspot: boolean; remeasure: boolean; looks: { experiments: number; hours: number } };
     /** This lane's "Done when", a checkpoint: a "DONE: summary" line records it (event checkpoint), and the lane goes on. */
     doneWhen?: string;
     stuck: { enabled: boolean; errorRepeats: number; lookRepeats: number; blockCycles: number; blockWindowMin: number };
@@ -1190,6 +1194,9 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
   registerLockRoot(stateDir, locksRoot);
   registerGpuRefusals(stateDir, Array.isArray(raw.gpuLocks?.refuse) ? raw.gpuLocks.refuse : []);
   const rdnaAdmission = parseRdnaAdmission(raw.rdnaAdmission);
+  // A mode that is misspelt must not hand a restricted lane work of its own.
+  const mode = raw.supervise?.neverPark?.mode;
+  if (mode !== undefined && !["overseer", "autonomous", "hybrid"].includes(mode)) throw new Error(`loom-distro.json: supervise.neverPark.mode is overseer, autonomous or hybrid, not ${JSON.stringify(mode)}`);
   const rdnaDevs = Object.fromEntries((Array.isArray(raw.boxes) ? raw.boxes : []).filter((b: any) => b?.name && Array.isArray(b.devices) && b.devices.length).map((b: any) => [b.name, [...new Set(b.devices as string[])].sort()]));
   registerRdnaConfig(stateDir, rdnaAdmission, { project: String(raw.model ?? path.basename(workspace)), boxDevices: rdnaDevs });
   const sdEnabled = Boolean(raw.selfDiscovery?.enabled);
@@ -1415,7 +1422,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
     stack: { triggerMdes: 2, dedupe: true, ...(raw.stack ?? {}) },
     prompt: { enabled: true, ...(raw.prompt ?? {}), ...(raw.prompt?.file ? { file: path.resolve(workspace, raw.prompt.file) } : {}) },
     supervise: {
-      notifyOn: ["question", "stalled", "queue-empty", "kept", "fix", "ready-for-release", "overseer", "inputs"],
+      notifyOn: ["question", "stalled", "queue-empty", "kept", "fix", "ready-for-release", "overseer", "inputs", "idle"],
       reloadMaxDelayMin: 60,
       autoContinue: true,
       wakeMaxHoldMin: 120,
@@ -1439,7 +1446,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
       ...(raw.supervise ?? {}),
       overseer: { enabled: false, companion: "overseer", on: ["kept", "fix", "stalled", "plateau", "long-tool"], minIntervalMin: 20, ...(raw.supervise?.overseer ?? {}) },
       transientBackoff: { enabled: false, firstMin: 7, minMin: 5, maxMin: 10, ...(raw.supervise?.transientBackoff ?? {}) },
-      neverPark: { enabled: true, backlog: true, backlogFile: "BACKLOG.md", hotspot: true, remeasure: false, ...(raw.supervise?.neverPark ?? {}) },
+      neverPark: { enabled: true, backlog: true, backlogFile: "BACKLOG.md", hotspot: true, remeasure: false, ...(raw.supervise?.neverPark ?? {}), looks: { experiments: 40, hours: 72, ...(raw.supervise?.neverPark?.looks ?? {}) } },
       stuck: { enabled: true, errorRepeats: 3, lookRepeats: 4, blockCycles: 3, blockWindowMin: 10, ...(raw.supervise?.stuck ?? {}) },
       digest: { jobOverdueMin: 30, jobOverdueFactor: 2, idleWakeMin: 2, idleMin: 15, toolMin: 15, wakeOn: "actionable", wakeEvents: [...DEFAULT_DIGEST_WAKE_EVENTS], verdictDirs: ["jobs", "results", "submit"], ...(raw.supervise?.digest ?? {}) },
     },

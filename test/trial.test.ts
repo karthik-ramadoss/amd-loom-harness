@@ -15,7 +15,7 @@ import { Ledger } from "../lib/ledger.ts";
 import { openReworkItems } from "../lib/rework.ts";
 import { readState, updateState } from "../lib/state.ts";
 import { boxConfig, boxProbe, mapPaths } from "../lib/box.ts";
-import { maybeQueueStack, park, parked, stackEnv, stackRelation, stackSummary, unpark, voidStackResult } from "../lib/stack.ts";
+import { maybeQueueStack, park, parked, recordStackResult, stackEnv, stackRelation, stackSummary, unpark, voidStackResult } from "../lib/stack.ts";
 import { finish, takeNext } from "../lib/queue.ts";
 import { addItem } from "../lib/workqueue.ts";
 import { execFileSync } from "node:child_process";
@@ -1417,6 +1417,58 @@ test("a stack that loses says so, its members stay parked, and the same set is n
   // Taken off the stack (t83's s10, re-run alone): no longer parked.
   unpark(s.cfg.stateDir, ["s2"], "re-run alone");
   assert.deepEqual(parked(s.cfg.stateDir).map((e) => e.id), ["s1", "s3"]);
+});
+
+test("after a stack loses, the next one leaves a member out, weakest evidence first, and no set is measured twice", async () => {
+  const s = await setup();
+  await loomTry(s.deps, { lever: "baseline" });
+  const champ = readState(s.cfg.stateDir).champion!;
+  const venv = tmp("venv-");
+  const sdk = (v: string) => { fs.rmSync(path.join(venv, "lib"), { recursive: true, force: true }); fs.mkdirSync(path.join(venv, "lib", "python3.12", "site-packages", `hrx_loom-${v}.dist-info`), { recursive: true }); };
+  sdk("0.2.0");
+  const cfg = { ...s.cfg, venv };
+  // Real changes, one file each, parked as if measured or forecast.
+  const add = async (name: string, estimatePct: number, from: "forecast" | "measured") => {
+    fs.writeFileSync(path.join(s.ws, `${name}.py`), `${name} = 1\n`);
+    const commit = await s.git.snapshot(`refs/loom-distro/stack/${name}-${estimatePct}`, name);
+    fs.rmSync(path.join(s.ws, `${name}.py`));
+    return park(cfg.stateDir, { lever: name, commit, base: { label: champ.label, commit: champ.commit! }, env: {}, envDiff: { vs: champ.label, set: {}, removed: [] }, ideas: [], estimatePct, metric: "dec_tps", from });
+  };
+  await add("a", 2, "measured");
+  await add("b", 3, "forecast"); // never measured: the weakest, though its estimate is not the smallest
+  const c = await add("c", 1, "measured");
+  // Queue the next stack, say it lost, and clear it from the queue.
+  const trials: string[] = [];
+  const next = async () => {
+    const q = await maybeQueueStack({ cfg, git: s.git });
+    if (!q) return undefined;
+    trials.push(q.trial);
+    finish(cfg.stateDir, takeNext(cfg.stateDir)!.frozen.trial, { trial: q.trial, status: "rejected", summary: "lost" });
+    recordStackResult(cfg.stateDir, q.ids, q.trial, false, champ.label, "0.2.0");
+    return q.ids.join("+");
+  };
+  assert.equal(await next(), "s1+s2+s3");
+  assert.equal(await next(), "s1+s3", "without the forecast-only one");
+  assert.equal(await next(), "s1+s2", "then without the smallest estimate");
+  assert.equal(await next(), "s2+s3");
+  assert.equal(await next(), undefined, "one try per member, then none");
+  // The whole stack's loss is voided: it may be measured again, though the tries inside it lost.
+  voidStackResult(cfg.stateDir, trials[0], "unfair");
+  assert.equal(await next(), "s1+s2+s3");
+  assert.equal(await next(), undefined);
+  // The same change parked again under a new id is still the measured set; another implementation of it is not.
+  unpark(cfg.stateDir, ["s3"], "re-run alone");
+  park(cfg.stateDir, c);
+  assert.equal(await next(), undefined);
+  unpark(cfg.stateDir, ["s4"], "rewritten");
+  await add("c2", 1, "measured");
+  assert.equal(await next(), "s1+s2+s5", "the whole stack with the new implementation");
+  // A newcomer does not bring the lost stack back whole: one member is still left out.
+  await add("d", 5, "measured");
+  assert.equal(await next(), "s1+s5+s6");
+  // A new SDK allows them all again.
+  sdk("0.3.0");
+  assert.equal(await next(), "s1+s2+s5+s6");
 });
 
 test("while a large lever is open, an exact change forecast under the MDE is parked at submission instead of refused", async () => {

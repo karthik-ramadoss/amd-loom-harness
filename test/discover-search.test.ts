@@ -149,7 +149,7 @@ test("1. shared resources: T = max(A,B) + k*min(A,B), k=0 sound bound (even >=2 
     effects: [{ kind: "time", target: "o", forecast: { lo: 5, mid: 5, hi: 5, unit: "us", source: "s" } }],
     uses: [{ resource: "c0", node: "q", fromNode: "q", toNode: "o", amount: 10, unit: "MiB" }], source: "s",
   };
-  const holdB: Change = { ...holdA, id: "h2", text: "hold 10 MiB B" };
+  const holdB: Change = { ...holdA, id: "h2", text: "hold 10 MiB B", addsTo: ["h1"] };
   const fInfeas = mkFile(m, t, [holdA, holdB], { resources: [cacheInfeas] });
   assert.equal(evalSet(ctx, fInfeas, new Set(["h1", "h2"]), "mid").feasible, false);
   const bInfeas = boundShared([cacheInfeas], [...holdA.uses!, ...holdB.uses!], [], ["q", "o"], new Set(), new Set());
@@ -551,7 +551,7 @@ test("12. workload mismatch -> unknown, early stop -> not found + coverage, sens
   const m = mkModel([mkNode("p0", "dev0", "g0")], [], { stepUs: 100 });
   const t = mkCsv(["p0"], [[2, 2, "t1", 100]]);
   const c1: Change = { id: "a", text: "a", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 2, mid: 10, hi: 20, unit: "us", source: "s" } }], source: "s" };
-  const c2: Change = { id: "b", text: "b", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 4, mid: 5, hi: 6, unit: "us", source: "s" } }], source: "s" };
+  const c2: Change = { id: "b", text: "b", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 4, mid: 5, hi: 6, unit: "us", source: "s" } }], addsTo: ["a"], source: "s" };
   // Workload mismatch -> unknown naming diff
   const bad = { ...mkFile(m, t, [c1]), workload: { ...modelWorkload(m, t), answerSteps: [200] } };
   const chk = checkChanges(m, t, bad);
@@ -893,4 +893,117 @@ test("18. scoped order-kept break keeps unrelated order edges and stays sound ac
   assert.ok(totalPruned > 40, `expected active pruning with scoped order-kept breaks, got ${totalPruned}`);
   assert.ok(totalCerts > 100, `expected >100 certificates, got ${totalCerts}`);
   assert.equal(wrongCerts, 0, `${wrongCerts} wrong exclusion certificates with scoped order-kept breaks`);
+});
+
+test("19. an enabler with no gain of its own is credited with what it opens, through a chain of needs and through a condition", () => {
+  const m = mkModel([mkNode("a", "dev0", "g0"), mkNode("b", "dev0", "g1")], [{ from: "a", to: "b", kind: "data", source: "ir" }]);
+  const t = mkCsv(["a", "b"], [[2, 2, "t1", 500, 500]]);
+  const ch = (id: string, needs: string[], effects: Change["effects"] = [], extra: Partial<Change> = {}): Change => ({ id, text: id, optional: true, needs, excludes: [], touches: ["a"], effects, source: "s", ...extra });
+  const save60: Change["effects"][number] = { kind: "time", target: "a", forecast: { lo: 60, mid: 60, hi: 60, unit: "us", source: "s" } };
+  const rep = searchChanges(m, t, mkFile(m, t, [ch("base", []), ch("mid", ["base"]), ch("user", ["mid"], [save60])]), { targets: [5, 20] });
+  const by = (id: string) => rep.changes.find((c) => c.id === id)!;
+  const gain = (1000 / 940 - 1) * 100;
+  assert.deepEqual(by("base").worth.opensWayFor[5], ["mid", "user"]);
+  assert.deepEqual(by("mid").worth.opensWayFor[5], ["user"]);
+  assert.deepEqual(by("user").worth.opensWayFor[5], [], "a user does not open the way for what it needs");
+  // Also with no target reached (+20%): what rests on it, and what that is worth together.
+  assert.deepEqual(by("base").worth.enables.map((e) => [e.id, Number(e.gainPct!.toFixed(2))]), [["mid", 0], ["user", Number(gain.toFixed(2))]]);
+  assert.deepEqual(by("user").worth.enables, []);
+  const line = formatSearchReport(rep).split("\n").find((l) => l.trim().startsWith("base:"))!;
+  assert.match(line, /opens mid,user, enables mid, user \(\+6\.38% together\)$/);
+
+  // A condition that an effect waits for links the same way, whichever side declares it.
+  const cond = (extra: Partial<Change>) => ch("user", [], [{ ...save60, requiresCondition: "ready" }], extra);
+  for (const pair of [
+    [ch("prep", [], [], { enablesConditions: ["ready"] }), cond({})],
+    [ch("prep", []), cond({ conditions: [{ id: "ready", text: "prepared", class: "predicted", source: "s", holdsFor: ["*"], unmetByDefault: true, satisfiedBy: ["prep"] }] })],
+  ]) {
+    const r = searchChanges(m, t, mkFile(m, t, pair), { targets: [5] });
+    const prep = r.changes.find((c) => c.id === "prep")!, user = r.changes.find((c) => c.id === "user")!;
+    assert.deepEqual([prep.worth.opensWayFor[5], prep.worth.enables.map((e) => e.id), user.worth.opensWayFor[5]], [["user"], ["user"], []]);
+  }
+});
+
+test("20. two changes saving time on one part are added only when they say they add up; else counted once and flagged", () => {
+  const m = mkModel([mkNode("a", "dev0", "g0", 400), mkNode("b", "dev0", "g1")], [{ from: "a", to: "b", kind: "data", source: "ir" }]);
+  const t = mkCsv(["a", "b"], [[2, 2, "t1", 500, 500], [2, 2, "t2", 500, 500]]);
+  const save = (id: string, us: number, extra: Partial<Change> = {}, where?: { text: string }): Change => ({ id, text: id, optional: true, needs: [], excludes: [], touches: ["a"], effects: [{ kind: "time", target: "a", forecast: { lo: us, mid: us, hi: us, unit: "us", source: "s" }, where }], source: "s", ...extra });
+  const run = (changes: Change[]) => evalSet(prepModel(m, t), mkFile(m, t, changes), new Set(changes.map((c) => c.id)), "mid");
+  const pct = (us: number) => (1000 / (1000 - us) - 1) * 100;
+  const near = (got: number, want: number) => assert.ok(Math.abs(got - want) < 1e-9, `${got} != ${want}`);
+  const twice = run([save("x", 300), save("y", 300)]);
+  near(twice.gainPct, pct(300));
+  assert.deepEqual(twice.activeConditions.map((c) => [c.id, c.class, c.status]), [["overlap:x:y", "unknown", "active"]]);
+  // The larger one counts; a cost still adds to it.
+  near(run([save("x", 300), save("y", 100)]).gainPct, pct(300));
+  near(run([save("x", 300), save("y", 100), save("cost", -20)]).gainPct, pct(280));
+  // Said to add up (addsTo, needs): added, and still never more than the part has.
+  for (const said of [run([save("x", 300), save("y", 300, { addsTo: ["x"] })]), run([save("x", 300, { needs: ["y"] }), save("y", 300)])]) {
+    near(said.gainPct, pct(500));
+    assert.equal(said.activeConditions.length, 0);
+  }
+  // x and y say so, z does not: the larger of x+y and z.
+  near(run([save("x", 100), save("y", 100, { needs: ["x"] }), save("z", 150)]).gainPct, pct(200));
+  near(run([save("x", 100), save("y", 100, { needs: ["x"] }), save("z", 250)]).gainPct, pct(250));
+  // Savings on different steps claim nothing twice.
+  assert.equal(run([save("x", 300, {}, { text: "t1" }), save("y", 300, {}, { text: "t2" })]).activeConditions.length, 0);
+
+  // With no floor to rule it out, +50% is only unlikely: the pair reaches what one of them does.
+  const open = mkModel([mkNode("a", "dev0", "g0"), mkNode("b", "dev0", "g1")], m.edges);
+  const rep = searchChanges(open, t, mkFile(open, t, [save("x", 300), save("y", 300)]), { targets: [50] });
+  assert.equal(rep.targets[50].verdict, "unlikely");
+  near(rep.targets[50].bestSet!.gainPct.mid, pct(300));
+  assert.deepEqual(rep.changes.map((c) => c.worth.overlaps), [["y"], ["x"]]);
+  assert.match(formatSearchReport(rep), /x: .*may save the same as y \(counted once\)/);
+
+  // A reference that rests on mandatory changes counted once is not certain: nothing is excluded against it.
+  const opt = save("opt", 10, { touches: ["b"] });
+  opt.effects[0] = { ...opt.effects[0], target: "b", atMost: { value: 10, unit: "us", class: "proven", source: "s" } };
+  const verdict = (second: Partial<Change>) => searchChanges(m, t, mkFile(m, t, [save("p", 100, { optional: false }), save("q", 100, { optional: false, ...second }), opt]), { targets: [5], fromMandatory: true }).targets[5].verdict;
+  assert.equal(verdict({ needs: ["p"] }), "excluded");
+  assert.equal(verdict({}), "unlikely");
+});
+
+test("21. a change may remove a sync edge only by declaring it and what it breaks; the result is conditional, never proven", () => {
+  const m = mkModel([mkNode("a", "dev0", "g0"), mkNode("b", "dev1", "g1")], [{ id: "s_ab", from: "a", to: "b", kind: "sync", source: "ir" }], { dev1: true });
+  const t = mkCsv(["a", "b"], [[2, 2, "t1", 500, 500]]);
+  const unsync: Change = { id: "unsync", text: "no wait", optional: true, needs: [], excludes: [], touches: ["a", "b"], effects: [], dropEdges: [{ from: "a", to: "b", kind: "sync" }], breaks: [{ kind: "order-kept", on: ["s_ab"] }], source: "s" };
+  const ev = evalSet(prepModel(m, t), mkFile(m, t, [unsync]), new Set(["unsync"]), "mid");
+  assert.ok(Math.abs(ev.gainPct - 100) < 1e-9, `${ev.gainPct}`);
+  assert.deepEqual(ev.activeConditions.map((c) => [c.id, c.class]), [["sync:a->b", "conditional"]]);
+  const rep = searchChanges(m, t, mkFile(m, t, [unsync]), { targets: [50, 150] });
+  assert.equal(rep.targets[50].verdict, "possible in the model");
+  assert.equal(rep.targets[50].class, "predicted");
+  assert.equal(rep.targets[150].verdict, "excluded");
+  assert.ok([rep.targets[150], ...rep.targets[150].certificates].every((c) => c.class !== "proven"));
+  assert.match(rep.changes[0].result[50].text, /reaches \+50% alone .*, conditional on removing sync a->b$/);
+  assert.match(formatSearchReport(rep), /set \[unsync\]:.*unsync removes the synchronization a->b: holds only if order-kept there can be broken/);
+
+  // Anything less than the declaration is refused: no assumption named, another one, a wildcard, or a reference that does not say sync.
+  const refused: Array<Partial<Change>> = [{ breaks: [] }, { breaks: [{ kind: "time-kept", on: ["s_ab"] }] }, { breaks: [{ kind: "order-kept", on: ["*"] }] }, { dropEdges: ["s_ab"] }, { dropEdges: [{ from: "a", to: "b" }] }];
+  for (const less of refused) assert.throws(() => searchChanges(m, t, mkFile(m, t, [{ ...unsync, ...less }]), { targets: [50] }), /cannot drop sync edge/, JSON.stringify(less));
+});
+
+test("22. traffic that no modelled resource carries is not modelled: unknown, not no gain", () => {
+  const m = mkModel([mkNode("a", "dev0", "g0"), mkNode("b", "dev0", "g1")], [{ from: "a", to: "b", kind: "data", source: "ir" }]);
+  const t = mkCsv(["a", "b"], [[2, 2, "t1", 500, 500]]);
+  const bytes = (target: string): Change["effects"][number] => ({ kind: "bytes", target, forecast: { lo: 500, mid: 500, hi: 500, unit: "MB", source: "s" } });
+  const less: Change = { id: "less", text: "fewer bytes", optional: true, needs: [], excludes: [], touches: ["a"], effects: [bytes("a")], source: "s" };
+  const rep = searchChanges(m, t, mkFile(m, t, [less]), { targets: [5, 150] });
+  assert.deepEqual([rep.changes[0].result[5].status, rep.changes[0].result[5].class, rep.changes[0].result[5].maxGainPct], ["unknown", "unknown", null]);
+  assert.equal(rep.changes[0].worth.aloneGainPct, null);
+  assert.deepEqual(rep.changes[0].worth.notModelled, ["a"]);
+  assert.match(rep.targets[5].reason, /traffic of less is not modelled$/);
+  assert.deepEqual(rep.targets[5].certificates.map((c) => c.node.excluded), [["less"]], "only the set without it is ruled out: its part's time is not held against it");
+  assert.equal(rep.targets[150].verdict, "excluded", "more than the whole part can give is still excluded");
+  assert.match(formatSearchReport(rep), /less: result: not modelled for \+5%: .* \| worth: alone not modelled \(traffic on a\)/);
+  assert.deepEqual(evalSet(prepModel(m, t), mkFile(m, t, [less]), new Set(["less"]), "mid").activeConditions.map((c) => [c.id, c.class]), [["bytes:less:a", "unknown"]]);
+  // A target that is no part of the model excludes nothing either.
+  const lost = searchChanges(m, t, mkFile(m, t, [{ ...less, effects: [bytes("elsewhere")] }]), { targets: [5] });
+  assert.deepEqual([lost.changes[0].result[5].status, lost.targets[5].certificates.map((c) => c.node.excluded)], ["unknown", [["less"]]]);
+  // Carried: a time saving stated for the part, or bus traffic there.
+  const timed: Change = { ...less, effects: [bytes("a"), { kind: "time", target: "a", forecast: { lo: 100, mid: 100, hi: 100, unit: "us", source: "s" } }] };
+  const bus: SharedResource = { id: "bus0", kind: "bus", device: "dev0", rate: 500e9, cachedUs: { a: 100 }, source: "s" };
+  const used: Change = { ...less, uses: [{ resource: "bus0", node: "a", amount: -12, unit: "MiB" }] };
+  for (const file of [mkFile(m, t, [timed]), mkFile(m, t, [used], { resources: [bus] })]) assert.deepEqual(searchChanges(m, t, file, { targets: [5] }).changes[0].worth.notModelled, []);
 });

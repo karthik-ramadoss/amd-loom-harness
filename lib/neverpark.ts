@@ -5,12 +5,14 @@
  * largest wake cause of idle lanes, 209). In order (supervise.neverPark):
  *   a. the project backlog: the workspace queue (decideEnd already continues it), then BACKLOG.md, written ahead of
  *      time by the user or an overseer; an item is claimed by one lane and added to its queue;
- *   b. every entry of the opportunity map (lib/opportunity.ts), largest first, once per champion each; then the parked
- *      exact changes together (lib/stack.ts); then the question what the ceilings take as fixed, once per champion;
+ *   b. the best of what is on record (lib/work.ts): answers and findings nobody has dealt with, ideas, techniques,
+ *      proposals, the parts with room, what the ranking lacks, small changes together; last the question what the
+ *      ceilings take as fixed. Each once per champion, and not what a lane beside this one has taken;
  *   c. a held-out re-measure of the champion, once per champion (off by default: it spends GPU time on a measurement
  *      nobody asked for);
  *   d. only then the idle event, for the overseer, with what is still open.
  * A lane's "Done when" is a checkpoint: it is recorded when it is reached, and the next goal follows.
+ * supervise.neverPark.mode says which of a and b a lane takes: a lane whose work is handed out (overseer) takes only a.
  * lib/autofeed.ts is the runner-side counterpart (trial candidates for an idle GPU); this one gives the agent a goal.
  */
 
@@ -19,10 +21,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { LoomConfig } from "./config.ts";
 import type { Ledger } from "./ledger.ts";
-import { type Opportunity, boundText, opportunityMap } from "./opportunity.ts";
-import { mdeFor, stackSummary } from "./stack.ts";
 import { readState } from "./state.ts";
+import { type WorkKind, workList } from "./work.ts";
 import { type WorkItem, addItem } from "./workqueue.ts";
+import { claim } from "./workstate.ts";
 
 export interface BacklogItem {
   text: string;
@@ -85,10 +87,24 @@ export function takeBacklog(cfg: LoomConfig, names: string[], now = new Date()):
 }
 
 export interface Goal {
-  source: "backlog" | "hotspot" | "stack" | "rethink" | "remeasure";
+  source: "backlog" | WorkKind | "remeasure";
   /** Each goal but a backlog item is pulled once per champion: its key. */
   key: string;
   message: string;
+}
+
+/**
+ * Where a lane's work comes from when its queue is empty (supervise.neverPark.mode):
+ *   overseer    only what it is given: the queue, and the backlog when it is on
+ *   autonomous  the best of what is on record (lib/work.ts)
+ *   hybrid      what it is given first, then the best of what is on record
+ * Without a mode, the older switches say it: `hotspot` off means its work is handed out.
+ */
+export type WorkMode = "overseer" | "autonomous" | "hybrid";
+export function modeOf(cfg: LoomConfig): { mode: WorkMode; backlog: boolean; registry: boolean } {
+  const np = cfg.supervise.neverPark;
+  const mode = np.mode ?? (np.hotspot ? (np.backlog ? "hybrid" : "autonomous") : "overseer");
+  return { mode, backlog: np.backlog && mode !== "autonomous", registry: mode !== "overseer" };
 }
 
 /** What the agent is told about its lane's checkpoint (supervise.doneWhen). */
@@ -99,43 +115,46 @@ export function doneLine(text: string): string | undefined {
   return /^\s*\**DONE:?\**:?\s*(.+)$/m.exec(text)?.[1]?.trim();
 }
 
-/** The map's entries to work on: a lever's named parts in its place. */
-const openLevers = (map: Opportunity[]) => map.filter((o) => !map.some((x) => x.parent === o.target));
-
-const hotspotKey = (champion: string, o: Opportunity) => `hotspot:${champion}:${o.target}`;
+/** A work item's key for "once per champion". */
+export const pullKey = (id: string, champion = "none"): string => id.replace(/^(\w+)(?=:|$)/, `$1:${champion}`);
 
 /** What is still open when a lane has nothing left to pull: for the idle event, so that it never reads as finished. */
 export function openText(cfg: LoomConfig, ledger: Ledger, max = 4): string {
-  const open = openLevers(opportunityMap(cfg, ledger));
-  return open.length ? `still open: ${open.slice(0, max).map((o) => `${o.target} (${boundText(o)})`).join("; ")}${open.length > max ? `; ${open.length - max} more` : ""}` : "no opportunity map: the champion has no profile";
+  const open = workList(cfg, ledger).filter((w) => !w.held && w.kind !== "rethink");
+  return open.length ? `still open: ${open.slice(0, max).map((w) => (w.kind === "hotspot" ? w.title : `${w.id} ${w.title.slice(0, 60)}`)).join("; ")}${open.length > max ? `; ${open.length - max} more` : ""}` : "nothing on record to work on: no profile, no idea, no proposal";
 }
 
-/** The next goal for a lane with nothing to do (a, b, c above; undefined: raise idle). `pulled`: keys already pulled. */
-export function nextGoal(cfg: LoomConfig, ledger: Ledger, o: { names: string[]; pulled: string[]; now?: Date }): Goal | undefined {
+/**
+ * An independent look that is due, for a lane that always has work and so never asks for a goal (`told`: the one it was
+ * told of). Once per look, and not one it was given as a goal already.
+ */
+export function lookDue(cfg: LoomConfig, ledger: Ledger, o: { told?: string; pulled: string[]; now?: Date; dir?: string }): { id: string; message: string } | undefined {
+  if (!cfg.supervise.neverPark.enabled || !modeOf(cfg).registry) return undefined;
+  const w = workList(cfg, ledger, { now: o.now, dir: o.dir }).find((x) => x.kind === "round" && !x.held);
+  if (!w || w.id === o.told || o.pulled.includes(pullKey(w.id, readState(cfg.stateDir).champion?.label))) return undefined;
+  return { id: w.id, message: w.how };
+}
+
+/**
+ * The next goal for a lane with nothing to do (a, b, c above; undefined: raise idle). `pulled`: keys already pulled. The
+ * item is claimed for this lane, so that one beside it is offered something else.
+ */
+export function nextGoal(cfg: LoomConfig, ledger: Ledger, o: { names: string[]; pulled: string[]; now?: Date; dir?: string }): Goal | undefined {
   const np = cfg.supervise.neverPark;
+  const from = modeOf(cfg);
   const hint = doneHint(cfg.supervise.doneWhen);
-  if (np.backlog) {
+  if (from.backlog) {
     const it = takeBacklog(cfg, o.names, o.now);
     if (it) return { source: "backlog", key: `backlog:${it.id}`, message: `Nothing was queued, so the harness took the next item of the project backlog (${backlogFile(cfg)}) into your queue: ${it.id} ${it.title}\nCall loom_queue start first. If you need a decision from the user, call loom_ask_user.${hint}` };
   }
   const champion = readState(cfg.stateDir).champion?.label;
-  if (np.hotspot && champion) {
-    const map = openLevers(opportunityMap(cfg, ledger));
-    const top = map.find((x) => !o.pulled.includes(hotspotKey(champion, x)));
-    if (top) {
-      const first = map[0] === top;
-      const what = top.lever === "kernel" || top.lever === "overhead" ? "hot spot" : "lever";
-      return { source: "hotspot", key: hotspotKey(champion, top), message: `Nothing is queued. ${first ? `The latest profile's top ${what}` : `The next open ${what}`} is ${top.target} (${top.why}; ${boundText(top)}). Work it: profile first if the profile predates ${champion}, check its closed doors in loom_status, then try one change on it. Near its ceiling, local tuning has little left: look for fewer bytes or FLOPs, fusion, another unit or another algorithm. If nothing on it is worth a trial now, record what you checked and what would reopen it with loom_note and end your turn; the next one follows.${hint}` };
-    }
-    const s = stackSummary(cfg).groups.find((g) => g.entries.length >= 2 && g.sumPct >= mdeFor(cfg, g.metric));
-    const key = s && `stack:${champion}:${s.entries.map((e) => e.id).join("+")}`;
-    if (s && key && !o.pulled.includes(key)) {
-      return { source: "stack", key, message: `Nothing is queued, and ${s.entries.length} exact changes are parked that are too small to measure alone: ${s.entries.map((e) => `${e.id} ${e.lever} (+${e.estimatePct.toFixed(2)}%)`).join("; ")}. Together they come to about +${s.sumPct.toFixed(2)}% ${s.metric}, which a trial here can resolve. Apply them together on ${champion} and submit one loom_try (exact: true, idea: the ideas they tried).${hint}` };
-    }
-    const re = `rethink:${champion}`;
-    if (map.length && !o.pulled.includes(re)) {
-      return { source: "rethink", key: re, message: `Nothing is queued, and every open lever of ${champion} has been looked at. That is no end: ask what keeps ${champion} from being faster, and what shows that it has to be so. Take the largest cost that is left and question what its ceiling takes as fixed: is all of that work needed, can its traffic or an intermediate result go, can a dependency be relaxed, can it overlap or move to another device, does another algorithm or order have another bound, is the ceiling itself right? Record each answer that opens something as an idea (loom_note kind idea, with its target and expected gain), and each that closes something with its evidence and the assumption it rests on.${hint}` };
-    }
+  const now = o.now ?? new Date();
+  for (const w of from.registry ? workList(cfg, ledger, { now, dir: o.dir }) : []) {
+    const key = pullKey(w.id, champion);
+    if (w.held || o.pulled.includes(key)) continue;
+    if (w.topic && !claim(cfg.workspace, { topic: w.topic }, now, o.dir)) continue;
+    const say = ["hotspot", "stack", "rethink", "measure"].includes(w.kind) ? "" : `\n${w.id}: ${w.why}. If it is not worth doing, say why, and it is not offered again: loom-pi work say ${w.id} rejected --ref EVIDENCE WHY, or deferred --until WHAT WHY.`;
+    return { source: w.kind, key, message: `Nothing is queued. ${w.how}${say}${hint}` };
   }
   if (np.remeasure && champion && cfg.commands.perf) {
     const key = `remeasure:${champion}`;

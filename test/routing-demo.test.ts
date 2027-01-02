@@ -105,9 +105,10 @@ test("commands: decide, show, outcome with a record, history, statistics", () =>
 
 test("commands: bounds, references and opportunities need what they rest on; the review asks what is in the way", () => {
   const l = lane();
-  const b = { _: ["law"], "--metric": ["decode_tps"], "--at": ["160"], "--basis": ["proven"], "--ceiling": ["fundamental"] };
+  const b = { _: ["law"], "--metric": ["decode_tps"], "--at": ["160"], "--basis": ["extrapolation"], "--ceiling": ["fundamental"] };
   assert.throws(() => l.run("bound", b), /assumptions: missing/);
-  assert.match(l.run("bound", { ...b, "--assume": ["weights are read once"], "--ref": ["proof"] }).text, /law: fundamental \(proven\), decode_tps at most 160/);
+  assert.throws(() => l.run("bound", { ...b, "--basis": ["proven"], "--assume": ["weights are read once"], "--ref": ["proof.lean"] }), /a proven bound is checked here: .*missing: --graph, --recording, --part, --target.*Without a proof: --basis extrapolation/);
+  assert.match(l.run("bound", { ...b, "--assume": ["weights are read once"], "--ref": ["proof"] }).text, /law: fundamental \(extrapolation\), decode_tps at most 160/);
   assert.match(l.run("revise", { _: ["law", "they", "stay", "cached"], "--ref": ["t3"] }).text, /no longer holds/);
   assert.throws(() => l.run("reference", { _: ["other", "decode_tps=90"] }), /where the numbers were measured/);
   assert.match(l.run("opportunity", { _: ["overlap", "them"], "--level": ["3"] }).text, /o1: architecture: overlap them/);
@@ -116,6 +117,7 @@ test("commands: bounds, references and opportunities need what they rest on; the
   const r = l.run("review").text;
   assert.match(r, /^What prevents this implementation from being faster, and what evidence establishes whether that limitation is unavoidable\?/);
   assert.match(r, /L3 architecture: overlap them/);
+  assert.match(r, /proven, each for its own scope: nothing\n {2}used up by trials, not proven: no level; 1 closed regions, below\n {2}not known: parameters, kernel/);
   assert.match(r, /tile sizes: all measured, under this layout \[sweep:1\]/);
 });
 

@@ -151,7 +151,8 @@ Keys: `loom-pi pane keys NAME ctrl+c` (herdr's names; tmux's `C-c`, `Escape`, `E
 Work for later goes in a `BACKLOG.md` (one `- item` per line; `- @lane item` for one lane; `- [x]` is done) in the
 workspace, or for a whole project in a shared file named by `supervise.neverPark.backlogFile` (e.g.
 `"../BACKLOG.md"`). A lane that runs out of work takes the next item itself instead of standing by; each item goes to
-one lane. `supervise.doneWhen` gives a lane a checkpoint, which is recorded and ends nothing (docs/supervision.md, "Never park").
+one lane. With nothing assigned it takes the best of what is on record (`loom-pi work` shows the list);
+`supervise.neverPark.mode: "overseer"` keeps a lane to what it is given. `supervise.doneWhen` gives a lane a checkpoint, which is recorded and ends nothing (docs/supervision.md, "Never park").
 
 When an agent needs you it says so: a `question` or `stalled` event (`loom-pi status`, `loom-pi digest`), or a
 `loom_block` it raised (an approval with its recommendation). Answer with `loom-pi tell` in its workspace; the

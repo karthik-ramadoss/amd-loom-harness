@@ -116,8 +116,9 @@ flags still wake). `--project NAME` takes the project's registered loom-pi agent
 The stuck detector (lib/stuck.ts, `supervise.stuck`, on): repeated failing calls, repeated looks and block cycles get
 one steer naming the loop, then one `stalled` if it goes on.
 Never park (lib/neverpark.ts, `supervise.neverPark`, on; `supervise.doneWhen`): an end with nothing queued, running
-or awaited takes the next goal (BACKLOG.md item into the queue, each open lever, the parked stack, what the ceilings
-take as fixed, optionally a champion re-measure) before raising idle with what is still open; a "DONE:" line under a
+or awaited takes the next goal (BACKLOG.md item into the queue, then the best of what is on record: lib/work.ts,
+`loom-pi work`; optionally a champion re-measure) before raising idle with what is still open; `mode` says which of these
+a lane takes, and an independent look (lib/independent.ts) is offered when one is due; a "DONE:" line under a
 doneWhen records a checkpoint and the next goal follows (docs/supervision.md).
 Lane waits (lib/lanewait.ts): `loom_block on:"lane"` takes an `artifact` (job, commit, file or glob); its landing in
 the awaited lane (or here, or a track) wakes the waiter; the block's acknowledgement suggests an open queue item or the
@@ -612,7 +613,10 @@ trial rebased onto a newer champion is rebuilt on that champion's knobs plus its
 The stack (lib/stack.ts) groups parked changes by metric: estimates on different metrics never add up, and each group
 triggers at `stack.triggerMdes` times its own metric's MDE and carries its members' focus (else the focus whose
 primaries hold the metric). The stack trial's env is the current champion's env plus each member's own knob change
-(`envDiff`, else its env against its base champion's); a member equal to the champion is no clash. A stack result
+(`envDiff`, else its env against its base champion's); a member equal to the champion is no clash. While the parked
+changes still hold a whole stack that lost, the next stack trial leaves one of them out, weakest evidence first (a forecast before a
+measurement, then the smaller estimate): at most one try per member, and no set is measured twice against one champion on
+one SDK with the same implementations (commit, base and knobs). It goes out when a change is next parked. A stack result
 found unfair later is voided (`op: "void"` in stack.jsonl), so its set may be tried again against that champion.
 With a focus that names its primaries (`measure.focusPrimary`), the MDE gate (lib/levergoals.ts) judges only a
 forecast on one of them (the idea's forecast or the trial's own `predict`); a forecast on another metric gates nothing.

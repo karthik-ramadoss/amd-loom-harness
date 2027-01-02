@@ -112,6 +112,7 @@ export const ObservedSchema = Type.Object(
     assignments: Count,
     latencySec: Type.Optional(Type.Number({ minimum: 0 })),
     usdPerAssignment: Type.Optional(Type.Number({ minimum: 0 })),
+    usdPerSession: Type.Optional(Type.Number({ minimum: 0, description: "A lane's whole session on it, which lasts for hours: what is set aside for one before this machine has enough of its own." })),
     successRate: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
     escalationRate: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
     source: Type.String({ minLength: 1 }),

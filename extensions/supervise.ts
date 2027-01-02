@@ -47,11 +47,18 @@ import { type TrialExpectations, type TrialRun, trialExpectations, trialStalls }
 import { KEEP_FED, TRANSIENT_ORIENT, TRANSIENT_RESUME, TRANSIENT_RETRY, backingOffUntil, backoffMs, readTransient, transientWindowMs, requestHarnessSummary, writeTransient, type Running, decideEnd, overdue, reloadDue, reloadPending, takeReload, takeResume } from "../lib/supervise.ts";
 import { activeItem, finishItem, formatQueue, itemText, items, nextOpen, queueVersion, startItem } from "../lib/workqueue.ts";
 import { type StuckCall, detectLoop, stuckCall } from "../lib/stuck.ts";
-import { doneLine, nextGoal, openText, takeBacklog } from "../lib/neverpark.ts";
+import { doneLine, lookDue, modeOf, nextGoal, openText, pullKey, takeBacklog } from "../lib/neverpark.ts";
+import { workList } from "../lib/work.ts";
 import { formatArtifact, landed, parseArtifact, places } from "../lib/lanewait.ts";
 
 const text = (t: string, details: unknown = {}) => ({ content: [{ type: "text" as const, text: t }], details });
 const PROGRESS_TOOLS = new Set(["edit", "write", "apply_patch", "clone_block", "replace_range", "loom_try", "loom_submit", "loom_note", "loom_revert", "loom_finish"]);
+/** How often a lane that has nothing left looks whether there is something new. */
+const LOOK_AGAIN_MS = 60_000;
+/** How often a lane at work is checked for an independent look that is due (lib/independent.ts): it moves by the hour. */
+const LOOK_DUE_MS = 10 * 60_000;
+/** Work that changes no file here: a lane that does it has not stood still, though the stuck detector may still see a loop. */
+const WORK_TOOLS = new Set([...PROGRESS_TOOLS, "loom_profile", "loom_implement", "loom_handoff", "loom_round", "job_start"]);
 
 interface Memo {
   lastScoutMs?: number;
@@ -64,6 +71,8 @@ interface Memo {
   rankTried?: string[];
   /** Never park (lib/neverpark.ts): hot spots and re-measures already pulled. */
   parkPulled?: string[];
+  /** The independent look the lane was told of while it was at work. */
+  lookTold?: string;
   /** The queue version at which the lane said its "Done when" was met: the checkpoint is raised once per version. */
   doneVersion?: number;
 }
@@ -110,7 +119,12 @@ export default function (piBase: ExtensionAPI) {
   /** Goals the harness gave in a row that changed nothing. */
   let idlePulls = 0;
   /** Why the agent is idle: finished (wake it for new queue items), or waiting on the user or stuck (leave it). */
-  let idleBecause: "finished" | "waiting" | undefined;
+  let idleBecause: "finished" | "waiting" | "stalled" | undefined;
+  /** What was queued and on record when it went idle: only what is new since wakes it. */
+  let idleQueue: string | undefined;
+  let idleKnown: string[] = [];
+  let lookedAt = 0;
+  let lookDueAt = 0;
   /** Lead ids seen so far: a new card that takes the top of the ranking is announced once. */
   let knownLeads = new Set<string>();
   /** A blocking dialog in the pane (an extension's confirm or select): nobody away can answer it. */
@@ -391,6 +405,15 @@ export default function (piBase: ExtensionAPI) {
       send("loom-continue", `Start the next queue item: ${open.id} ${open.title}${open.detail ? `\n${open.detail}` : ""}\nCall loom_queue start first. If you need a decision from the user, call loom_ask_user.`, "followUp");
     }
 
+    // One that stalled: what is queued after that is somebody's word that there is other work. One that asked the user
+    // something waits for the answer.
+    const added = idleBecause === "stalled" && queueVersion(cfg.stateDir) !== idleQueue ? open : undefined;
+    if (added && ctxRef?.isIdle?.() && !ctxRef?.hasPendingMessages?.() && !holdsWork(cfg.stateDir) && !backingOffUntil(cfg.stateDir, cfg.supervise.transientBackoff)) {
+      idleBecause = undefined;
+      send("loom-continue", `A new queue item came in after you stopped: ${added.id} ${added.title}${added.detail ? `\n${added.detail}` : ""}\nCall loom_queue start first. If you need a decision from the user, call loom_ask_user.`, "followUp");
+    }
+    if (idleBecause === "finished" && !open && ctxRef?.isIdle?.() && !ctxRef?.hasPendingMessages?.() && Date.now() - lookedAt >= LOOK_AGAIN_MS) lookAgain();
+
     const now = Date.now();
     // Each running trial with its stage and last progress update (the runner's measuring/boxes entries), judged against
     // what a trial like it takes at that stage, with no-progress and ceiling backstops (lib/supervise.ts trialStalls).
@@ -421,6 +444,16 @@ export default function (piBase: ExtensionAPI) {
     if (dialog && !dialog.reported && now - dialog.since >= cfg.supervise.dialogAfterS * 1000) {
       dialog.reported = true;
       emitEvent(cfg, "question", `the session is waiting on a ${dialog.kind} dialog in its pane${dialog.title ? `: "${dialog.title}"` : ""}; only someone at the pane can answer it`);
+    }
+
+    // A lane that always has work never runs idle, so the list never gets to offer it a look at the whole.
+    if (Date.now() - lookDueAt >= LOOK_DUE_MS && !holdsWork(cfg.stateDir)) {
+      lookDueAt = Date.now();
+      const look = lookDue(cfg, ledger, { told: memo().lookTold, pulled: memo().parkPulled ?? [] });
+      if (look) {
+        setMemo({ lookTold: look.id });
+        post(cfg.stateDir, `${look.message}\nFinish what you are measuring first.`, { from: "the harness" });
+      }
     }
 
     // A new lead that is now the best open candidate, or a high-value one, is announced (even in pull mode).
@@ -578,7 +611,7 @@ export default function (piBase: ExtensionAPI) {
 
   pi.on("tool_execution_end", (e: any) => {
     tools.delete(e.toolCallId);
-    if (PROGRESS_TOOLS.has(e.toolName)) progress++;
+    if (WORK_TOOLS.has(e.toolName)) progress++;
     const args = callArgs.get(e.toolCallId);
     callArgs.delete(e.toolCallId);
     if (cfg?.supervise.stuck.enabled) checkStuck(stuckCall(e.toolName, args, { isError: !!e.isError, result: e.result, progress: PROGRESS_TOOLS.has(e.toolName), ts: Date.now(), wrappers: cfg.boxes.map((b) => b.name) }));
@@ -763,7 +796,12 @@ export default function (piBase: ExtensionAPI) {
     lastMark = undefined;
     idleContinues = 0;
     const finished = (d.kind === "event" && (d.type === "idle" || d.type === "queue-empty")) || (d.kind === "none" && (d.why === "queue-empty already raised" || d.why.startsWith("done when met")));
-    idleBecause = finished ? "finished" : "waiting";
+    // Stalled by itself, not by its provider: new work may wake it.
+    const stalled = d.kind === "event" && d.type === "stalled" && last?.stopReason !== "error";
+    idleBecause = finished ? "finished" : stalled ? "stalled" : "waiting";
+    idleQueue = queueVersion(cfg.stateDir);
+    lookedAt = Date.now();
+    idleKnown = finished && modeOf(cfg).registry ? workList(cfg, ledger).map((w) => pullKey(w.id, readState(cfg.stateDir).champion?.label)) : [];
     if (d.kind === "event") {
       if (d.type === "queue-empty") setMemo({ emptyVersion: queueVersion(cfg.stateDir) });
       emitEvent(cfg, d.type, d.text);
@@ -797,6 +835,22 @@ export default function (piBase: ExtensionAPI) {
     if (g.source !== "backlog") setMemo({ parkPulled: [...pulled, g.key].slice(-200) });
     traceEmit("supervise", { phase: "never-park", source: g.source, key: g.key });
     return { kind: "continue", message: g.message, item: NEVER_PARK };
+  };
+
+  /**
+   * A finished lane looks again: a backlog line written since goes into its queue (the next tick starts it), and something
+   * new on record (an answer, a round's proposals, what another lane gave up) is its next goal.
+   */
+  const lookAgain = () => {
+    lookedAt = Date.now();
+    if (!cfg.supervise.neverPark.enabled || holdsWork(cfg.stateDir) || readBlock(cfg.stateDir) || backingOffUntil(cfg.stateDir, cfg.supervise.transientBackoff)) return;
+    const pulled = memo().parkPulled ?? [];
+    const g = nextGoal(cfg, ledger, { names: laneNames(cfg), pulled: [...pulled, ...idleKnown] });
+    if (!g || g.source === "remeasure") return;
+    idleBecause = undefined;
+    if (g.source !== "backlog") setMemo({ parkPulled: [...pulled, g.key].slice(-200) });
+    traceEmit("supervise", { phase: "never-park", source: g.source, key: g.key, idle: true });
+    send("loom-continue", g.message, "followUp");
   };
 
   pi.registerCommand("loom-fresh-session", {
@@ -897,7 +951,7 @@ export default function (piBase: ExtensionAPI) {
   const whileYouWait = (c: LoomConfig, fresh: boolean): string => {
     const open = nextOpen(items(c.stateDir));
     if (open) return `While you wait: ${open.id} ${open.title} is open in your queue (loom_queue start ${open.id}), if it does not depend on what you wait for. `;
-    if (!fresh || !c.supervise.neverPark.enabled || !c.supervise.neverPark.backlog) return "";
+    if (!fresh || !c.supervise.neverPark.enabled || !modeOf(c).backlog) return "";
     const it = takeBacklog(c, laneNames(c));
     return it ? `While you wait: the next backlog item is now in your queue as ${it.id}: ${it.title} (loom_queue start ${it.id}), if it does not depend on what you wait for. ` : "";
   };

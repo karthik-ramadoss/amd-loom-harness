@@ -805,7 +805,7 @@ export function collectThreadForecasts(threads: ThreadRecord[]): ForecastRecord[
       ...(t.lever ? { lever: t.lever } : {}),
       ...(t.target ? { target: t.target } : {}),
       spec: t.forecast,
-      ...(t.forecastOutcome ? { result: t.forecastOutcome } : {}),
+      ...(t.forecastOutcome ? { result: t.forecastOutcome, concludedAt: t.conclusions.at(-1)?.item.ts } : {}),
       linkCertainty,
       workspace: t.workspace,
     });

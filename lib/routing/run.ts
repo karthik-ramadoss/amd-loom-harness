@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import type { Trace } from "../trace.ts";
 import { type ControllerCfg, type Evidence, type Scope, type StepResult, controllerCfg, resting, step } from "./adaptive.ts";
-import { campaignEvidence, deadlineAt } from "./campaign.ts";
+import { campaignEvidence, changedGround, deadlineAt } from "./campaign.ts";
 import { type Amounts, type Ask, type Entry, check, entries, readRows, release, reserve, routingDir, settle } from "./budget.ts";
 import { type Decision, type Request, budgetOf, budgetPolicy, decide } from "./decide.ts";
 import { type Cost, type PricedModel, type Tokens, costOf, estimateRun, pricingFor } from "./economics.ts";
@@ -26,6 +26,8 @@ export interface RunDeps {
   now?: () => Date;
   newId?: () => string;
   ledgerFile?: string;
+  /** The SDK and machine this lane works with, in one line. */
+  world?: string;
 }
 
 let n = 0;
@@ -34,7 +36,7 @@ const defaultId = (now: Date) => `r${now.getTime().toString(36)}-${process.pid.t
 export const controllerOf = (ctx: RoutingContext): ControllerCfg | undefined => (ctx.adaptive ? controllerCfg(ctx.adaptive.preset.adaptive!, ctx.adaptive.preference) : undefined);
 
 export function observationsOf(rows: StoreRow[]): Observation[] {
-  return pastRuns(rows).map((r) => ({ model: r.model, role: r.role, usd: r.usd, tokens: r.tokens, gpuMinutes: r.gpuMinutes, wallMinutes: r.wallMinutes, coverage: r.decision.coverage ?? "B", state: r.decision.state, useful: r.outcome.result === "unknown" ? undefined : r.outcome.result === "useful" }));
+  return pastRuns(rows).map((r) => ({ model: r.model, role: r.role, usd: r.usd, tokens: r.tokens, gpuMinutes: r.gpuMinutes, wallMinutes: r.wallMinutes, ...(r.decision.slot === "lane" ? { session: true } : {}), coverage: r.decision.coverage ?? "B", state: r.decision.state, useful: r.outcome.result === "unknown" ? undefined : r.outcome.result === "useful" }));
 }
 
 const BUDGET_PAUSE = "budget: ";
@@ -53,6 +55,9 @@ export function laneState(d: RunDeps, lane: string, family?: string, extra?: Evi
   const now = (d.now?.() ?? new Date()).toISOString();
   // The whole program's checkpoints and bounds are the lane's, not one family's.
   const own = family ? [] : campaignEvidence(d.stateDir, d.ctx, now, d.ledgerFile);
+  const scope = readScope(d.stateDir, lane, family, cfg, now);
+  if (d.world && scope.world !== d.world) own.push({ id: `environment:${now}`, ts: now, kind: "environment", by: "harness", text: d.world });
+  own.push(...changedGround(d.stateDir, scope, own, now));
   return sync(d.stateDir, { lane, family, cfg, now, extra: [...own, ...(extra ?? [])], config: d.ctx.hash, ledgerFile: d.ledgerFile });
 }
 
@@ -85,13 +90,13 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     for (const [k, x] of Object.entries(o.ctx.registry.models)) {
       const cost = x.prefer.length ? estimateRun(k, "", x, o.prices(k), m.observations).usd : null;
       if (cost === null) continue;
-      const no = check(m.entries, { id: q.id, ts: q.ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { usd: cost, ...(q.needs ?? {}) }, model: k, frontier: bp.frontier.includes(k), discovery: true }, bp.limits, { reserveFraction: bp.policy.reserveFraction });
+      const no = check(m.entries, { id: q.id, ts: q.ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { usd: cost, ...(q.needs ?? {}) }, model: k, frontier: bp.frontier.includes(k), discovery: true, ...(q.parent ? { parent: q.parent } : {}) }, bp.limits, { reserveFraction: bp.policy.reserveFraction });
       if (!no.length) return undefined;
       first ??= no[0].why;
     }
     return first;
   };
-  const say = (kind: "paused" | "resumed", text: string): void => {
+  const say = (kind: "paused" | "resumed" | "review-unavailable", text: string): void => {
     const e: Evidence = { id: `${kind}:${q.id}`, ts: q.ts, kind, by: "harness", cause: text, text };
     evidence.push(e);
     scope = step(scope!, [e], cfg!).scope;
@@ -105,6 +110,8 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     const why = fits();
     if (why) say("paused", `${BUDGET_PAUSE}${why}`);
   }
+  // VALIDATE waits for a review: one that cannot take place is no reason to do nothing. The finding stays unadmitted.
+  if (decision.unreviewed && scope?.state === "validate") say("review-unavailable", decision.unreviewed);
   return { decision, ask, scope, evidence };
 }
 
@@ -184,7 +191,7 @@ export function finish(d: RunDeps, decision: Decision, u: Used): Outcome {
   d.trace?.emit("routing-outcome", { ...o, type: undefined });
   if (decision.action === "run" && decision.state) {
     const family = decision.scope.includes("/") ? decision.scope.slice(decision.scope.indexOf("/") + 1) : undefined;
-    laneState(d, decision.lane, family, [{ id: `run:${decision.id}`, ts, kind: "assignment-ended", by: "harness", model: decision.model }]);
+    laneState(d, decision.lane, family, [{ id: `run:${decision.id}`, ts, kind: "assignment-ended", by: "harness", model: decision.model, began: decision.state as Evidence["began"] }]);
   }
   return o;
 }

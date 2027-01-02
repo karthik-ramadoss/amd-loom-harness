@@ -612,7 +612,10 @@ trial rebased onto a newer champion is rebuilt on that champion's knobs plus its
 The stack (lib/stack.ts) groups parked changes by metric: estimates on different metrics never add up, and each group
 triggers at `stack.triggerMdes` times its own metric's MDE and carries its members' focus (else the focus whose
 primaries hold the metric). The stack trial's env is the current champion's env plus each member's own knob change
-(`envDiff`, else its env against its base champion's); a member equal to the champion is no clash. A stack result
+(`envDiff`, else its env against its base champion's); a member equal to the champion is no clash. While the parked
+changes still hold a whole stack that lost, the next stack trial leaves one of them out, weakest evidence first (a forecast before a
+measurement, then the smaller estimate): at most one try per member, and no set is measured twice against one champion on
+one SDK with the same implementations (commit, base and knobs). It goes out when a change is next parked. A stack result
 found unfair later is voided (`op: "void"` in stack.jsonl), so its set may be tried again against that champion.
 With a focus that names its primaries (`measure.focusPrimary`), the MDE gate (lib/levergoals.ts) judges only a
 forecast on one of them (the idea's forecast or the trial's own `predict`); a forecast on another metric gates nothing.

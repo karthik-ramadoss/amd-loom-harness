@@ -30,7 +30,7 @@ export interface StackEntry {
 
 export type Row =
   | { op: "park"; entry: StackEntry }
-  | { op: "done"; ids: string[]; trial: string; kept: boolean; champion: string; ts: string }
+  | { op: "done"; ids: string[]; trial: string; kept: boolean; champion: string; sdk?: string; ts: string }
   /** A stack trial found unfair later (e.g. t79, measured with the champion's knobs undone): its loss does not count. */
   | { op: "void"; trial: string; reason: string; ts: string }
   /** Taken off the stack (e.g. t83's s10, re-run alone under measure.focusAnyWin): no longer parked. */

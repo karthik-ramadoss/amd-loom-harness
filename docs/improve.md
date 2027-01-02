@@ -45,7 +45,7 @@ There is no mode in which a change is released by itself.
   the packages; a later commit asks again. Only the evaluator in `improve.json`, as it is now, counts for accepting.
 - **The result** names what was gained and what was lost. It says that behaviour changed, not that a program got faster.
 - **The review** is by somebody other than the author, and not from the session that builds. An objection stands until the one who
-  made it admits the commit. Who reviewed is what the recorder says: the person who accepts sees each review and its file.
+  made it admits, also over later commits. Who reviewed is what the recorder says: the person who accepts sees each review and its file.
 - **Accepting** takes a person at a terminal: passing tests, nothing lost, a review that admits this very commit. It merges
   nothing; it prints the merge.
 

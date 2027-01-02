@@ -47,7 +47,7 @@ test("the order comes from benefit, independent examples, reach and records over
 test("what a change needs follows from the files it touches: trust, limits, rights, this gate and old tests are a person's", () => {
   assert.deepEqual(classOf(["A docs/x.md", "A test/new.test.ts"]), { risk: "low", about: [] });
   assert.deepEqual(classOf(["M lib/work.ts", "A test/new.test.ts"]), { risk: "normal", about: [] });
-  for (const [f, what] of [["M lib/routing/review.ts", /verified/], ["M lib/measure.ts", /correct or faster/], ["M lib/guard.ts", /may do/], ["M config/presets/adaptive.json", /spent/], ["M .github/workflows/tests.yml", /releases/], ["M lib/improve.ts", /judged/], ["M lib/improvecli.ts", /judged/], ["M scripts/launch.mjs", /judged/], ["M lib/routing/selective.ts", /verified/], ["M lib/routing/decide.ts", /spent/], ["M test/work.test.ts", /before/], ["D test/work.test.ts", /before/]] as const) {
+  for (const [f, what] of [["M lib/routing/review.ts", /verified/], ["M lib/measure.ts", /correct or faster/], ["M lib/guard.ts", /may do/], ["M config/presets/adaptive.json", /spent/], ["M .github/workflows/tests.yml", /releases/], ["M lib/improve.ts", /judged/], ["M lib/improvecli.ts", /judged/], ["M scripts/launch.mjs", /judged/], ["M lib/routing/selective.ts", /verified/], ["M extensions/routing.ts", /verified/], ["M config/roles.json", /verified/], ["M lib/routing/decide.ts", /spent/], ["M test/work.test.ts", /before/], ["D test/work.test.ts", /before/]] as const) {
     const c = classOf(["A docs/x.md", f]);
     assert.equal(c.risk, "authority", f);
     assert.match(c.about.join(), what);
@@ -200,6 +200,7 @@ test("only the evaluator a person configured counts, as it is now", () => {
   fs.writeFileSync(own, 'console.log(JSON.stringify([{ id: "all", pass: !process.argv[2].includes("base") }]))');
   assert.match(r.run(["evaluate", r.id, "--evaluator", own]), /judged by .*own\.mjs, not by the evaluator in improve\.json/);
   assert.throws(() => r.accept(), /judged by .*own\.mjs/);
+  assert.doesNotMatch(r.run(["status"]), /needs your decision/);
   r.run(["evaluate", r.id]);
   fs.appendFileSync(r.evaluator, "\n// another");
   assert.throws(() => r.accept(), /as it is now/);
@@ -211,6 +212,10 @@ test("whoever builds it does not review it, and another's word does not lift an 
   r.review("object", "model-b");
   r.review("admit", "model-c");
   assert.throws(() => r.accept(), /model-b objects/);
+  r.git(r.c.dir, "commit", "-qm", "later", "--allow-empty");
+  r.run(["evaluate", r.id]);
+  r.review("admit", "model-c");
+  assert.throws(() => r.accept(), /model-b objects/, "nor does a later commit");
   r.review("admit", "model-b");
   assert.match(r.accept(), /accepted/);
 });

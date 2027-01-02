@@ -245,7 +245,7 @@ export function submit(dir: string, o: NewEntry, examples: Example[], by: string
 
 /** What a person has to agree to, whatever the rest of a change is: files that hold trust, limits, rights or this gate. */
 const AUTHORITY: Record<string, string[]> = {
-  "what counts as verified": ["lib/routing/{review,selective,verification,proof,bounds}.ts", "lib/discover/verify.ts", "proofs/**"],
+  "what counts as verified": ["lib/routing/{review,selective,slots,resolve,verification,proof,bounds}.ts", "extensions/routing.ts", "config/roles.json", "lib/discover/verify.ts", "proofs/**"],
   "what counts as correct or faster": ["lib/{measure,stats,guards,gate,numericgate,determinism,trial,submitverdict,mainpromote,approval,championcheck,calibrate}.ts"],
   "what an agent may do": ["lib/{guard,protect,orchguard,laneisolation,toolfilter}.ts", "extensions/{loom-guard,tool-filter}.ts", "lib/host/**"],
   "what may be spent": ["lib/routing/{budget,economics,decide,run}.ts", "config/presets/**", "config/models.json", "config/claude-prices.json"],
@@ -319,9 +319,9 @@ export function missing(e: Entry, head: string | undefined): string[] {
   else if (head !== ev.commit) out.push(`it changed since it was evaluated (${ev.commit.slice(0, 9)}, now ${head.slice(0, 9)})`);
   if (ev.testsOk !== true) out.push(ev.testsOk === false ? "its tests fail" : "its tests were not run");
   if (ev.lost.length) out.push(`it loses ${ev.lost.join(", ")}`);
-  // An objection stands until the one who made it admits this commit; another's word does not lift it.
-  const last = new Map(e.reviews.filter((r) => r.commit === ev.commit).map((r) => [r.by, r]));
-  if (!last.size) out.push("nobody else reviewed it");
+  if (!e.reviews.some((r) => r.commit === ev.commit)) out.push("nobody else reviewed it");
+  // An objection stands until the one who made it admits; neither another's word nor a later commit lifts it.
+  const last = new Map(e.reviews.map((r) => [r.by, r]));
   for (const r of last.values()) if (r.verdict === "object") out.push(`${r.by} objects (${r.ref})`);
   return out;
 }
@@ -370,9 +370,9 @@ export function formatEntry(e: Entry): string {
   ].join("\n");
 }
 
-export function formatStatus(all: Entry[], p: Policy): string {
+export function formatStatus(all: Entry[], p: Policy, open = (e: Entry) => missing(e, e.evaluation?.commit)): string {
   const n = (...s: Entry["status"][]) => all.filter((e) => s.includes(e.status));
-  const waiting = n("evaluated", "reviewed").filter((e) => e.status === "reviewed" && !missing(e, e.evaluation?.commit).length);
+  const waiting = n("evaluated", "reviewed").filter((e) => e.status === "reviewed" && !open(e).length);
   const line = (e: Entry) => `  ${e.score.toFixed(2).padStart(6)}  ${e.id}  ${e.title.slice(0, 90)}`;
   return [
     `improve: mode ${p.mode}; ${n("open").length} open, ${n("building", "evaluated", "reviewed").length} in work, ${n("accepted").length} accepted, ${n("rejected").length} rejected`,

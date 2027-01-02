@@ -41,8 +41,7 @@ function runEvaluator(evaluator: string, tree: string): ReturnType<typeof parseC
 
 /** A tree of its own at a commit, for as long as it is needed: what somebody left in a working folder is not in it. */
 function atCommit<T>(io: Io, commit: string, fn: (tree: string) => T): T {
-  const tree = path.join(io.dir, "eval", commit.slice(0, 12));
-  if (fs.existsSync(tree)) git(io.root, "worktree", "remove", "--force", tree);
+  const tree = path.join(io.dir, "eval", `${commit.slice(0, 12)}-${process.pid}`);
   git(io.root, "worktree", "add", "--detach", tree, commit);
   try {
     copyModules(io.root, tree);
@@ -92,7 +91,7 @@ export function improve(o: Opts, io: Io): void {
     return full;
   };
 
-  if (sub === "status") return io.print(formatStatus(all(), io.policy));
+  if (sub === "status") return io.print(formatStatus(all(), io.policy, open));
   if (sub === "opportunities") {
     if (o["--json"]) return io.print(JSON.stringify(id ? find() : all(), null, 2));
     if (id) return io.print(formatEntry(find()));

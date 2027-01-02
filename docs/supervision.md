@@ -63,6 +63,10 @@ reads, two cron watchers polling every 10 minutes.
   question. Lanes also do not load that extension by default (`lane.globalExtensions`, docs/architecture.md).
 - Only the user adds queue items and rules. The agent works the queue and parks extra ideas.
 - The user's session (or any watcher) sleeps on `loom-pi events --wait` instead of polling a pane.
+- `loom-pi tell` names its sender: the user only from a terminal, else `$LOOM_MAIL_ROLE`, else "an overseer or a script".
+  The last eight that a session got are kept in every compaction summary, in order of time with what was typed into the
+  pane, so a priority changed by `tell` is not undone by an older typed one. A rule that somebody else passed on says so. Hosted lanes (Claude Code, agy, Codex) compact by
+  themselves and get the standing rules only.
 - An overseer's only recurring trigger is one background watcher, `loom-pi digest --wait --project PROJECT
   --heartbeat 180` (lib/digest.ts waitDigest). It blocks with no model and returns when something needs the overseer:
   a stall flag it has not seen (new, or stepped up 1x -> 4x -> 16x), a lane's session going down, a new champion, an
@@ -77,6 +81,11 @@ reads, two cron watchers polling every 10 minutes.
   front of it beside its 10-minute cron (2026-12-11). Crons are for one-off deadlines only (a reboot, a morning
   brief, a GO/NO-GO time); in 2026-12-06..10, 963 scheduled checks were 58% of the overseers' spend and 600 of them
   did nothing.
+- `--hold-facts MIN` (default 0, off): a `[fact]` post that is not urgent does not wake the watcher by itself for MIN
+  minutes after it was sent; it comes with whatever wakes first. Requests, blockers, results and mail without a kind
+  wake at once. Of 5,218 wake-ups by this watcher in 24 days 2,410 led to nothing, 1,466 of those by mail alone. A
+  replay with 5 minutes merges 608 of them into another wake-up; 254 that had led to something come later, by 2.3
+  minutes in the middle. Holding results as well would merge 1,899, but a result often frees a machine.
 - `--project NAME` covers the project's registered loom-pi agents (`loom-pi pane list NAME`) and their tracks, and
   reads the project's mail; workspaces named on the command line are added. Each waiter keeps its own memo,
   `~/.cache/loom-harness/digest-<$LOOM_MAIL_ROLE>-<wait|changed>.json` (`--memo NAME|FILE` to choose), so a watcher and

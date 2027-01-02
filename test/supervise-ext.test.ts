@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { mock, test } from "node:test";
 import supervise from "../extensions/supervise.ts";
+import { steer } from "../lib/campaignfile.ts";
 import { emitEvent, readEvents } from "../lib/events.ts";
 import { addRule, post, wakeDue } from "../lib/inbox.ts";
 import { resolveConfig } from "../lib/config.ts";
@@ -684,6 +685,31 @@ test("standing rules are their own prompt section in every run, a restarted sess
   const b = opts();
   await h.fire("before_agent_start", { systemPrompt: "BASE", ...b });
   assert.deepEqual(b.systemPromptOptions, a.systemPromptOptions, "the same sections every run: pi patches nothing, the prompt cache holds");
+});
+
+test("what the project is to be made fast for is in the prompt as of the session's start or last compaction; a change costs no cache", async () => {
+  const h = harness({ intent: { profile: "prefill" } });
+  const section = async () => {
+    const o = { systemPromptOptions: { selectedTools: [], toolGuidelines: {}, promptGuidelines: [], sections: {} as Record<string, string> } };
+    await h.fire("before_agent_start", o);
+    return o.systemPromptOptions.sections.intent;
+  };
+  const in_ = (ms: number) => new Date(Date.now() + ms);
+  await h.fire("session_start", { reason: "startup" });
+  const first = await section();
+  assert.match(first, /^What this project is to be made fast for: prefill v1/);
+  steer(h.cfg, { ts: in_(1000).toISOString(), by: "user", type: "focus", workloads: ["four_chats"], until: in_(3_600_000).toISOString() });
+  assert.equal(await section(), first, "not yet: it went out as a message (loom-pi campaign)");
+  await h.fire("session_start", { reason: "reload" });
+  assert.equal(await section(), first, "a reload keeps the conversation and its cache");
+  emitEvent(h.cfg, "compacted", "compacted with the harness summary", undefined, () => in_(2000));
+  assert.match(await section(), /\nFirst until .*: four_chats\./);
+  assert.equal(h.sent.length, 0, "nothing is sent by the session itself");
+  const none = harness();
+  await none.fire("session_start", { reason: "startup" });
+  const o = { systemPromptOptions: { selectedTools: [], toolGuidelines: {}, promptGuidelines: [], sections: {} as Record<string, string> } };
+  await none.fire("before_agent_start", o);
+  assert.equal(o.systemPromptOptions.sections.intent, undefined, "no profile: no section");
 });
 
 test("a rule added mid-conversation reaches the prompt only at the next compaction (it went out as a message); a reload does not fold it, a new session does", async () => {

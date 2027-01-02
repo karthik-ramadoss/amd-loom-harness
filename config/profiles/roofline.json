@@ -1,0 +1,21 @@
+{
+  "name": "roofline",
+  "version": 1,
+  "extends": "balanced",
+  "description": "The hardware's limit is the goal: whatever is farthest from its limit comes first.",
+  "phases": [
+    {
+      "name": "all",
+      "workloads": [
+        "read_short",
+        "read_long",
+        "write_short",
+        "write_long",
+        "first_word",
+        "next_turn",
+        "four_chats"
+      ],
+      "by": "limit"
+    }
+  ]
+}

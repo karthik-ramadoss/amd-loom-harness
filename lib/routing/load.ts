@@ -126,18 +126,20 @@ export function loadRoles(o: LoadOpts & { slots?: Record<string, string> }): Rol
 /** Where presets are: the shipped ones, then the user's (which win by name). */
 export const presetDirs = (o: Pick<LoadOpts, "root" | "env" | "home">) => [path.join(o.root, "config", "presets"), (o.env ?? process.env).LOOM_PRESETS_DIR || path.join(userConfigDir(o.env, o.home), "presets")];
 
-export interface PresetFile {
+export interface NamedFile {
   name: string;
   file: string;
   source: "shipped" | "user";
-  /** A shipped preset of the same name that this user file takes the place of. */
+  /** A shipped one of the same name that this user file takes the place of. */
   shadows?: string;
 }
+export type PresetFile = NamedFile;
 
-export function listPresets(o: LoadOpts): PresetFile[] {
+/** NAME.json in the shipped folder and the user's, which wins by name (presets here, profiles in lib/intent.ts). */
+export function listNamed(dirs: string[], o: LoadOpts): NamedFile[] {
   const list = o.list ?? fsList;
-  const byName = new Map<string, PresetFile>();
-  presetDirs(o).forEach((dir, i) => {
+  const byName = new Map<string, NamedFile>();
+  dirs.forEach((dir, i) => {
     for (const f of list(dir).filter((x) => x.endsWith(".json")).sort()) {
       const name = f.slice(0, -".json".length);
       const prev = byName.get(name);
@@ -147,25 +149,31 @@ export function listPresets(o: LoadOpts): PresetFile[] {
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** A preset by name with what it extends merged in (roles per role), checked by its schema. */
-export function loadPreset(name: string, o: LoadOpts): Preset {
+export const listPresets = (o: LoadOpts): PresetFile[] => listNamed(presetDirs(o), o);
+
+/** One of `all` by name, as its file has it, with what it extends under it (`join`). `kind`: preset, profile. */
+export function loadNamed(kind: string, name: string, all: NamedFile[], join: (parent: any, own: any) => any, o: LoadOpts): any {
   const read = o.read ?? fsRead;
-  const all = listPresets(o);
   const chain: string[] = [];
   const raw = (n: string): any => {
-    if (chain.includes(n)) throw new Error(`preset ${name}: extends goes round in a circle (${[...chain, n].join(" -> ")})`);
+    if (chain.includes(n)) throw new Error(`${kind} ${name}: extends goes round in a circle (${[...chain, n].join(" -> ")})`);
     chain.push(n);
     const f = all.find((p) => p.name === n);
-    if (!f) throw new Error(`no preset ${n}${chain.length > 1 ? ` (extended by ${chain.at(-2)})` : ""}: loom-pi presets list shows them (${all.map((p) => p.name).join(", ") || "none"})`);
+    if (!f) throw new Error(`no ${kind} ${n}${chain.length > 1 ? ` (extended by ${chain.at(-2)})` : ""}: loom-pi ${kind}s list shows them (${all.map((p) => p.name).join(", ") || "none"})`);
     const p = readJson(f.file, read);
     if (p?.name !== n) throw new Error(`${f.file}: its name is ${JSON.stringify(p?.name)}, not ${n} as the file says`);
     if (!p.extends) return p;
     const parent = raw(p.extends);
     const { extends: _, ...own } = p;
-    const merged = { ...overlay(parent, { ...own, roles: undefined }), name: own.name, version: own.version };
-    return parent.roles || own.roles ? { ...merged, roles: { ...parent.roles, ...own.roles } } : merged;
+    return { ...join(parent, own), name: own.name, version: own.version };
   };
-  const p = raw(name);
+  return raw(name);
+}
+
+/** A preset by name with what it extends merged in (roles per role), checked by its schema. */
+export function loadPreset(name: string, o: LoadOpts): Preset {
+  const join = (parent: any, own: any) => ({ ...overlay(parent, { ...own, roles: undefined }), ...(parent.roles || own.roles ? { roles: { ...parent.roles, ...own.roles } } : {}) });
+  const p = loadNamed("preset", name, listPresets(o), join, o);
   const errors = schemaErrors(PresetSchema, p, `preset ${name}`);
   if (errors.length) throw new Error(errors.join("\n"));
   return p;

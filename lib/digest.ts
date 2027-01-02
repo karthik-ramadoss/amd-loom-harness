@@ -333,11 +333,14 @@ export function formatWake(reasons: string[], ds: Array<WorkspaceDigest & { wake
   return [...out, ...extra].join("\n");
 }
 
-/** Mail to any of `roles` under `root` sent after `sinceIso`: one line each, and the newest time seen. */
-export function newMail(root: string, roles: string[], sinceIso: string): { lines: string[]; newest: string } {
+/**
+ * Mail to any of `roles` under `root` sent after `sinceIso`: one line each, and the newest time seen. `factsSince`: when
+ * the oldest was sent, if all of them only inform (a [fact] post that is not urgent, lib/mail.ts).
+ */
+export function newMail(root: string, roles: string[], sinceIso: string): { lines: string[]; newest: string; factsSince?: string } {
   let newest = sinceIso;
   const lines: string[] = [];
-  const all: Array<{ to: string; from: string; text: string; sentAt: string }> = [];
+  const all: Array<{ to: string; from: string; text: string; sentAt: string; urgent?: boolean }> = [];
   for (const role of [...new Set(roles)]) {
     const dir = path.join(root, role.replace(/[^\w.-]/g, "_"), "mail");
     let files: string[] = [];
@@ -359,7 +362,8 @@ export function newMail(root: string, roles: string[], sinceIso: string): { line
     lines.push(`mail ${m.sentAt.slice(5, 16).replace("T", " ")} ${m.from} -> ${m.to}: ${String(m.text).split("\n")[0].slice(0, 300)}`);
     if (m.sentAt > newest) newest = m.sentAt;
   }
-  return { lines, newest };
+  const informs = all.length > 0 && all.every((m) => !m.urgent && String(m.text).startsWith("[fact] "));
+  return { lines, newest, ...(informs ? { factsSince: all[0].sentAt } : {}) };
 }
 
 /**
@@ -393,6 +397,8 @@ export interface WaitDigestOptions {
   memoFile: string;
   /** The mail root and the roles whose mail wakes the waiter ("overseer", the overseer's own role). */
   mail?: { root: string; roles: string[] };
+  /** Mail that only informs waits this long for another reason to wake, then wakes by itself (0: at once). */
+  holdFactsMs?: number;
   heartbeatMs: number;
   everyMs: number;
   /** Pane states for the DIALOG flag (lib/mux.ts paneStatus); none: no pane is read. */
@@ -442,8 +448,9 @@ export async function waitDigest(o: WaitDigestOptions): Promise<{ text: string; 
   const r = await waitForChange(
     async () => {
       const ds = await lookAll();
-      const mail = o.mail ? newMail(o.mail.root, o.mail.roles, memo[mailKey].line) : { lines: [], newest: "" };
-      const reasons = [...ds.flatMap((d) => d.reasons), ...(mail.lines.length ? [`${mail.lines.length} mail to ${o.mail!.roles.join("/")}`] : [])];
+      const mail: ReturnType<typeof newMail> = o.mail ? newMail(o.mail.root, o.mail.roles, memo[mailKey].line) : { lines: [], newest: "" };
+      const held = mail.factsSince !== undefined && now() - Date.parse(mail.factsSince) < (o.holdFactsMs ?? 0);
+      const reasons = [...ds.flatMap((d) => d.reasons), ...(mail.lines.length && !held ? [`${mail.lines.length} mail to ${o.mail!.roles.join("/")}`] : [])];
       if (reasons.length) {
         settle(ds);
         if (mail.lines.length) memo[mailKey] = { line: mail.newest, eventIndex: 0 };

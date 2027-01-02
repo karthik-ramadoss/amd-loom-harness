@@ -1,0 +1,33 @@
+{
+  "name": "coding",
+  "version": 1,
+  "extends": "balanced",
+  "description": "A coding assistant: many turns over a cached code base, new files to read.",
+  "phases": [
+    {
+      "name": "turns",
+      "workloads": [
+        "next_turn",
+        "write_short"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "files",
+      "workloads": [
+        "read_short",
+        "read_long"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "rest",
+      "workloads": [
+        "write_long",
+        "first_word",
+        "four_chats"
+      ],
+      "by": "limit"
+    }
+  ]
+}

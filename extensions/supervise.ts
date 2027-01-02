@@ -20,6 +20,7 @@ import { HARNESS_ROOT, type LoomConfig, fillTemplate, loadConfig } from "../lib/
 import { defaultRunner } from "../lib/exec.ts";
 import { type LoomEvent, emitEvent, eventCursor, formatEvent, readEvents } from "../lib/events.ts";
 import { withFeature } from "../lib/features.ts";
+import { intentBrief } from "../lib/campaignfile.ts";
 import { formatMessage, post, standingRules, take, wakeDue } from "../lib/inbox.ts";
 import { trackJobsRunning, workerJobs } from "../lib/tracks.ts";
 import { endBlock, formatBlock, readBlock, recordBlock, writeBlock } from "../lib/block.ts";
@@ -592,7 +593,7 @@ export default function (piBase: ExtensionAPI) {
     const compacted = readEvents(cfg.stateDir).filter((x) => x.type === "compacted").at(-1)?.ts;
     const folded = [readState(cfg.stateDir).rulesFoldedAt, compacted].filter((x): x is string => !!x).sort().at(-1);
     const floors = floorsFrom(readCalibration(cfg.stateDir, deviceKey(sdkVersion(cfg.venv))), cfg);
-    applyPrompt(e.systemPromptOptions, prompt, standingRules(cfg.stateDir, folded), limitsSection(cfg, floors));
+    applyPrompt(e.systemPromptOptions, prompt, standingRules(cfg.stateDir, folded), limitsSection(cfg, floors), intentBrief(cfg, folded));
     return undefined;
   });
 
@@ -967,7 +968,7 @@ export default function (piBase: ExtensionAPI) {
       askedUser = true;
       questionOpen = true;
       emitEvent(c, "question", String(p.question));
-      return text("Asked. The answer will arrive as a message from the user. Continue with work that does not depend on it, or end your turn; the queue will not be auto-continued until then.");
+      return text("Asked. The answer will arrive as a message, which names its sender. Continue with work that does not depend on it, or end your turn; the queue will not be auto-continued until then.");
     },
   });
 }

@@ -14,6 +14,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Value } from "typebox/value";
+import { intentBrief } from "../campaignfile.ts";
+import { loadConfig } from "../config.ts";
 import { standingRules } from "../inbox.ts";
 
 export type DeliverAs = "steer" | "followUp" | "nextTurn";
@@ -331,6 +333,9 @@ export class AgentHost {
     await this.emit("session_compact", {});
     const rules = standingRules(this.o.stateDir);
     if (rules.length) this.queue.push({ content: `Standing rules from the user (they stay in force):\n${rules.map((r) => `- ${r}`).join("\n")}`, as: "nextTurn", trigger: false });
+    // Its system prompt has what the project was for when it started.
+    const intent = intentBrief(loadConfig(this.o.cwd));
+    if (intent) this.queue.push({ content: intent, as: "nextTurn", trigger: false });
     return this.take(["nextTurn"]);
   }
 

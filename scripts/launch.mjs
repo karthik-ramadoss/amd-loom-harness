@@ -40,14 +40,15 @@ usage:
               | card ID [--roots DIR]... | list [--state S] [--by-headroom] [--roots DIR]... | stats [--roots DIR]...
                               read-only cross-project knowledge store (lib/knowledge/): computed mechanism cards,
                               six closure states, <=6 cards / <=1800 chars, every number tied to its source line
-  loom-pi digest [--changed | --wait [--heartbeat MIN] [--every S]] [--project NAME] [--memo NAME|FILE] [WORKSPACE...]
+  loom-pi digest [--changed | --wait [--heartbeat MIN] [--every S] [--hold-facts MIN]] [--project NAME] [--memo NAME|FILE] [WORKSPACE...]
                               one line per workspace (session, champion, item, trials, jobs with its tracks', inbox,
                               block, and stall flags once a threshold is crossed: OVERDUE job, STALE-BLOCK, idle /
                               IDLE-NO-WORK, STUCK-TOOL, DIALOG in its pane) and the events since the last --changed digest; --changed prints only what moved, else "no changes"
                               (for an overseer's scheduled check: one call instead of reading panes); --wait blocks,
                               looking every S seconds (60), until something needs the overseer (a new or stepped-up
                               flag, session down, new champion, question/stall/verdict/incident/release event, a new
-                              verdict.json, mail to "overseer" or $LOOM_MAIL_ROLE): it prints why, then every line;
+                              verdict.json, mail to "overseer" or $LOOM_MAIL_ROLE; with --hold-facts a [fact] post
+                              waits up to MIN minutes for another reason): it prints why, then every line;
                               after --heartbeat MIN (180) with nothing, "nothing actionable in N h". --project NAME:
                               the project's registered lanes and their tracks, and its mail. Each caller has its own
                               memo (by $LOOM_MAIL_ROLE and mode) unless --memo names one
@@ -210,6 +211,14 @@ usage:
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
   loom-pi wait-ready URL [--pid PID] [--timeout S] [--log FILE]   wait for loom-serve (0 ready, 3 failed, 4 gone, 5 timeout)
+  loom-pi profiles [list | show [NAME] [--json] | validate [NAME...]]
+                              what is to be made fast (docs/profiles.md): workloads, the order they matter in, what may not
+                              get slower; show says which of them this project can measure (intent.measure)
+  loom-pi campaign [status] [--json] | set PROFILE | phase NAME | resume-profile
+                   | steer --focus WORKLOAD[,...] --for 3h [--protect WORKLOAD[,...]]   (each change: [--say "WORDS"])
+                              what the user wants of this project now, kept across compactions and restarts and told to
+                              every run; steer puts workloads first for a time. Only the user changes it; an overseer
+                              that passes it on gives their words (docs/profiles.md)
   loom-pi presets list | show NAME | validate [NAME...] | schema [--write]
                               execution presets (docs/routing.md): which model, on which CLI, at which effort, does each
                               role; validate checks every preset against the registry and roles, and says what cannot
@@ -272,7 +281,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing", "improve", "kernel"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "profiles", "campaign", "routing", "improve", "kernel"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -886,14 +895,15 @@ async function doTell(opts, cwd) {
   const o = options(opts.rest, [], ["--now", "--next", "--after", "--wake", "--rule"]);
   const msg = o._.join(" ").trim();
   if (!msg) throw new Error("usage: loom-pi tell [--now | --next | --after | --wake | --rule] TEXT");
+  const from = inbox.senderOf(inbox.atTerminal());
   if (o["--rule"]) {
-    inbox.addRule(cfg.stateDir, msg);
-    inbox.post(cfg.stateDir, `New standing rule (it stays in force, and is kept in every compaction summary): ${msg}`, { when: "now" });
+    inbox.addRule(cfg.stateDir, msg, undefined, from);
+    inbox.post(cfg.stateDir, `New standing rule (it stays in force, and is kept in every compaction summary): ${msg}`, { when: "now", from });
     return void console.log("rule added; the agent gets it at its next turn boundary");
   }
   // Default wake: an overseer's untagged note woke an idle lane at once (2026-12-06..10: 45 cold re-sends from tells).
   const when = o["--now"] ? "now" : o["--after"] ? "after" : o["--next"] ? "next" : "wake";
-  inbox.post(cfg.stateDir, msg, { when });
+  inbox.post(cfg.stateDir, msg, { when, from, tell: true });
   console.log({ now: "queued for the next turn boundary", next: "queued for when the current run ends", after: "queued for when the current queue item is finished", wake: "queued for the agent's next wake-up (the next turn boundary if it is running, at once if it waits on nothing)" }[when]);
 }
 
@@ -956,9 +966,8 @@ async function doImprove(opts) {
   const { improveDir, readPolicy } = await import("../lib/improve.ts");
   const { improve } = await import("../lib/improvecli.ts");
   const o = options(opts.rest, ["--text", "--area", "--cause", "--proposal", "--validate", "--benefit", "--effort", "--project", "--session", "--ref", "--file", "--base", "--by", "--evaluator"], ["--all", "--json"]);
-  // An agent's shell has the launcher's variable or its client's own, and no terminal.
-  const person = !!process.stdin.isTTY && !!process.stdout.isTTY && !process.env.LOOM_DISTRO_ROOT && !process.env.CLAUDECODE;
-  improve(o, { root: ROOT, dir: improveDir(), policy: readPolicy(), env: process.env, now: () => new Date(), person, print: (s) => console.log(s) });
+  const { atTerminal } = await import("../lib/inbox.ts");
+  improve(o, { root: ROOT, dir: improveDir(), policy: readPolicy(), env: process.env, now: () => new Date(), person: atTerminal(), print: (s) => console.log(s) });
 }
 
 async function doRow(opts, cwd) {
@@ -1371,7 +1380,9 @@ export async function main(argv) {
     const rest = [...opts.rest];
     const wi = rest.indexOf("--wait");
     const waitMin = wi >= 0 && /^\d+(\.\d+)?$/.test(rest[wi + 1] ?? "") ? Number(rest.splice(wi + 1, 1)[0]) : undefined;
-    const o = options(rest, ["--memo", "--every", "--heartbeat", "--project"], ["--changed", "--wait"]);
+    const o = options(rest, ["--memo", "--every", "--heartbeat", "--hold-facts", "--project"], ["--changed", "--wait"]);
+    const hold = Number(o["--hold-facts"]?.[0] ?? 0);
+    if (!(hold >= 0)) throw new Error("--hold-facts takes minutes");
     const wait = !!o["--wait"];
     const project = o["--project"]?.[0];
     const memoFile = dg.memoPath(path.join(os.homedir(), ".cache", "loom-harness"), { memo: o["--memo"]?.[0], role: process.env.LOOM_MAIL_ROLE, mode: wait ? "wait" : "changed" });
@@ -1414,7 +1425,7 @@ export async function main(argv) {
     const { mailRoot } = await import("../lib/mail.ts");
     const root = mailRoot(project ? { ...process.env, LOOM_MAIL_PROJECT: project } : process.env);
     const roles = ["overseer", ...(process.env.LOOM_MAIL_ROLE ? [process.env.LOOM_MAIL_ROLE] : [])];
-    const r = await dg.waitDigest({ cfgs, memoFile, mail: { root, roles }, heartbeatMs: Number(o["--heartbeat"]?.[0] ?? waitMin ?? 180) * 60_000, everyMs: Number(o["--every"]?.[0] ?? 60) * 1000, paneStatus });
+    const r = await dg.waitDigest({ cfgs, memoFile, mail: { root, roles }, heartbeatMs: Number(o["--heartbeat"]?.[0] ?? waitMin ?? 180) * 60_000, everyMs: Number(o["--every"]?.[0] ?? 60) * 1000, holdFactsMs: hold * 60_000, paneStatus });
     return void console.log(r.text);
   }
   if (opts.cmd === "lease") return doLease(opts, cwd);
@@ -1681,6 +1692,29 @@ export async function main(argv) {
       return void console.log(`recorded ${id}: publishing ${commit} with recipe ${recipe} is approved; run the release again (loom-pi submit release ${recipe} --commit ${commit})`);
     }
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
+  }
+  if (opts.cmd === "campaign") {
+    const { loadConfig } = await import("../lib/config.ts");
+    const { campaignCmd, lanesOf } = await import("../lib/campaignfile.ts");
+    const { atTerminal, post, senderOf } = await import("../lib/inbox.ts");
+    const { readRegistry, registryFile } = await import("../lib/agents.ts");
+    const o = options(opts.rest, ["--focus", "--protect", "--for", "--say"], ["--json"]);
+    const cfg = loadConfig(findWorkspace(cwd));
+    const sender = senderOf(atTerminal());
+    const tell = (text) => lanesOf(cfg, readRegistry(registryFile()).map((e) => e.dir), (d) => loadConfig(findWorkspace(d))).forEach((stateDir) => post(stateDir, text, { when: "wake", from: sender }));
+    process.exitCode = campaignCmd(o, { cfg, env: process.env, now: () => new Date(), person: atTerminal(), sender, out: (s) => console.log(s), tell });
+    return;
+  }
+  if (opts.cmd === "profiles") {
+    const { loadConfig } = await import("../lib/config.ts");
+    const { campaignFile, readLines } = await import("../lib/campaignfile.ts");
+    const { profilesCmd } = await import("../lib/intent.ts");
+    const o = options(opts.rest, [], ["--json"]);
+    const ws = findWorkspace(cwd);
+    const cfg = fs.existsSync(path.join(ws, "loom-distro.json")) ? loadConfig(ws) : undefined;
+    const active = cfg && readLines(campaignFile(cfg)).lines.findLast((l) => l.type === "profile")?.profile.name;
+    process.exitCode = profilesCmd(o._, { root: ROOT, cfg, active, json: !!o["--json"], out: (s) => console.log(s) });
+    return;
   }
   if (opts.cmd === "presets" || opts.cmd === "routing") {
     // Execution presets and routes (lib/routing/, docs/routing.md): read-only, nothing is started.

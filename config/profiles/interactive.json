@@ -1,0 +1,33 @@
+{
+  "name": "interactive",
+  "version": 1,
+  "extends": "balanced",
+  "description": "One person who waits for the answer: the first word, then a fluent reply.",
+  "phases": [
+    {
+      "name": "wait",
+      "workloads": [
+        "first_word",
+        "next_turn",
+        "write_short"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "read",
+      "workloads": [
+        "read_short"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "rest",
+      "workloads": [
+        "read_long",
+        "write_long",
+        "four_chats"
+      ],
+      "by": "limit"
+    }
+  ]
+}

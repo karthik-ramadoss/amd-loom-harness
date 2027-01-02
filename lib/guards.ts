@@ -9,6 +9,7 @@
  */
 
 import type { GuardRegime, LoomConfig } from "./config.ts";
+import type { LedgerEntry } from "./ledger.ts";
 import { type MeasureDeps, type Round, fmtPct, outlierRounds, runRounds, usableRounds } from "./measure.ts";
 import { comparePaired, higherIsBetter } from "./stats.ts";
 import { type WarmPair, warmEnabledForGuard } from "./warm.ts";
@@ -17,6 +18,9 @@ export type GuardVerdict = "ok" | "regressed" | "uncertain";
 
 export interface GuardMetricResult {
   metric: string;
+  /** What the champion and the candidate measured. */
+  champ: number;
+  trial: number;
   /** Change in the better direction, percent, and its interval (positive is better). */
   gainPct: number;
   lowPct: number;
@@ -55,11 +59,21 @@ export function judgeGuard(g: GuardRegime, rounds: Round[], cfg: LoomConfig): Om
     // A user-approved trade's loss metric (measure.approvedTrade) is held to the larger of the margin and its bound.
     const margin = Math.max(g.marginPct, cfg.measure.approvedTrade?.losses[k] ?? 0);
     const verdict: GuardVerdict = !Number.isFinite(lowPct) ? "uncertain" : lowPct > -margin ? "ok" : highPct < -margin ? "regressed" : "uncertain";
-    metrics.push({ metric: k, gainPct, lowPct, highPct, verdict });
+    metrics.push({ metric: k, champ: c.base, trial: c.cand, gainPct, lowPct, highPct, verdict });
   }
   const verdict: GuardVerdict = metrics.some((m) => m.verdict === "regressed") ? "regressed" : metrics.some((m) => m.verdict === "uncertain") || !metrics.length ? "uncertain" : "ok";
   const detail = metrics.map((m) => `${m.metric} ${fmtPct(m.gainPct)} [${fmtPct(m.lowPct)}, ${fmtPct(m.highPct)}] ${m.verdict}`).join("; ") || "no guard metrics measured";
   return { verdict, pairs: used.length, metrics, detail };
+}
+
+/**
+ * A guard's run as its ledger row keeps it: the numbers too, since a verdict alone does not say what a workload does now.
+ * A blind guard's stay out (judgeGuard's result reaches here without them): the agent reads the ledger.
+ */
+export function guardRow(r: GuardResult): NonNullable<LedgerEntry["guards"]>[number] {
+  const num = (x: number) => (Number.isFinite(x) ? Number(x.toPrecision(5)) : undefined);
+  const metrics = Object.fromEntries(r.metrics.filter((m) => Number.isFinite(m.gainPct)).map((m) => [m.metric, { champ: num(m.champ), trial: num(m.trial), gainPct: num(m.gainPct), lowPct: num(m.lowPct), highPct: num(m.highPct) }]));
+  return { name: r.name, verdict: r.verdict, pairs: r.pairs, ...(r.seconds !== undefined ? { seconds: Math.round(r.seconds) } : {}), ...(Object.keys(metrics).length ? { metrics } : {}) };
 }
 
 /**

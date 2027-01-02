@@ -1,0 +1,27 @@
+{
+  "name": "long-context",
+  "version": 1,
+  "extends": "balanced",
+  "description": "Long contexts first: reading them, then writing in them.",
+  "phases": [
+    {
+      "name": "long",
+      "workloads": [
+        "read_long",
+        "write_long"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "rest",
+      "workloads": [
+        "read_short",
+        "write_short",
+        "first_word",
+        "next_turn",
+        "four_chats"
+      ],
+      "by": "limit"
+    }
+  ]
+}

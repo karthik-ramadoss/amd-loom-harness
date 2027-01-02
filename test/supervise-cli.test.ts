@@ -22,7 +22,7 @@ function workspace(config: Record<string, unknown> = {}) {
   fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: ".", ...config }));
   const cfg = resolveConfig({ workspace: ".", ...config }, { cwd: ws });
   const cli = (...args: string[]) => {
-    const r = spawnSync("node", ["--disable-warning=ExperimentalWarning", LAUNCH, ...args], { cwd: ws, encoding: "utf-8" });
+    const r = spawnSync("node", ["--disable-warning=ExperimentalWarning", LAUNCH, ...args], { cwd: ws, encoding: "utf-8", env: { ...process.env, LOOM_MAIL_ROLE: "proj-overseer" } });
     return { code: r.status, out: (r.stdout + r.stderr).trim() };
   };
   return { ws, cfg, cli };
@@ -42,7 +42,7 @@ test("tell: a message per moment (by default with the next wake-up), and a rule 
     ["after", "commit first"],
     ["now", "New standing rule (it stays in force, and is kept in every compaction summary): perf sweeps at seeded T=1.0 only"],
   ]);
-  assert.deepEqual(standingRules(w.cfg.stateDir), ["perf sweeps at seeded T=1.0 only"]);
+  assert.deepEqual(standingRules(w.cfg.stateDir), ["perf sweeps at seeded T=1.0 only (passed on by proj-overseer)"], "no terminal here, so it is not the user's word");
   assert.notEqual(w.cli("tell").code, 0);
 });
 

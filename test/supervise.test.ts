@@ -4,12 +4,13 @@
 //   node --test test/supervise.test.ts
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { resolveConfig } from "../lib/config.ts";
 import { emitEvent, eventCursor, readEvents, waitEvents } from "../lib/events.ts";
-import { addRule, formatMessage, pending, post, standingRules, take } from "../lib/inbox.ts";
+import { addRule, atTerminal, formatMessage, pending, post, senderOf, standingRules, take } from "../lib/inbox.ts";
 import { type EndState, decideEnd, endsWithQuestion, overdue } from "../lib/supervise.ts";
 import { addItem, dropItem, finishItem, formatQueue, items, moveItem, queueVersion, reopenItem, startItem } from "../lib/workqueue.ts";
 import { tmp } from "./helpers.ts";
@@ -28,6 +29,23 @@ test("inbox: each message is delivered once, at its moment, oldest first", () =>
   assert.ok(fs.existsSync(path.join(dir, "inbox", "delivered")), "delivered messages are kept as a record");
   assert.match(formatMessage(take(dir, ["after"])[0]), /^Message from the user \(12:00 UTC\): after this item$/);
   assert.throws(() => post(dir, "  "), /empty/);
+});
+
+test("loom-pi tell: a message names who sent it; the user only from a terminal", () => {
+  assert.equal(senderOf(atTerminal({}, true), {}), "user");
+  // An agent's shell, with or without a terminal, and a script are not the user.
+  for (const [env, tty] of [[{ CLAUDECODE: "1" }, true], [{ LOOM_DISTRO_ROOT: "/x" }, true], [{}, false]] as const) assert.equal(senderOf(atTerminal(env, tty), env), "an overseer or a script");
+  assert.equal(senderOf(false, { LOOM_MAIL_ROLE: "proj-overseer" }), "proj-overseer");
+  const ws = tmp();
+  fs.writeFileSync(path.join(ws, "loom-distro.json"), JSON.stringify({ workspace: "." }));
+  const tell = (...a: string[]) => spawnSync(process.execPath, [path.join(import.meta.dirname, "..", "scripts", "launch.mjs"), "tell", ...a], { cwd: ws, encoding: "utf-8", env: { ...process.env, LOOM_MAIL_ROLE: "proj-overseer" } });
+  assert.equal(tell("--now", "4K first").status, 0);
+  assert.equal(tell("--rule", "no lossy formats").status, 0);
+  const stateDir = path.join(ws, ".loom-distro");
+  assert.deepEqual(pending(stateDir).map((m) => m.from), ["proj-overseer", "proj-overseer"]);
+  assert.match(formatMessage(pending(stateDir)[0]), /^Message from proj-overseer \(/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, "rules.jsonl"), "utf-8")).by, "proj-overseer");
+  assert.deepEqual(standingRules(stateDir), ["no lossy formats (passed on by proj-overseer)"]);
 });
 
 test("standing rules accumulate in order", () => {

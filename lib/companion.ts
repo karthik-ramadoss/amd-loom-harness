@@ -29,6 +29,7 @@ import { redact } from "./trace.ts";
 import { OVERSEER_ROLE } from "./overseer.ts";
 import { RANKER_ROLE } from "./ranker.ts";
 import { PLANNER_ROLE } from "./research.ts";
+import { intentConstraint } from "./campaignfile.ts";
 import { standingRules } from "./inbox.ts";
 import { formatQueue, items } from "./workqueue.ts";
 import { readWorkspaceMemory } from "./workspacemem.ts";
@@ -238,14 +239,17 @@ export function routedCompanion(cfg: LoomConfig, c: Companion, overrides: Record
 export async function prepareRun(run: Runner, cfg: LoomConfig, c: Companion, input: AskInput, o: { overrides?: Record<string, Record<string, unknown>>; on?: LoomConfig; ask?: Omit<SlotAsk, "slot" | "task"> } = {}, io?: SlotIo): Promise<Prepared> {
   const w = o.on ?? cfg;
   const ledger = new Ledger(w.ledgerPath);
-  const first = await prepare(run, w, ledger, routedCompanion(cfg, c, o.overrides, io, o.ask?.role), input);
+  // What the project is to be made fast for goes along with any work; a review judges evidence, not wishes.
+  // It is the asking lane's, also for work on one of its tracks.
+  const wanted = o.ask?.review || c.name === "reviewer" ? undefined : intentConstraint(cfg, new Date());
+  const first = await prepare(run, w, ledger, routedCompanion(cfg, c, o.overrides, io, o.ask?.role), input, undefined, wanted);
   // An escalation is asked anew: an answer of the model below it is what it escalates from.
   if ((first.cached !== undefined && !o.ask?.escalate && !o.ask?.leverage) || !routable(c, o.overrides ?? {})) return first;
   const r = openSlot(cfg, { slot: `companion:${c.name}`, task: input.question, ...o.ask }, io);
   if (!r) return first;
   const on = { ...companionOn(c, r), run: r };
   // The decision may differ from the usual route (an escalation, another model on trial): then so does the identity.
-  const p = on.model === first.companion.model && on.kind === first.companion.kind ? { ...first, companion: on } : await prepare(run, w, ledger, on, input);
+  const p = on.model === first.companion.model && on.kind === first.companion.kind ? { ...first, companion: on } : await prepare(run, w, ledger, on, input, undefined, wanted);
   if (p.cached !== undefined) dropSlot(cfg, r, "a saved answer serves", io);
   return p;
 }
@@ -392,14 +396,15 @@ export interface Prepared {
 }
 
 /** Build the full brief and its cache identity. Does not run anything. */
-export async function prepare(run: Runner, cfg: LoomConfig, ledger: Ledger, c: Companion, input: AskInput, maxBriefChars = 160_000): Promise<Prepared> {
+export async function prepare(run: Runner, cfg: LoomConfig, ledger: Ledger, c: Companion, input: AskInput, maxBriefChars = 160_000, wanted = ""): Promise<Prepared> {
   if (!input.question.trim()) throw new Error("`question` is required");
   const { brief: body, fileKey } = await buildBrief(run, cfg.workspace, input, maxBriefChars);
   const packet = c.statePacket ? statePacket(cfg, ledger) : "";
   const ctx = c.context.length ? readContextFiles(cfg.workspace, c.context) : "";
   const mem = c.memory === false ? "" : readWorkspaceMemory(cfg.workspace);
-  const brief = redact([packet, ctx, mem, body].filter(Boolean).join("\n\n---\n\n"));
-  const identity = JSON.stringify([c.kind, c.model, c.effort, c.role, c.tools, input.question.trim(), fileKey, packet, ctx, mem]);
+  const aim = wanted && `# What the project is to be made fast for\n\n${wanted}`;
+  const brief = redact([packet, aim, ctx, mem, body].filter(Boolean).join("\n\n---\n\n"));
+  const identity = JSON.stringify([c.kind, c.model, c.effort, c.role, c.tools, input.question.trim(), fileKey, packet, ctx, mem, ...(aim ? [aim] : [])]);
   // An uncached companion's brief is never the same request twice: the workspace it acts on has changed.
   const id = createHash("sha256").update(c.cache ? identity : `${identity}${Date.now()}${Math.random()}`).digest("hex").slice(0, 16);
   const dir = path.join(cfg.stateDir, "companion");

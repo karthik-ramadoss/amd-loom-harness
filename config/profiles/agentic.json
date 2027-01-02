@@ -1,0 +1,33 @@
+{
+  "name": "agentic",
+  "version": 1,
+  "extends": "balanced",
+  "description": "Agents at work: many short turns deep in a long context, several at once.",
+  "phases": [
+    {
+      "name": "turns",
+      "workloads": [
+        "next_turn",
+        "write_long"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "together",
+      "workloads": [
+        "four_chats"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "rest",
+      "workloads": [
+        "read_short",
+        "read_long",
+        "write_short",
+        "first_word"
+      ],
+      "by": "limit"
+    }
+  ]
+}

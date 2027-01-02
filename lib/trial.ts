@@ -33,7 +33,7 @@ import { type Ledger, type LedgerEntry, UNMEASURED, comparable } from "./ledger.
 import { type Decided, type PerfResult, type Round, confirmCheck, decide, fmtPct, focusMeasureCfg, largestGainPct, meanMetrics, outlierRounds, progressTracker, runRounds } from "./measure.ts";
 import { higherIsBetter, type PairedComparison } from "./stats.ts";
 import { runAudit } from "./audit.ts";
-import { effectiveGuardForTrial, formatGuards, guardCosts, runGuards } from "./guards.ts";
+import { effectiveGuardForTrial, formatGuards, guardCosts, guardRow, runGuards } from "./guards.ts";
 import { deviceKey, floorsFrom, readCalibration } from "./calibrate.ts";
 import { sdkVersion } from "./conditions.ts";
 import { commandEnv, shell, stopPid, localEnv } from "./platform.ts";
@@ -1618,7 +1618,7 @@ async function runTrial(d: TrialDeps, input: TryInput, frozen: Frozen, holder: {
         guardCfg.measure.guards,
       );
       guardResults = results;
-      guardRuns = results.map((r) => ({ name: r.name, verdict: r.verdict, pairs: r.pairs, ...(r.seconds !== undefined ? { seconds: Math.round(r.seconds) } : {}) }));
+      guardRuns = results.map(guardRow);
       guardNote = [formatGuards(results, Object.fromEntries(allGuards.map((g) => [g.name, g.marginPct]))), ...[...skips].map(([n, why]) => `guard ${n}: SKIPPED: ${why}`)].filter(Boolean).join("\n");
       const bad = results.find((r) => r.verdict !== "ok");
       if (bad) failed = `guard ${bad.name} ${bad.verdict}: ${bad.detail}`;

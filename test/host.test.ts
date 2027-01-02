@@ -13,6 +13,8 @@ import guard from "../extensions/loom-guard.ts";
 import jobs from "../extensions/jobs.ts";
 import mail from "../extensions/mail.ts";
 import supervise from "../extensions/supervise.ts";
+import { steer } from "../lib/campaignfile.ts";
+import { loadConfig } from "../lib/config.ts";
 import { readEvents } from "../lib/events.ts";
 import { OPENING, agy, lastText } from "../lib/host/agy.ts";
 import { claude } from "../lib/host/claude.ts";
@@ -189,6 +191,18 @@ async function lane(cli: "claude" | "agy" | "codex", config: Record<string, unkn
   const told = (out: any): string => out?.hookSpecificOutput?.additionalContext ?? out?.injectSteps?.[0]?.userMessage ?? out?.reason ?? "";
   const refused = (out: any): string => out?.hookSpecificOutput?.permissionDecisionReason ?? (out?.decision === "deny" ? out.reason : "");
   return { ws, stateDir, host, hook, says, told, refused, wakes: () => wakes, events: () => readEvents(stateDir).map((e) => e.type) };
+}
+
+for (const cli of ["claude", "codex"] as const) {
+  test(`${cli}: what the project is to be made fast for is in the lane's prompt, and said as it is now after the CLI compacted`, async () => {
+    const l = await lane(cli, { intent: { profile: "prefill" } });
+    assert.match(await l.host.prompt(), /<intent>\nWhat this project is to be made fast for: prefill v1/);
+    assert.doesNotMatch(l.told(await l.says.prompt("go")), /made fast for/);
+    steer(loadConfig(l.ws), { ts: new Date().toISOString(), by: "user", type: "phase", phase: "long" });
+    assert.match(l.told(await l.hook("SessionStart", { source: "compact" })), /made fast for: prefill v1[\s\S]*\nNow: long \(read_long\)/);
+    assert.deepEqual((await l.says.stop("All done.")) ?? {}, {}, "the run may end");
+    assert.equal(l.wakes(), 0);
+  });
 }
 
 for (const cli of ["claude", "agy", "codex"] as const) {

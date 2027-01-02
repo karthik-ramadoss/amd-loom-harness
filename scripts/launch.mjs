@@ -1150,6 +1150,7 @@ async function doHeadless(opts, cwd) {
     env: { ...p.env, LOOM_DISTRO_HEADLESS: "1", PI_OFFLINE: process.env.PI_OFFLINE },
     baseArgs: ["--mode", "json", "--session-dir", sessionDir, ...p.args],
     prompt: buildTaskPrompt(task, orientation),
+    budgetMs: totalMin ? totalMin * 60000 : undefined,
     deadlineMs: totalMin ? (totalMin * 1.5 + 60) * 60000 : undefined,
     log: (m) => console.error(`loom-pi: ${m}`),
     onEvent: (e) => {

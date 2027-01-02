@@ -145,6 +145,8 @@ export interface TaskOpts extends Omit<SessionOpts, "args"> {
   maxIdleContinues?: number;
   maxTurns?: number;
   deadlineMs?: number;
+  /** The time the task was given, when the deadline has slack on top: how much is left is told and judged by this. */
+  budgetMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -181,8 +183,9 @@ export async function runTask(o: TaskOpts): Promise<TaskResult> {
     outputTokens += r.outputTokens;
     if (r.result) {
       // With a tenth of the budget left or less, or a session that did nothing since the last result, it stands.
-      const leftNow = o.deadlineMs ? o.deadlineMs - (now() - start) : 0;
-      const early = o.deadlineMs && leftNow > o.deadlineMs / 10 ? endsTooEarly(r.result) : undefined;
+      const budget = o.budgetMs ?? o.deadlineMs ?? 0;
+      const leftNow = budget - (now() - start);
+      const early = budget && leftNow > budget / 10 ? endsTooEarly(r.result) : undefined;
       if (!early || (checkpoint && r.toolCalls === 0)) {
         const s = String(r.result.status ?? "ok");
         return end(s === "failed" ? "failed" : s === "stopped" ? "stopped" : "ok", r.result);

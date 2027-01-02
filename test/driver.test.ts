@@ -108,6 +108,14 @@ test("with budget left, a result without a reason to end is a checkpoint and the
   assert.deepEqual([silent.status, silent.result!.champion], ["ok", "t3"], "a checkpoint is not lost");
 });
 
+test("how much is left is told and judged by the task's own time, not by the slack its deadline has on top", async () => {
+  const t = run([{ tools: 2, text: 'LOOM_RESULT {"status":"ok","champion":"t3"}' }, { tools: 1, text: 'LOOM_RESULT {"status":"ok","champion":"t4","reason":"complete"}' }]);
+  await runTask({ ...t.opts, budgetMs: 600_000, deadlineMs: 6_000_000 });
+  assert.match(t.invocations()[1].at(-1), /and 10 minutes of the budget are left/);
+  const over = await runTask({ ...run([{ tools: 2, text: 'LOOM_RESULT {"status":"ok","champion":"t3"}' }]).opts, budgetMs: 1, deadlineMs: 6_000_000 });
+  assert.equal(over.sessions, 1, "its time is up: the result stands");
+});
+
 test("the deadline kills a hung session and reports a timeout", async () => {
   const t = run([{ hang: true }]);
   const r = await runTask({ ...t.opts, deadlineMs: 400 });

@@ -243,6 +243,9 @@ options:
 Everything after -- goes to the agent's CLI unchanged, e.g.  loom-pi -- --model gpt-6.1-sol --thinking xhigh
 `;
 
+/** The commands that take the routing flags (--preset, --role, budgets ...). */
+const ROUTED_COMMANDS = ["run", "headless", "pane", "presets", "routing", "stats"];
+
 /** Parse launcher arguments. Anything after `--` belongs to pi. */
 export function parseArgs(argv) {
   const out = { cmd: "run", dir: undefined, companions: {}, agent: undefined, cli: undefined, budget: undefined, targets: undefined, excludeTools: undefined, noAgentsAddendum: false, isolated: false, copyModels: false, dryRun: false, git: false, help: false, rest: [], piArgs: [], routing: undefined };
@@ -264,9 +267,11 @@ export function parseArgs(argv) {
       if (v === undefined) throw new Error(`${a} needs a value`);
       return v;
     };
-    // Routing (docs/routing.md), for a lane, pane new and the routing commands alike.
+    // Routing (docs/routing.md), for a lane, pane new and the routing commands alike; other commands have flags of their
+    // own by these names (options --preset).
     const routing = out.routing ?? {};
-    if (routingFlag(a, val, routing)) out.routing = routing;
+    const routes = ROUTED_COMMANDS.includes(out.cmd);
+    if (routes && routingFlag(a, val, routing)) out.routing = routing;
     else if (a === "--agent") out.agent = val();
     else if (a === "--cli") out.cli = val();
     else if (a === "--companion") Object.assign(out.companions, parseCompanion(val()));

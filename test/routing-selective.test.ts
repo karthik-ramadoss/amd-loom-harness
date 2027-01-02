@@ -37,17 +37,24 @@ test("an objection that cites a review without evidence does not move the lane; 
   recordReview(stateDir, { ...row, decision: "r2", answer: answer("two.md", GROUNDED), optional: true });
   recordReview(stateDir, { ...row, decision: "r3", answer: answer("three.md", SPECULATIVE) });
   assert.match(unsupportedObjection(stateDir, ["r1"])!, /does not hold the work up/);
-  assert.match(unsupportedObjection(stateDir, ["one.md"])!, /does not hold the work up/, "also by the file of its answer");
+  for (const ref of ["one.md", "one.md:3", " one.md:3-9", "one.md#L3"]) assert.match(unsupportedObjection(stateDir, [ref])!, /does not hold the work up/, `also by the file of its answer: ${ref}`);
   assert.deepEqual([["r2"], ["r3"], ["t12"]].map((r) => unsupportedObjection(stateDir, r)), [undefined, undefined, undefined]);
 });
 
 test("what was reviewed is known by its bytes, wherever the lines are that were named", () => {
   const ws = tmp("sel-");
   fs.writeFileSync(path.join(ws, "k.loom"), "one");
-  const a = artifactOf(ws, ["k.loom:10-20", "abc123"]);
-  assert.equal(artifactOf(ws, ["abc123", "k.loom"]), a);
+  const a = artifactOf(ws, ["k.loom:10-20"]);
+  for (const same of [["k.loom"], ["./k.loom"], [path.join(ws, "k.loom")], ["k.loom", "k.loom:3"], ["k.loom", "see the note of 3 March"]]) assert.equal(artifactOf(ws, same), a, same.join());
   fs.writeFileSync(path.join(ws, "k.loom"), "two");
-  assert.notEqual(artifactOf(ws, ["abc123", "k.loom"]), a);
+  assert.notEqual(artifactOf(ws, ["k.loom"]), a);
+  assert.equal(artifactOf(ws, ["trial t12", "b3"]), artifactOf(ws, ["b3", "trial t12 "]), "without a file, what they say");
+  assert.equal(artifactOf(ws, []), undefined);
+});
+
+test("a review without anything named to review is not asked", () => {
+  const p = { strategy: "selective", budgetFraction: 0.05, perDay: 9, reviewers: 1, criticRounds: 1 } as const;
+  assert.match((optionalReview(p, { why: "closing", checks: ["t1"] }, [], "2027-01-02T10:00:00Z") as { refuse: string }).refuse, /^R0: name what is to be reviewed/);
 });
 
 test("an objection is examined once, and switched off is off", () => {

@@ -185,8 +185,10 @@ export default function (pi: ExtensionAPI) {
       if (coverage && !(COVERAGE as readonly string[]).includes(coverage)) return text(`coverage is ${COVERAGE.join(", ")}`, { status: "refused" });
       // Whether something requires it is what the files say, not who asks.
       const trusted = r.review ? (await trustedChanges(cfg, new Git(defaultRunner, cfg.workspace))).filter((t) => sheet.sources?.some((x: string) => x.includes(t.file))) : [];
-      const review = r.review ? { ...why, ...(trusted.length ? { required: true } : {}), ...(sheet.sources?.length ? { artifact: artifactOf(cfg.workspace, sheet.sources) } : {}) } : undefined;
-      if (r.review && sheet.deliverable) sheet.deliverable = `${sheet.deliverable}. ${trusted.length ? "" : `${OBJECTION_LINES} `}${VERDICT_LINE}`;
+      const artifact = r.review ? artifactOf(cfg.workspace, sheet.sources ?? []) : undefined;
+      const review = r.review ? { ...(why ? { why: why.why, checks: why.checks, ...(why.answers ? { answers: why.answers } : {}) } : {}), ...(trusted.length ? { required: true } : {}), ...(artifact ? { artifact } : {}) } : undefined;
+      const limited = (s.d.ctx.adaptive?.preset ?? s.d.ctx.preset).review?.optional && !trusted.length;
+      if (r.review && sheet.deliverable) sheet.deliverable = `${sheet.deliverable}. ${limited ? `${OBJECTION_LINES} ` : ""}${VERDICT_LINE}`;
       const bad = handoffErrors(sheet as Partial<Handoff>);
       if (bad.length) return text(`the sheet is not ready:\n- ${bad.join("\n- ")}`, { status: "refused" });
       // The routing decides this run, so a command of the workspace's own in the runner's place is not it.
@@ -208,7 +210,7 @@ export default function (pi: ExtensionAPI) {
       fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id, companion: c }));
       const job = `companion-${role.slice(0, 20)}-${prep.id.slice(0, 6)}`;
       new JobStore(path.join(cfg.stateDir, "jobs")).start({ name: job, cmd: `node --disable-warning=ExperimentalWarning "${HARNESS_ROOT}/scripts/companion-run.mjs" "${req}"`, cwd: cfg.workspace });
-      if (r.review) recordReview(cfg.stateDir, { ts: new Date().toISOString(), decision: d.id, model: d.model!, answer: prep.file, files: trusted, ...(d.review?.required ? {} : { optional: true }) });
+      if (r.review) recordReview(cfg.stateDir, { ts: new Date().toISOString(), decision: d.id, model: d.model!, answer: prep.file, files: trusted, ...(d.review?.tier ? { optional: true } : {}) });
       new Ledger(cfg.ledgerPath).append({ kind: "consult", label: `${role}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, run: d.id, verdict: "started" });
       return text(`${d.id}: ${d.role} on ${d.model} (${d.backend}, ${d.effort}${d.level ? `, escalation level ${d.level}` : ""}) is working on it in the background (job ${job}): ${d.reasons.join("; ")}. Its answer arrives as a message and is saved to ${prep.file}; do not poll.`, { job, decision: d.id, id: prep.id });
     },

@@ -14,7 +14,7 @@ import { type Decision, taskKey } from "../lib/routing/decide.ts";
 import { formatHandoff, handoffErrors } from "../lib/routing/handoff.ts";
 import { type Observation, recommend, wilson } from "../lib/routing/learn.ts";
 import { type Probe, routingContext } from "../lib/routing/resolve.ts";
-import { formatEconomics } from "../lib/routing/report.ts";
+import { formatEconomics, simulate } from "../lib/routing/report.ts";
 import { type RunDeps, cancel, finish, laneState, route } from "../lib/routing/run.ts";
 import { approachOf, harnessEvidence } from "../lib/routing/signals.ts";
 import { appendRow, readDecisionRows, readEvidence, readScopes } from "../lib/routing/store.ts";
@@ -163,6 +163,42 @@ test("optional reviews use up their share of the budget, and a required one stil
   assert.equal(l.ask({ role: "scientific-review", campaign: "c" }).action, "run", "a finding that waits is reviewed, too");
   const report = formatEconomics(l.d.ctx, l.d.stateDir, readDecisionRows(l.d.stateDir), entries(readRows(l.d.budgetDir!), new Date("2027-01-02")), []);
   assert.match(report, /reviews that were required: 1, \$6\.00, 50\.0% of the spend, useful 1 \(\$6\.00 each\)\n +reviews that nothing required: 1, \$6\.00, 50\.0% of the spend, useful 1 \(\$6\.00 each\); refused 1/);
+});
+
+test("nothing the asker adds moves a required review: no other model, no command in its place", () => {
+  const l = lane();
+  l.exploit();
+  const first = l.ask({ role: "scientific-review", author: "worker", review: { ...WHY, artifact: "a" } });
+  finish(l.d, first, { cost: { usd: 6, kind: "billed" }, result: "useful" });
+  const must = l.ask({ role: "scientific-review", author: "worker", kind: "proof-check", review: { required: true, why: "contradiction", artifact: "a", answers: first.id } });
+  assert.deepEqual([must.action, must.model, must.policy, must.review?.tier], ["run", "opus", "balanced", undefined]);
+});
+
+test("the share also holds for what a run's use is only known of afterwards", () => {
+  const l = lane({ budgets: { campaign: { outputTokens: 1000 } } });
+  l.exploit();
+  const review = (o: object) => l.ask({ role: "scientific-review", author: "worker", campaign: "c", review: o });
+  const one = review({ ...WHY, artifact: "a" });
+  finish(l.d, one, { cost: { usd: 1, kind: "billed" }, requests: [{ input: 10, output: 90 }], result: "useful" });
+  assert.match(review({ ...WHY, artifact: "b" }).reasons[0], /campaign outputTokens: reviews that nothing requires may use 50, 90 is used/);
+  assert.equal(review({ required: true }).action, "run");
+});
+
+test("a review that ended without an answer is no answer: the same bytes may be asked about again", () => {
+  const l = lane();
+  l.exploit();
+  const review = () => l.ask({ role: "scientific-review", author: "worker", review: { ...WHY, artifact: "a" } });
+  finish(l.d, review(), { result: "failed", text: "exit 1" });
+  assert.equal(review().action, "run");
+});
+
+test("reviews recorded before they had reasons replay as they were decided", () => {
+  const l = lane();
+  l.exploit();
+  for (let i = 0; i < 5; i++) finish(l.d, l.ask({ role: "scientific-review", author: "worker", review: { required: true } }), { cost: { usd: 1, kind: "billed" }, result: "useful" });
+  const old = readDecisionRows(l.d.stateDir).map((r) => (r.type === "decision" ? { ...r, review: undefined, request: { ...r.request, review: undefined } } : r));
+  const replayed = simulate({ ctx: l.d.ctx, prices: () => undefined, rows: old, evidence: readEvidence(l.d.stateDir) });
+  assert.deepEqual(replayed.map((r) => [r.was.model, r.now.action, r.same]), Array(5).fill(["opus", "run", true]));
 });
 
 test("without a budget the number a day is the limit, and the same bytes are looked at once", () => {

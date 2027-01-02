@@ -67,7 +67,11 @@ export interface Memory {
   past: Decision[];
   observations: Observation[];
   entries: Entry[];
+  /** Runs that ended without an answer. */
+  failed?: Set<string>;
 }
+
+const failedRuns = (rows: StoreRow[]): Set<string> => new Set(rows.flatMap((r) => (r.type === "outcome" && r.result === "failed" ? [r.id] : [])));
 
 /** The deadline that has passed, in words. A duration counts from the start of the lane's scope, else from its first run. */
 export function pastDeadline(ctx: RoutingContext, o: { scope?: Scope; past: Decision[]; lane: string; ts: string }): string | undefined {
@@ -105,7 +109,7 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
   // A spent budget pauses the lane with everything it knows; it goes on by itself when there is room, and only then.
   if (scope?.state === "paused" && scope.rest?.reason === "budget" && !late && !fits()) say("resumed", "the budget has room again");
   if (late && scope && !resting(scope.state)) say("paused", `${BUDGET_PAUSE}${late}`);
-  const { decision, ask } = decide({ ctx: o.ctx, scope, past: m.past, observations: m.observations, entries: m.entries, prices: o.prices, late }, q);
+  const { decision, ask } = decide({ ctx: o.ctx, scope, past: m.past, observations: m.observations, entries: m.entries, prices: o.prices, ...(m.failed ? { failed: m.failed } : {}), late }, q);
   if (decision.refusals?.length && scope && !resting(scope.state) && !q.override) {
     const why = fits();
     if (why) say("paused", `${BUDGET_PAUSE}${why}`);
@@ -129,7 +133,7 @@ export function preview(d: RunDeps, req: Omit<Request, "id" | "ts">): Decision {
   const q: Request = { ...withOverride(rows, req), ...(campaign ? { campaign } : {}), id: "preview", ts: now.toISOString() };
   const cfg = controllerOf(d.ctx);
   const scope = cfg ? readScope(d.stateDir, q.lane, q.family, cfg, q.ts) : undefined;
-  return decideIn({ ctx: d.ctx, prices: prices(d) }, { scope, past: rows.flatMap((r) => (r.type === "decision" ? [r as Decision] : [])), observations: observationsOf(rows), entries: entries(readRows(d.budgetDir ?? routingDir()), now) }, q).decision;
+  return decideIn({ ctx: d.ctx, prices: prices(d) }, { scope, past: rows.flatMap((r) => (r.type === "decision" ? [r as Decision] : [])), observations: observationsOf(rows), entries: entries(readRows(d.budgetDir ?? routingDir()), now), failed: failedRuns(rows) }, q).decision;
 }
 
 /** Decide one assignment and, when it may run, hold its budget. The caller runs it and then calls `finish`. */
@@ -144,7 +148,7 @@ export function route(d: RunDeps, req: Omit<Request, "id" | "ts"> & { id?: strin
   const observations = observationsOf(rows);
   const bp = budgetOf(d.ctx, q.override);
   const scope = laneState(d, q.lane, q.family)?.scope;
-  const attempt = () => decideIn({ ctx: d.ctx, prices: prices(d) }, { scope, past, observations, entries: entries(readRows(dir), now) }, q);
+  const attempt = () => decideIn({ ctx: d.ctx, prices: prices(d) }, { scope, past, observations, entries: entries(readRows(dir), now), failed: failedRuns(rows) }, q);
   let r = attempt();
   // Checked again under the lock: another lane may have taken the last of the budget since, and then it decides anew.
   if (r.ask && reserve(dir, r.ask, bp.limits, r.ask.model ? bp.policy : {}).length) {

@@ -53,6 +53,8 @@ export interface PastReview {
   ts: string;
   model?: string;
   review: ReviewAsk & { tier?: ReviewTier };
+  /** It ended without an answer. */
+  failed?: boolean;
 }
 
 /** The tier a review nobody requires gets, or why it is not asked. `past`: the lane's reviews that were started. */
@@ -62,8 +64,9 @@ export function optionalReview(p: OptionalReviews, q: ReviewAsk, past: PastRevie
   const why = q.why !== undefined && Object.hasOwn(REVIEW_WHY, q.why) ? REVIEW_WHY[q.why as ReviewWhy] : undefined;
   if (o.named && !why) return { refuse: `R0: nothing requires this review, and checks without a model decide. Where a wrong conclusion would cost much later, say why: ${Object.entries(REVIEW_WHY).map(([k, v]) => `${k} (${v.means})`).join("; ")}` };
   if (o.named && !q.checks?.length) return { refuse: "R0: run what can be checked without a model first, and name what passed (review.checks)" };
+  if (o.named && !q.artifact) return { refuse: "R0: name what is to be reviewed (sources): the same bytes are reviewed once" };
   const extra = past.filter((x) => !x.review.required);
-  const same = q.artifact ? extra.filter((x) => x.review.artifact === q.artifact) : [];
+  const same = q.artifact ? extra.filter((x) => x.review.artifact === q.artifact && !x.failed) : [];
   if (q.answers) {
     const first = same.find((x) => x.id === q.answers);
     if (!first) return { refuse: `${q.answers} is no review of these bytes` };
@@ -75,16 +78,14 @@ export function optionalReview(p: OptionalReviews, q: ReviewAsk, past: PastRevie
   return why ? { tier: why.tier, why: `${why.tier}: ${why.means}` } : { tier: "R1", why: "R1: one independent look" };
 }
 
-/** The identity of what a review reads: the files its sources name, and whatever else they say (a commit, a note). */
-export function artifactOf(workspace: string, sources: string[]): string {
-  const h = createHash("sha256");
-  for (const s of [...sources].sort()) {
-    const file = path.resolve(workspace, s.replace(/:\d+(?:[-:]\d+)*$/, ""));
-    h.update(`${s.replace(/:\d+(?:[-:]\d+)*$/, "")}\0`);
-    if (fs.existsSync(file) && fs.statSync(file).isFile()) h.update(fs.readFileSync(file));
-    h.update("\0");
-  }
-  return h.digest("hex").slice(0, 16);
+const LINES = /:\d+(?:[-:]\d+)*$/;
+
+/** The identity of what a review reads: the bytes of the files its sources name; without one, what the sources say. */
+export function artifactOf(workspace: string, sources: string[]): string | undefined {
+  const isFile = (f: string) => fs.existsSync(f) && fs.statSync(f).isFile();
+  const files = [...new Set(sources.map((s) => path.resolve(workspace, s.trim().replace(LINES, ""))))].filter(isFile).sort();
+  const said = files.length ? files.map((f) => `${path.relative(workspace, f)}\0${createHash("sha256").update(fs.readFileSync(f)).digest("hex")}`) : [...new Set(sources.map((s) => s.trim()).filter(Boolean))].sort();
+  return said.length ? createHash("sha256").update(said.join("\0")).digest("hex").slice(0, 16) : undefined;
 }
 
 /** What an objection rests on. Only the first two speak against the work; the rest is work to do or an open question. */

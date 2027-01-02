@@ -113,6 +113,8 @@ export interface DecideDeps {
   observations: Observation[];
   entries: Entry[];
   prices: (alias: string) => PricedModel | undefined;
+  /** Runs that ended without an answer. */
+  failed?: Set<string>;
   /** The deadline that has passed, when one has (run.ts pastDeadline). */
   late?: string;
 }
@@ -205,7 +207,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   if (d.late) return refuse(d.late);
 
   // 2. A tool that can answer comes before any model.
-  const byTool = a?.routing.deterministicFirst && q.kind && a.deterministic.kinds.includes(q.kind);
+  const byTool = a?.routing.deterministicFirst && !cat.review && q.kind && a.deterministic.kinds.includes(q.kind);
   const capability = byTool ? capabilityFor(q.kind!) : undefined;
   if (byTool && !capability) why.push(`no command is registered for ${q.kind} (config/capabilities.json)`);
   if (capability) {
@@ -230,10 +232,12 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   // A lane that is a reviewer was started by the operator.
   const optional = cat.review && q.slot !== "lane" ? (d.ctx.adaptive?.preset ?? d.ctx.preset).review?.optional : undefined;
   const required = !!q.review?.required || s?.state === "validate";
+  // A companion asked as such has no way to give a reason; a role asked for by name has (loom_handoff).
+  const named = q.role !== undefined;
   let tier: ReviewTier | undefined;
   if (cat.review) base.review = { ...q.review, required };
   if (optional && !required) {
-    const x = optionalReview(optional, q.review ?? {}, d.past.flatMap((p) => (p.action === "run" && p.review ? [{ id: p.id, ts: p.ts, model: p.model, review: p.review }] : [])), q.ts, { named: !q.slot });
+    const x = optionalReview(optional, q.review ?? {}, d.past.flatMap((p) => (p.action === "run" && p.review ? [{ id: p.id, ts: p.ts, model: p.model, review: p.review, failed: d.failed?.has(p.id) }] : [])), q.ts, { named });
     if ("refuse" in x) return refuse(x.refuse);
     tier = x.tier;
     base.review!.tier = tier;
@@ -270,13 +274,13 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
 
   // 8. The route. The author of the work never reviews it.
   // Nor does the model whose finding waits for this review.
-  const answered = q.review?.answers ? d.past.find((p) => p.id === q.review!.answers)?.model : undefined;
+  const answered = tier === "R3" ? d.past.find((p) => p.id === q.review!.answers)?.model : undefined;
   const exclude = cat.review ? [...new Set([...[q.author ?? []].flat(), ...(s?.state === "validate" && s.author ? [s.author] : []), ...(answered ? [answered] : [])])] : [];
   let route: Route;
   const routed = (lv: number, on = ctx) => resolveRoute(on, { role, slot: q.slot, coverage: a && !a.routing.verificationAware ? undefined : q.coverage, level: lv, exclude });
   try {
     // The first look goes to the cheaper policy's reviewer, where that one may review this.
-    const cheap = tier === "R1" && st && !level && !q.slot ? inState(d.ctx, "exploit") : undefined;
+    const cheap = tier === "R1" && st && !level && named ? inState(d.ctx, "exploit") : undefined;
     try {
       route = routed(level, cheap);
       if (cheap) [st, ctx] = ["exploit", cheap];

@@ -983,3 +983,27 @@ test("21. a change may remove a sync edge only by declaring it and what it break
   const refused: Array<Partial<Change>> = [{ breaks: [] }, { breaks: [{ kind: "time-kept", on: ["s_ab"] }] }, { breaks: [{ kind: "order-kept", on: ["*"] }] }, { dropEdges: ["s_ab"] }, { dropEdges: [{ from: "a", to: "b" }] }];
   for (const less of refused) assert.throws(() => searchChanges(m, t, mkFile(m, t, [{ ...unsync, ...less }]), { targets: [50] }), /cannot drop sync edge/, JSON.stringify(less));
 });
+
+test("22. traffic that no modelled resource carries is not modelled: unknown, not no gain", () => {
+  const m = mkModel([mkNode("a", "dev0", "g0"), mkNode("b", "dev0", "g1")], [{ from: "a", to: "b", kind: "data", source: "ir" }]);
+  const t = mkCsv(["a", "b"], [[2, 2, "t1", 500, 500]]);
+  const bytes = (target: string): Change["effects"][number] => ({ kind: "bytes", target, forecast: { lo: 500, mid: 500, hi: 500, unit: "MB", source: "s" } });
+  const less: Change = { id: "less", text: "fewer bytes", optional: true, needs: [], excludes: [], touches: ["a"], effects: [bytes("a")], source: "s" };
+  const rep = searchChanges(m, t, mkFile(m, t, [less]), { targets: [5, 150] });
+  assert.deepEqual([rep.changes[0].result[5].status, rep.changes[0].result[5].class, rep.changes[0].result[5].maxGainPct], ["unknown", "unknown", null]);
+  assert.equal(rep.changes[0].worth.aloneGainPct, null);
+  assert.deepEqual(rep.changes[0].worth.notModelled, ["a"]);
+  assert.match(rep.targets[5].reason, /traffic of less is not modelled$/);
+  assert.deepEqual(rep.targets[5].certificates.map((c) => c.node.excluded), [["less"]], "only the set without it is ruled out: its part's time is not held against it");
+  assert.equal(rep.targets[150].verdict, "excluded", "more than the whole part can give is still excluded");
+  assert.match(formatSearchReport(rep), /less: result: not modelled for \+5%: .* \| worth: alone not modelled \(traffic on a\)/);
+  assert.deepEqual(evalSet(prepModel(m, t), mkFile(m, t, [less]), new Set(["less"]), "mid").activeConditions.map((c) => [c.id, c.class]), [["bytes:less:a", "unknown"]]);
+  // A target that is no part of the model excludes nothing either.
+  const lost = searchChanges(m, t, mkFile(m, t, [{ ...less, effects: [bytes("elsewhere")] }]), { targets: [5] });
+  assert.deepEqual([lost.changes[0].result[5].status, lost.targets[5].certificates.map((c) => c.node.excluded)], ["unknown", [["less"]]]);
+  // Carried: a time saving stated for the part, or bus traffic there.
+  const timed: Change = { ...less, effects: [bytes("a"), { kind: "time", target: "a", forecast: { lo: 100, mid: 100, hi: 100, unit: "us", source: "s" } }] };
+  const bus: SharedResource = { id: "bus0", kind: "bus", device: "dev0", rate: 500e9, cachedUs: { a: 100 }, source: "s" };
+  const used: Change = { ...less, uses: [{ resource: "bus0", node: "a", amount: -12, unit: "MiB" }] };
+  for (const file of [mkFile(m, t, [timed]), mkFile(m, t, [used], { resources: [bus] })]) assert.deepEqual(searchChanges(m, t, file, { targets: [5] }).changes[0].worth.notModelled, []);
+});

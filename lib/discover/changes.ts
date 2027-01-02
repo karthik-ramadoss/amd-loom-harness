@@ -86,6 +86,13 @@ export function fastPerStepUs(ctx: ModelCtx, durs: ArrayLike<number>[] = ctx.bas
 }
 
 export const resolveTargets = (ctx: ModelCtx, target: string): string[] => ctx.nodeIdx.has(target) ? [target] : (ctx.groupNodes.get(target) ?? []);
+/** A traffic effect on a part where the change states neither bus traffic (`uses`) nor a time saving: no modelled resource
+ * carries it, so what it gives is unknown, not zero. */
+export const notModelled = (ctx: ModelCtx, file: ChangesFile, c: Change, e: Effect): boolean => {
+  const at = resolveTargets(ctx, e.target);
+  return e.kind === "bytes" && !!(e.forecast.lo || e.forecast.mid || e.forecast.hi) && (!at.length || !at.every((nid) => c.effects.some((x) => x.kind === "time" && resolveTargets(ctx, x.target).includes(nid))
+    || (c.uses ?? []).some((u) => u.node === nid && (file.resources ?? []).some((r) => r.id === u.resource && r.kind === "bus" && (r.rate ?? 0) > 0))));
+};
 export const toCandidate = (c: Change): Candidate => {
   const eff = new Set<CandidateEffect>(c.effects.map((e) => (e.kind === "steps" ? "tokens" : e.kind)));
   const bm: Partial<Record<AssumptionKind, CandidateEffect>> = { reads: "reads-elsewhere", "order-kept": "order", "placement-kept": "placement", "tokens-kept": "tokens", "overlap-free": "neighbors" };
@@ -214,6 +221,8 @@ export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>,
             if (val * share > 0) { const by = claims.get(nid) ?? claims.set(nid, new Map()).get(nid)!; (by.get(c) ?? by.set(c, new Float64Array(S)).get(c)!)[s] += val * share; }
           }
         }
+      } else if (e.kind === "bytes" && notModelled(ctx, file, c, e)) {
+        activeConditions.push({ change: c.id, id: `bytes:${c.id}:${e.target}`, text: `traffic of ${c.id} on ${e.target} is not modelled (no modelled resource carries it): its gain is unknown`, class: "unknown", status: "active" });
       } else if (e.kind === "steps") {
         for (let s = 0; s < S; s++) if (stepMatches(ctx.table, s, e.where, e.target)) { if (isShareUnit(e.forecast.unit)) stepMult[s] *= val; else stepTokDelta[s] += val; }
       }

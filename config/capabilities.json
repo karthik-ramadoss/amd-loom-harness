@@ -23,7 +23,7 @@
     "validated": "4,320 values of 270 reports against loom-compile-report, 672 counts of 112 kernels against the disassembly, the occupancy steps against 2,712 reports (2027-01-02, hrx-loom 0.3.0)",
     "limits": "static counts, not what runs; config values have to be given (--flag --config-file=FILE); reports of schema version 0",
     "fallback": "loom-compile --compile-report=details --compile-report-output=R.json, then loom-compile-report show R.json",
-    "byHand": "--compile-report\\b[\\s\\S]*(?:python|\\bjq\\b|\\bgrep\\b)|(?:python|\\bjq\\b)[\\s\\S]*(?:--compile-report\\b|target_resources|occupancy_percent)"
+    "byHand": "--compile-report\\b[\\s\\S]*(?:\\bjson\\.loads?\\b|\\bjq\\s)|(?:\\bjson\\.loads?\\b|\\bjq\\s)[\\s\\S]*(?:target_resources|occupancy_percent|static_instruction_mix)"
   },
   {
     "id": "package-compare",
@@ -125,7 +125,7 @@
     "kinds": [
       "accounting"
     ],
-    "command": "loom-pi stats (by decision and role: loom-pi routing report)",
+    "command": "loom-pi stats (routed runs by purpose: loom-pi stats --economics)",
     "does": "tokens, dollars, GPU time and waiting per run",
     "input": "the lane's traces and routing records",
     "output": "tables",

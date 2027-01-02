@@ -197,7 +197,7 @@ export async function kernelRows(req: KernelRequest, inputs: string[], outDir: s
         source = path.join(dir, "linked.loombc");
         const l = await run(req.build?.loomLinkBin ?? "loom-link", [file, "--mode=link", `--root=@${k}`, ...libs.files.map((x) => `--library=${x}`), "--to=bc", `--output=${source}`], { timeoutMs: 120_000, env: { ROCR_VISIBLE_DEVICES: "", HIP_VISIBLE_DEVICES: "" } });
         if (l.code !== 0) {
-          failed(file, k, null, "link_error", l.stderr || l.stdout, link);
+          for (const t of req.targets) failed(file, k, t.replace(/^amdgpu:/, ""), "link_error", l.stderr || l.stdout, link);
           continue;
         }
       }
@@ -213,20 +213,20 @@ export async function kernelRows(req: KernelRequest, inputs: string[], outDir: s
 }
 
 export interface KernelResult {
-  rows: Array<KernelRow & { base?: Pick<KernelRow, "file" | "kernel" | "status" | "numbers"> }>;
+  rows: Array<KernelRow & { base?: Pick<KernelRow, "file" | "kernel" | "status" | "numbers" | "linked"> }>;
   /** Kernels of the other version that have no counterpart here. */
   gone: string[];
 }
 
-/** The rows with their counterpart in the other version: by name and target, or the only one on each side. */
+/** The rows with their counterpart in the other version: by name and target in the order given, or the only one on each side. */
 export function pair(rows: KernelRow[], base: KernelRow[]): KernelResult {
   const used = new Set<KernelRow>();
   const out = rows.map((r) => {
     const there = base.filter((b) => b.target === r.target), here = rows.filter((x) => x.target === r.target);
-    const b = there.find((x) => x.kernel === r.kernel) ?? (there.length === 1 && here.length === 1 ? there[0] : undefined);
+    const b = there.find((x) => x.kernel === r.kernel && !used.has(x)) ?? (there.length === 1 && here.length === 1 ? there[0] : undefined);
     if (!b) return r;
     used.add(b);
-    return { ...r, base: { file: b.file, kernel: b.kernel, status: b.status, ...(b.numbers ? { numbers: b.numbers } : {}) } };
+    return { ...r, base: { file: b.file, kernel: b.kernel, status: b.status, ...(b.numbers ? { numbers: b.numbers } : {}), ...(b.linked ? { linked: b.linked } : {}) } };
   });
   return { rows: out, gone: base.filter((b) => !used.has(b)).map((b) => `${b.kernel} (${b.target ?? "?"})`) };
 }
@@ -249,7 +249,8 @@ export function formatKernels(r: KernelResult, compared: boolean): string {
     const cols = (Object.keys(COLUMNS) as Column[]).filter((c) => ok.some((x) => x.numbers![c] !== 0 || (x.base?.numbers && x.base.numbers[c] !== 0)) || c === "spills");
     const cell = (x: KernelResult["rows"][number], c: Column) => {
       const a = x.base?.numbers?.[c], b = x.numbers![c];
-      return b === null ? "?" : `${b}${typeof a === "number" && a !== b ? ` (${b > a ? "+" : ""}${b - a})` : ""}`;
+      if (b === null || a === null) return `${b ?? "?"}${a !== undefined && a !== b ? ` (was ${a ?? "?"})` : ""}`;
+      return `${b}${a !== undefined && a !== b ? ` (${b > a ? "+" : ""}${b - a})` : ""}`;
     };
     const table = [["kernel", "target", ...cols.map((c) => COLUMNS[c]), "limited by"], ...ok.map((x) => [x.kernel, x.target ?? "?", ...cols.map((c) => cell(x, c)), (x.limit ?? "?").replace(/^amdgpu\./, "")])];
     const w = table[0].map((_, i) => Math.max(...table.map((t) => t[i].length)));
@@ -274,8 +275,11 @@ export function formatKernels(r: KernelResult, compared: boolean): string {
     alike.set(why, [...(alike.get(why) ?? []), `${x.kernel}${x.target ? ` on ${x.target}` : ""}${x.base?.status === "compiled" ? " (the other version compiles)" : ""}`]);
   }
   for (const [why, who] of alike) out.push(`${who.slice(0, 8).join(", ")}${who.length > 8 ? ` and ${who.length - 8} more` : ""}: ${why}`);
-  const linked = new Set(r.rows.flatMap((x) => x.linked ?? []));
-  if (linked.size) out.push(`linked with ${[...linked].map((f) => path.basename(f)).join(", ")}`);
+  // With the folder: the same name beside two versions may be two files.
+  const from = (files: string[]) => [...Map.groupBy(new Set(files), (f) => path.dirname(f))].map(([d, fs]) => `${fs.map((f) => path.basename(f)).join(", ")} in ${path.relative(process.cwd(), d) || "."}`).join("; ");
+  const linked = r.rows.flatMap((x) => x.linked ?? []), theirs = r.rows.flatMap((x) => x.base?.linked ?? []);
+  if (linked.length) out.push(`linked with ${from(linked)}`);
+  if (theirs.length) out.push(`the other version is linked with ${from(theirs)}`);
   const missing = [...new Set(bad.flatMap((x) => x.missing ?? []))];
   if (missing.length) out.push(`declared and not linked: ${missing.slice(0, 8).join(", ")}${missing.length > 8 ? ` and ${missing.length - 8} more` : ""}; where a kernel needs one, name its file with --library`);
   const broken = r.rows.filter((x) => x.numbers && x.base && !x.base.numbers).map((x) => `${x.base!.kernel} (${x.target ?? "?"}): ${x.base!.status.replaceAll("_", " ")}`);

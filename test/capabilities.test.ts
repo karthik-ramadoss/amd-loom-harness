@@ -11,12 +11,15 @@ import { HARNESS_ROOT } from "../lib/config.ts";
 import { parseArgs } from "../scripts/launch.mjs";
 
 test("every entry names a command that exists and says what it needs, costs, changes and does not do", () => {
-  const ids = new Set<string>();
+  const ids = new Set<string>(), help = fs.readFileSync(path.join(HARNESS_ROOT, "scripts/launch.mjs"), "utf-8");
   for (const c of capabilities()) {
     assert.ok(!ids.has(c.id) && ids.add(c.id), `${c.id} once`);
     for (const k of ["command", "does", "input", "output", "cost", "changes", "limits", "fallback"] as const) assert.ok(c[k]?.trim(), `${c.id}: ${k}`);
     assert.ok(c.kinds.length && Array.isArray(c.needs) && Number.isInteger(c.version), c.id);
-    for (const [, cmd] of c.command.matchAll(/loom-pi (\w+)/g)) assert.equal(parseArgs([cmd]).cmd, cmd, `${c.id}: loom-pi ${cmd}`);
+    for (const [, cmd, sub] of c.command.matchAll(/loom-pi (\w+)(?: ([a-z]+)\b)?/g)) {
+      assert.equal(parseArgs([cmd]).cmd, cmd, `${c.id}: loom-pi ${cmd}`);
+      if (sub) assert.ok(help.includes(`loom-pi ${cmd} ${sub}`) || help.includes(`| ${cmd} ${sub}`) || help.includes(`| ${sub}`), `${c.id}: loom-pi ${cmd} ${sub} is in the help`);
+    }
     if (c.byHand) new RegExp(c.byHand);
   }
   const kinds = capabilities().flatMap((c) => c.kinds);
@@ -33,6 +36,7 @@ test("a lane that reads compile reports by hand is told of the command once, and
   assert.match(byHandHint(byHand, told)!, /^One command gives this: loom-pi kernel FILE/);
   assert.equal(byHandHint(byHand, told), undefined, "once in a session");
   assert.match(byHandHint("jq .entries.rows[0].target_resources r.json", new Set())!, /loom-pi kernel/);
+  for (const no of ["loom-compile k.loom --compile-report-output=r.json 2>&1 | grep -i error", "python3 gen.py > k.loom && loom-compile k.loom --compile-report=details --compile-report-output=r.json"]) assert.equal(byHandHint(no, new Set()), undefined, "no report is read there");
 });
 
 test("a kind without a command has none", () => assert.equal(capabilityFor("mechanical-transform"), undefined));

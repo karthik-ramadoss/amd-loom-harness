@@ -36,6 +36,7 @@ for a failed idea:
 | invalid | PARSE, TYPE, SHAPE, SYMBOL, DOMINANCE, STRUCTURE, ENCODING | the source is wrong |
 | unproven | SUBRANGE | an access is out of bounds, or its range is not stated |
 | unsupported | TARGET, AMDGPU, LOWERING, BACKEND | this form is not lowered: another form, or a gap in the compiler. Nothing about the hardware |
+| limit | the TARGET and AMDGPU codes for a limit | the kernel is too large for the target: workgroup size, local or scratch memory |
 | mismatch | EXPECT | a check of the values failed |
 | request | COMPILE, and codes for a missing definition or config value | the command lacks something; the kernel was not judged |
 | unresolved | any other | read the message |

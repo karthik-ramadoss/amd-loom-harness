@@ -79,6 +79,27 @@ test("what the report does not say is unknown, in the table and as data, and nev
   assert.match(formatKernels(r, false), /^a +gfx1201 .* \? +23 /m);
 });
 
+test("a change from an unknown number is unknown, and kernels of one name are compared in the order they were given", async () => {
+  const at = sources({ "a/new.loom": kernel("k"), "b/new.loom": kernel("k"), "a/old.loom": kernel("k"), "b/old.loom": kernel("k") });
+  const vgpr: Record<string, number> = { [at("a/new.loom")]: 48, [at("b/new.loom")]: 200, [at("a/old.loom")]: 24, [at("b/old.loom")]: 200 };
+  const run: Runner = (cmd, args, o) => compiler({ k: report("k", { vgpr: vgpr[args[0]], spills: args[0].includes("old") ? null : 7 }) })(cmd, args, o);
+  const text = formatKernels(await kernelReport({ inputs: [at("a/new.loom"), at("b/new.loom")], vs: [at("a/old.loom"), at("b/old.loom")], targets: ["gfx1201"] }, run), true);
+  assert.match(text, /^k +gfx1201 +48 \(\+24\) .*7 \(was \?\).*\nk +gfx1201 +200 .*7 \(was \?\)/m);
+  assert.doesNotMatch(text, /only (here|in the other)/);
+});
+
+test("both versions say which files they were linked with, and one that does not link is still the same kernel", async () => {
+  const lib = "func.def public @helper(%x: f32) {\n}\n", decl = "func.decl @helper(%x: f32)\n";
+  const at = sources({ "new/k.loom": kernel("a", decl), "new/lib.loom": lib, "old/k.loom": kernel("a", decl), "old/lib.loom": lib });
+  const ask = (run: Runner) => kernelReport({ inputs: [at("new/k.loom")], vs: [at("old/k.loom")], targets: ["gfx1201"] }, run);
+  const r = await ask(compiler({ a: report("a") }));
+  assert.deepEqual([r.rows[0].linked, r.rows[0].base!.linked], [[at("new/lib.loom")], [at("old/lib.loom")]]);
+  assert.match(formatKernels(r, true), /linked with lib\.loom in .*new\nthe other version is linked with lib\.loom in .*old/);
+  const broken = await ask(async (cmd, args, o) => (cmd === "loom-link" && args[0].includes("/new/") ? { code: 1, stdout: "", stderr: "link failed", timedOut: false } as Awaited<ReturnType<Runner>> : compiler({ a: report("a") })(cmd, args, o)));
+  assert.match(formatKernels(broken, true), /^a on gfx1201 \(the other version compiles\): link error\n  link failed/m);
+  assert.doesNotMatch(formatKernels(broken, true), /only (here|in the other)/);
+});
+
 test("what a kernel declares is linked from the one file that defines it, and two definitions are not chosen between", () => {
   const decl = "global.rodata.decl @grid\nfunc.decl @helper(%x: f32)\nfunc.decl import(\"m\", \"f\") @outside(%x: f32)\n";
   const at = sources({
@@ -106,7 +127,7 @@ test("a kernel that does not compile does not stop the others, and says who has 
 });
 
 test("the compiler's diagnostics by class; an unknown domain stays unresolved", () => {
-  assert.deepEqual(["PARSE/001", "SUBRANGE/026", "AMDGPU/023", "EXPECT/001", "COMPILE/REQUEST", "SYMBOL/002", "SYMBOL/007", "BACKEND/057", "XDNA/001"].map(classOfCode), ["invalid", "unproven", "unsupported", "mismatch", "request", "invalid", "request", "request", "unresolved"]);
+  assert.deepEqual(["PARSE/001", "SUBRANGE/026", "AMDGPU/023", "EXPECT/001", "COMPILE/REQUEST", "SYMBOL/002", "SYMBOL/007", "BACKEND/057", "TARGET/051", "TARGET/003", "XDNA/001"].map(classOfCode), ["invalid", "unproven", "unsupported", "mismatch", "request", "invalid", "request", "request", "limit", "unsupported", "unresolved"]);
   const ds = parseDiagnostics("error [COMPILE/REQUEST]: format 'hsaco' is not available in this binary\n\x1b[31msmall.loom:24:3: error [SUBRANGE/026] in export 'p': vector.store access byte end may reach 512, exceeding storage root byte extent 64\x1b[0m\nno diagnostic\n");
   assert.deepEqual(ds.map((d) => [d.code, d.cls, d.line, d.kernel]), [["COMPILE/REQUEST", "request", undefined, undefined], ["SUBRANGE/026", "unproven", 24, "p"]]);
 });

@@ -9,6 +9,7 @@ export const DIAG_CLASSES = {
   invalid: { domains: ["TYPE", "SHAPE", "ENCODING", "STRUCTURE", "DOMINANCE", "SYMBOL", "PARSE"], owner: "the kernel's source", means: "not a valid program" },
   unproven: { domains: ["SUBRANGE"], owner: "the kernel's source", means: "an access is not proven to stay in bounds: it is wrong, or a range is not stated" },
   unsupported: { domains: ["LOWERING", "BACKEND", "TARGET", "AMDGPU"], owner: "the form of the kernel, or the compiler", means: "this form is not lowered for the target: nothing about what the hardware can do" },
+  limit: { domains: [], owner: "the kernel's size", means: "over a limit of the target: this size does not fit" },
   mismatch: { domains: ["EXPECT"], owner: "the kernel's result", means: "a check of the values failed" },
   request: { domains: ["COMPILE"], owner: "the compile command", means: "the command lacks something (a root, a config value, a file with a definition): the kernel was not judged" },
   unresolved: { domains: [], owner: "unknown", means: "read the message" },
@@ -37,8 +38,11 @@ export interface Diagnostic {
 
 const HEAD = /^(?:(.+?):(\d+):(\d+): )?(error|warning|remark) \[([A-Z][A-Z0-9_]*)\/([A-Z0-9_]+)\](?: in export '([^']+)')?: (.*)$/;
 
+/** What the compiler's catalog calls a limit of the target or its hardware. */
+const LIMITS = new Set(["TARGET/023", "TARGET/024", "TARGET/025", "TARGET/051", "AMDGPU/052", "AMDGPU/053"]);
+
 export const classOfCode = (code: string): DiagClass =>
-  NOT_GIVEN.has(code) ? "request" : (Object.keys(DIAG_CLASSES) as DiagClass[]).find((c) => (DIAG_CLASSES[c].domains as readonly string[]).includes(code.split("/")[0])) ?? "unresolved";
+  NOT_GIVEN.has(code) ? "request" : LIMITS.has(code) ? "limit" : (Object.keys(DIAG_CLASSES) as DiagClass[]).find((c) => (DIAG_CLASSES[c].domains as readonly string[]).includes(code.split("/")[0])) ?? "unresolved";
 
 /** Every diagnostic in what the compiler printed, in its order. */
 export function parseDiagnostics(text: string): Diagnostic[] {

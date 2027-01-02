@@ -143,6 +143,16 @@ export function intentLines(i: Intent): string[] {
   ];
 }
 
+/** One constraint for work that is handed over with a sheet of its own: what comes first now, and what may not be lost. */
+export function intentConstraint(cfg: Cfg, now: Date, load: LoadOpts = defaultLoad()): string | undefined {
+  try {
+    const i = intentOf(cfg, now, load);
+    return i && intentLines(i).filter((l) => /^(First until|Now:|Every workload)/.test(l)).join(" ");
+  } catch {
+    return undefined; // the lane itself is told that it cannot be read
+  }
+}
+
 /** The lines as one text; why there are none when the profile cannot be read; undefined without a profile. */
 export function intentBrief(cfg: Cfg, now: Date, load: LoadOpts = defaultLoad()): string | undefined {
   try {

@@ -73,7 +73,7 @@ loom-pi campaign resume-profile                         end that sooner
   Without a choice on file, `intent.profile` counts. Neighbouring folders are never guessed to be the same project.
 - **Who:** only the user, at a terminal. An overseer that passes it on adds `--say "the user's words"`, which are kept and shown with it. A lane reads it and cannot change it.
 - **Expiry** needs no process: the file is read when it is needed, and what has ended does not count. A phase never changes by itself.
-- **Agents** get it in at most twelve lines: with the first turn of a conversation, after every compaction (hosted lanes too), in the packet of a companion, and again when it changed. It rides on a
+- **Agents** get it in at most twelve lines: with the first turn of a conversation, after every compaction (hosted lanes too), in the packet of a companion, as one constraint in work that is handed over (not in a review, which judges evidence), and again when it changed. It rides on a
   turn that comes anyway, so it wakes nobody, and it is no part of the system prompt, so a change costs no cache.
 - A line that cannot be read is counted and said, since a wish may be lost in it.
 - A focus can protect what the profile lets go, and never lets go what the profile protects. No line has a field for money, models, permissions or checks.

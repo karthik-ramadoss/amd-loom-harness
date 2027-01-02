@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
-import { type CampaignIo, campaignCmd, campaignFile, intentBrief, intentLines, intentOf, mayLose, until } from "../lib/campaignfile.ts";
+import { type CampaignIo, campaignCmd, campaignFile, intentBrief, intentConstraint, intentLines, intentOf, mayLose, until } from "../lib/campaignfile.ts";
 import { resolveConfig } from "../lib/config.ts";
 import { tmp } from "./helpers.ts";
 
@@ -66,6 +66,15 @@ test("a restart, and a profile file that was changed or removed meanwhile, lose 
   assert.equal(p.now(at(5))!.phase.name, "long");
   p.run(at(4), ["set", "prefill"]);
   assert.equal(p.now(at(5))!.phase.name, "short");
+});
+
+test("work that is handed over gets what comes first and what is protected, in one line", () => {
+  const p = project();
+  assert.equal(intentConstraint(p.cfg, at(1), p.load), undefined);
+  p.run(at(1), ["set", "prefill"]);
+  p.run(at(2), ["steer"], { "--focus": "four_chats", "--for": "1h" });
+  assert.match(intentConstraint(p.cfg, at(2), p.load)!, /^First until 01-02 03:00 UTC: four_chats\. .*Now: short \(read_short\)\. Later: [^\n]* Every workload is protected: [^\n]*$/);
+  assert.doesNotMatch(intentConstraint(p.cfg, at(4), p.load)!, /First until/);
 });
 
 test("a focus can protect what the profile lets go, and never lets go what it protects", () => {

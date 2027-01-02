@@ -77,6 +77,11 @@ reads, two cron watchers polling every 10 minutes.
   front of it beside its 10-minute cron (2026-12-11). Crons are for one-off deadlines only (a reboot, a morning
   brief, a GO/NO-GO time); in 2026-12-06..10, 963 scheduled checks were 58% of the overseers' spend and 600 of them
   did nothing.
+- `--hold-facts MIN` (default 0, off): a `[fact]` post that is not urgent does not wake the watcher by itself for MIN
+  minutes after it was sent; it comes with whatever wakes first. Requests, blockers, results and mail without a kind
+  wake at once. Of 5,218 wake-ups by this watcher in 24 days 2,410 led to nothing, 1,466 of those by mail alone. A
+  replay with 5 minutes merges 608 of them into another wake-up; 254 that had led to something come later, by 2.3
+  minutes in the middle. Holding results as well would merge 1,899, but a result often frees a machine.
 - `--project NAME` covers the project's registered loom-pi agents (`loom-pi pane list NAME`) and their tracks, and
   reads the project's mail; workspaces named on the command line are added. Each waiter keeps its own memo,
   `~/.cache/loom-harness/digest-<$LOOM_MAIL_ROLE>-<wait|changed>.json` (`--memo NAME|FILE` to choose), so a watcher and

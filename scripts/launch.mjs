@@ -40,14 +40,15 @@ usage:
               | card ID [--roots DIR]... | list [--state S] [--by-headroom] [--roots DIR]... | stats [--roots DIR]...
                               read-only cross-project knowledge store (lib/knowledge/): computed mechanism cards,
                               six closure states, <=6 cards / <=1800 chars, every number tied to its source line
-  loom-pi digest [--changed | --wait [--heartbeat MIN] [--every S]] [--project NAME] [--memo NAME|FILE] [WORKSPACE...]
+  loom-pi digest [--changed | --wait [--heartbeat MIN] [--every S] [--hold-facts MIN]] [--project NAME] [--memo NAME|FILE] [WORKSPACE...]
                               one line per workspace (session, champion, item, trials, jobs with its tracks', inbox,
                               block, and stall flags once a threshold is crossed: OVERDUE job, STALE-BLOCK, idle /
                               IDLE-NO-WORK, STUCK-TOOL, DIALOG in its pane) and the events since the last --changed digest; --changed prints only what moved, else "no changes"
                               (for an overseer's scheduled check: one call instead of reading panes); --wait blocks,
                               looking every S seconds (60), until something needs the overseer (a new or stepped-up
                               flag, session down, new champion, question/stall/verdict/incident/release event, a new
-                              verdict.json, mail to "overseer" or $LOOM_MAIL_ROLE): it prints why, then every line;
+                              verdict.json, mail to "overseer" or $LOOM_MAIL_ROLE; with --hold-facts a [fact] post
+                              waits up to MIN minutes for another reason): it prints why, then every line;
                               after --heartbeat MIN (180) with nothing, "nothing actionable in N h". --project NAME:
                               the project's registered lanes and their tracks, and its mail. Each caller has its own
                               memo (by $LOOM_MAIL_ROLE and mode) unless --memo names one
@@ -1371,7 +1372,9 @@ export async function main(argv) {
     const rest = [...opts.rest];
     const wi = rest.indexOf("--wait");
     const waitMin = wi >= 0 && /^\d+(\.\d+)?$/.test(rest[wi + 1] ?? "") ? Number(rest.splice(wi + 1, 1)[0]) : undefined;
-    const o = options(rest, ["--memo", "--every", "--heartbeat", "--project"], ["--changed", "--wait"]);
+    const o = options(rest, ["--memo", "--every", "--heartbeat", "--hold-facts", "--project"], ["--changed", "--wait"]);
+    const hold = Number(o["--hold-facts"]?.[0] ?? 0);
+    if (!(hold >= 0)) throw new Error("--hold-facts takes minutes");
     const wait = !!o["--wait"];
     const project = o["--project"]?.[0];
     const memoFile = dg.memoPath(path.join(os.homedir(), ".cache", "loom-harness"), { memo: o["--memo"]?.[0], role: process.env.LOOM_MAIL_ROLE, mode: wait ? "wait" : "changed" });
@@ -1414,7 +1417,7 @@ export async function main(argv) {
     const { mailRoot } = await import("../lib/mail.ts");
     const root = mailRoot(project ? { ...process.env, LOOM_MAIL_PROJECT: project } : process.env);
     const roles = ["overseer", ...(process.env.LOOM_MAIL_ROLE ? [process.env.LOOM_MAIL_ROLE] : [])];
-    const r = await dg.waitDigest({ cfgs, memoFile, mail: { root, roles }, heartbeatMs: Number(o["--heartbeat"]?.[0] ?? waitMin ?? 180) * 60_000, everyMs: Number(o["--every"]?.[0] ?? 60) * 1000, paneStatus });
+    const r = await dg.waitDigest({ cfgs, memoFile, mail: { root, roles }, heartbeatMs: Number(o["--heartbeat"]?.[0] ?? waitMin ?? 180) * 60_000, everyMs: Number(o["--every"]?.[0] ?? 60) * 1000, holdFactsMs: hold * 60_000, paneStatus });
     return void console.log(r.text);
   }
   if (opts.cmd === "lease") return doLease(opts, cwd);

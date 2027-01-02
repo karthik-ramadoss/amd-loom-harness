@@ -340,6 +340,35 @@ test("waitDigest: mail to the overseer (or its own role) wakes; mail to a lane d
   assert.equal((await waitOn([a], memo, clock(T0 + 6 * MIN), { mail, heartbeatMs: 0 })).woke, false);
 });
 
+test("waitDigest: with holdFactsMs a post that only informs comes with the next reason, or by itself after the hold", async () => {
+  const a = ws("lane-h");
+  const root = tmp("mail-");
+  const at = (min: number, text: string, urgent = false): [number, () => void] => [T0 + min * MIN, () => send({ from: "lane-port", to: "overseer", text, urgent }, root, new Date(T0 + min * MIN))];
+  const wait = (memo: string, from: number, changes: Array<[number, () => void]>, hold = 5) => {
+    const c = clock(T0 + from * MIN, changes);
+    return waitOn([a], memo, c, { mail: { root, roles: ["overseer"] }, holdFactsMs: hold * MIN }).then((r) => ({ text: r.text, min: (c.t - T0) / MIN }));
+  };
+  const memo = path.join(tmp("dgm-"), "m.json");
+  // A request two minutes later brings the fact along; nothing is lost and nothing comes twice.
+  const both = await wait(memo, 0, [at(2, "[fact] box-a is free"), at(4, "[request] which base?")]);
+  assert.equal(both.min, 4);
+  assert.match(both.text, /^wake: 2 mail to overseer\n[^\n]*\nmail [^\n]*\[fact\] box-a is free\nmail [^\n]*\[request\] which base\?$/);
+  // Alone it wakes when the hold ends, counted from when it was sent: a waiter armed in between starts no new hold.
+  const armed = clock(T0 + 10 * MIN, [at(10, "[fact] box-a is taken")]);
+  armed.now();
+  const alone = await wait(memo, 12, []);
+  assert.equal(alone.min, 15);
+  assert.match(alone.text, /^wake: 1 mail to overseer\n[^\n]*\nmail [^\n]*box-a is taken$/);
+  // Another reason to wake shows the held post too.
+  const event = await wait(memo, 20, [at(21, "[fact] build is green"), [T0 + 22 * MIN, () => emitEvent(a, "question", "which base?")]]);
+  assert.equal(event.min, 22);
+  assert.match(event.text, /build is green$/);
+  // Urgent, of another kind, or without a hold: at once.
+  assert.equal((await wait(memo, 30, [at(31, "[fact] box-a burns", true)])).min, 31);
+  assert.equal((await wait(memo, 40, [at(41, "[result] 3% faster")])).min, 41);
+  assert.equal((await wait(memo, 50, [at(51, "[fact] box-a is free")], 0)).min, 51);
+});
+
 test("waitDigest: a new verdict file wakes with its one line; verdicts already there when the waiter started do not", async () => {
   const a = ws("lane-v");
   const memo = path.join(tmp("dgm-"), "m.json");

@@ -8,6 +8,12 @@
 import type { Ledger, LedgerEntry } from "./ledger.ts";
 import { keptKernels } from "./parts.ts";
 
+/** What a measurement may come to above its ceiling by its own spread, percent. */
+const CEILING_NOISE = 2;
+
+/** More than the ceiling allows, and by more than noise: the ceiling or the measurement is wrong, and the part is not at its end. */
+export const ceilingBeaten = (pct: number | undefined, spreadPct = 0): boolean => pct !== undefined && pct > 100 + Math.max(CEILING_NOISE, 2 * spreadPct);
+
 type Family = NonNullable<LedgerEntry["profileFamilies"]>[number] & { ceilingMeasured?: boolean };
 
 /**

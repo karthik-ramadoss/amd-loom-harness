@@ -29,6 +29,8 @@ export function approachOf(r: { lever?: string; kernels?: string[]; principle?: 
 
 export function ledgerEvidence(rows: LedgerEntry[]): Evidence[] {
   const out: Evidence[] = [];
+  // A forecast is written with the idea, its outcome with the conclusion: they meet in their thread.
+  const saidIn = new Map<string, NonNullable<LedgerEntry["forecast"]>>();
   // The harness writes a trial twice: its variant row, and a lever row that names the lever and the variant row's id.
   const leverOf = new Map<string, LedgerEntry>();
   for (const r of rows) if (r.kind === "lever" && r.source === "harness") leverOf.set(r.evidence?.split(" ")[1] ?? "", r);
@@ -50,9 +52,11 @@ export function ledgerEvidence(rows: LedgerEntry[]): Evidence[] {
       if (r.outcome === "kept") out.push({ ...base, id: `lever:${r.id}`, kind: "kept", approach, text });
       else if (r.outcome === "rejected" && approach) out.push({ ...base, id: `lever:${r.id}`, kind: "failure", approach, cause: `rejected: ${r.stage ?? "concluded"}`, text });
     }
-    const f = r.forecast;
+    const f = r.forecast ?? (r.threadId ? saidIn.get(r.threadId) : undefined);
     const o = r.forecastOutcome;
-    if (f && o && MODELLED.has(f.basis)) {
+    if (r.forecast && !o) for (const id of [r.threadId, r.id]) if (id) saidIn.set(id, r.forecast);
+    // What a forecast rests on must have been said, and its result recorded: neither is taken from the words of a note.
+    if (f && o && MODELLED.has(f.basis) && !f.basisInferred && o.actualFrom !== "text") {
       // A range is read as two standard uncertainties either side; a point forecast has none, so it claims nothing.
       const sigma = f.range ? Math.abs(f.range[1] - f.range[0]) / 4 : undefined;
       const predicted = f.range ? (f.range[0] + f.range[1]) / 2 : f.value;

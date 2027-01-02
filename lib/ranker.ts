@@ -19,6 +19,7 @@ import { type Ledger, type LedgerEntry, rowIdeas } from "./ledger.ts";
 import { type LeverClass, type Opportunity, boundFor, formatOpportunities } from "./opportunity.ts";
 import { parseJson } from "./scout.ts";
 import { readState } from "./state.ts";
+import { higherIsBetter } from "./stats.ts";
 
 /** Gain bins, percent on the metric: below 0, 0-2, 2-5, 5-15, 15-30, above 30; midpoints for the expectation. */
 export const BINS = ["<0", "0-2", "2-5", "5-15", "15-30", ">30"] as const;
@@ -120,16 +121,20 @@ export function leverBonus(ledger: Ledger, stateDir: string, c: number): Map<Lev
   return out;
 }
 
-/** A forecast-based score (in units of expected fraction gained per trial), or undefined without a forecast. */
-export function forecastScore(f: Forecast | undefined, map: Opportunity[], bonus: Map<LeverClass, number>): { score: number; why: string } | undefined {
+/**
+ * A forecast-based score (in units of expected fraction gained per trial), or undefined without a forecast. `scale`: what
+ * the forecasts so far came to (calibration()); the forecast itself is shown as it was made.
+ */
+export function forecastScore(f: Forecast | undefined, map: Opportunity[], bonus: Map<LeverClass, number>, scale = 1): { score: number; why: string } | undefined {
   if (!f) return undefined;
-  const e = expectedPct(f);
+  const said = expectedPct(f);
+  const e = said * scale;
   const bound = boundFor(map, f.lever);
   const capped = bound !== undefined ? Math.min(e, bound) : e;
   const b = bonus.get(f.lever) ?? 0;
   return {
     score: (Math.max(capped, 0) / 100) * (f.p / f.trials) + b,
-    why: `forecast E[gain] ${e.toFixed(1)}%${bound !== undefined && e > bound ? ` capped at the ${f.lever} bound ${bound.toFixed(0)}%` : ""} on ${f.metric}, P ${f.p.toFixed(2)}, ~${f.trials} trial${f.trials > 1 ? "s" : ""}${b ? `, explore +${(b * 100).toFixed(1)}` : ""}: ${f.why}`,
+    why: `forecast E[gain] ${said.toFixed(1)}%${scale < 0.995 ? `, ${e.toFixed(1)}% by what such forecasts came to` : ""}${bound !== undefined && e > bound ? ` capped at the ${f.lever} bound ${bound.toFixed(0)}%` : ""} on ${f.metric}, P ${f.p.toFixed(2)}, ~${f.trials} trial${f.trials > 1 ? "s" : ""}${b ? `, explore +${(b * 100).toFixed(1)}` : ""}: ${f.why}`,
   };
 }
 
@@ -141,6 +146,8 @@ export interface Calibration {
   /** Spearman rank correlation of forecast E[gain] with the measured gain. */
   rho?: number;
   meanAbsErr?: number;
+  /** What the forecasts came to, measured over said (at most 1; the start, 1, is worth 8 pairs). */
+  scale?: number;
   misses: string[];
 }
 
@@ -170,15 +177,17 @@ export function calibration(ledger: Ledger, stateDir: string, last = 20): Calibr
   const n = p.length;
   const rho = n >= 3 ? 1 - (6 * rf.reduce((a, r, i) => a + (r - rm[i]) ** 2, 0)) / (n * (n * n - 1)) : undefined;
   const misses = p.filter((x) => Math.abs(x.f - x.m) > 3).slice(-6).map((x) => `${x.id} (${x.label}): forecast ${x.f.toFixed(1)}%, measured ${x.m.toFixed(1)}%`);
-  return { n, rho, meanAbsErr: p.reduce((a, x) => a + Math.abs(x.f - x.m), 0) / n, misses };
+  const said = p.reduce((a, x) => a + Math.max(0, x.f), 0);
+  const scale = said > 0 ? Math.min(1, (n * Math.max(0, p.reduce((a, x) => a + x.m, 0) / said) + 8) / (n + 8)) : 1;
+  return { n, rho, scale, meanAbsErr: p.reduce((a, x) => a + Math.abs(x.f - x.m), 0) / n, misses };
 }
 
-/** The measured gain of a trial on a metric, from its stored rounds (or undefined). */
+/** The measured gain of a trial on a metric, from its stored rounds (or undefined); above zero is better, for a time too. */
 function measuredPct(r: LedgerEntry, metric = "dec_tps"): number | undefined {
   const rs = (r.rounds ?? []).filter((x) => x.c[metric] > 0 && x.t[metric] > 0);
   if (!rs.length) return undefined;
   const m = rs.reduce((a, x) => a + Math.log(x.t[metric] / x.c[metric]), 0) / rs.length;
-  return (Math.exp(m) - 1) * 100;
+  return (Math.exp(higherIsBetter(metric) ? m : -m) - 1) * 100;
 }
 
 /**
@@ -192,7 +201,7 @@ export function forecastTrust(c: Calibration, prior = 0.7, priorPairs = 6): numb
 }
 
 export const formatCalibration = (c: Calibration) =>
-  c.n ? `ranker forecasts: ${c.n} checked against trials${c.rho !== undefined ? `, rank correlation ${c.rho.toFixed(2)}` : ""}, mean error ${c.meanAbsErr!.toFixed(1)} points; forecasts weigh ${(forecastTrust(c) * 100).toFixed(0)}% against the profile prior` : "ranker forecasts: none checked against a trial yet";
+  c.n ? `ranker forecasts: ${c.n} checked against trials${c.rho !== undefined ? `, rank correlation ${c.rho.toFixed(2)}` : ""}, mean error ${c.meanAbsErr!.toFixed(1)} points${c.scale !== undefined && c.scale < 0.995 ? `, counted at ${(c.scale * 100).toFixed(0)}% of what they say` : ""}; forecasts weigh ${(forecastTrust(c) * 100).toFixed(0)}% against the profile prior` : "ranker forecasts: none checked against a trial yet";
 
 /* ------------------------------------------------------------------------------------------ */
 /* the ranking request                                                                          */

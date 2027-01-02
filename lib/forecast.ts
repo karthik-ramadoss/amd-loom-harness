@@ -43,6 +43,8 @@ export interface ForecastRecord {
   target?: string;
   spec: ForecastSpec;
   result?: ForecastOutcome;
+  /** When the conclusion behind `result` was written. */
+  concludedAt?: string;
   linkCertainty?: "exact" | "high" | "medium" | "low";
   workspace?: string;
 }

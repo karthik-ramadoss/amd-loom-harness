@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { Ledger, type LedgerEntry } from "../ledger.ts";
 import { type HarnessState, progressMetrics, readState } from "../state.ts";
 import { type Evidence, LEVELS, type Level, type Scope } from "./adaptive.ts";
-import { type Bound, CEILINGS, type Gap, type Measured, type Subject, fromMs, gap, mismatch, toMs } from "./bounds.ts";
+import { type Bound, CEILINGS, type Gap, type Measured, SPREAD_UNKNOWN, type Subject, basisText, beaten, fromMs, gap, isProven, mismatch, toMs } from "./bounds.ts";
 import { proofStale } from "./proof.ts";
 import type { RoutingContext } from "./resolve.ts";
 
@@ -97,6 +97,12 @@ export function bestMeasured(st: HarnessState, ledger: LedgerEntry[], s: Routing
     });
 }
 
+/** The bounds on record that the champion is faster than, with what was measured. */
+export const contradictions = (best: Measured[], bounds: Bound[]): Array<{ b: Measured; bound: Bound }> => best.flatMap((b) => beaten(b, bounds).map((bound) => ({ b, bound })));
+
+/** What to find out when a measurement beats a ceiling. */
+export const WHICH_IS_WRONG = "the measurement (is it repeated, with which spread), its workload (is it the one the ceiling is for), what the ceiling counts (bytes, steps, tokens per step), or the ceiling itself";
+
 export interface Checkpoint {
   text: string;
   reached: (o: { best: Record<string, number>; base?: Record<string, number>; references: Record<string, Record<string, number>> }) => boolean;
@@ -150,9 +156,11 @@ export function campaignEvidence(stateDir: string, ctx: RoutingContext, now: str
   const ledger = new Ledger(ledgerFile ?? path.join(stateDir, "experiments.jsonl")).read();
   const best = bestMeasured(st, ledger, ctx.project.subject);
   const gaps = best.map((b) => ({ b, g: gap(b, bounds) })).filter((x): x is { b: Measured; g: Gap } => !!x.g);
-  for (const { b, g } of gaps) {
-    if (g.state !== "contradicted" || !b.sigma) continue;
-    out.push({ id: `bound:${g.bound.id}:${label}`, ts: now, kind: "discrepancy", by: "harness", refs: [b.ref, `bound:${g.bound.id}`], predicted: g.tLower, measured: g.tBest, sigma: b.sigma, approach: `bound:${g.bound.id}`, text: `${b.subject.metric} is faster than the proven bound ${g.bound.id} allows: an assumption is wrong (${g.bound.assumptions.map((a) => a.text).join("; ")})` });
+  for (const { b, bound } of contradictions(best, bounds)) {
+    // A proof that fails is news with every champion; an estimate is questioned once.
+    const proven = isProven(bound);
+    const assumed = bound.assumptions.map((a) => a.text).join("; ");
+    out.push({ id: proven ? `bound:${bound.id}:${label}` : `ceiling:${bound.id}`, ts: now, kind: "discrepancy", by: "harness", refs: [b.ref, `bound:${bound.id}`], predicted: bound.ms, measured: b.ms, sigma: b.sigma ?? SPREAD_UNKNOWN * b.ms, approach: `bound:${bound.id}`, text: proven ? `${b.subject.metric} is faster than the proven bound ${bound.id} allows: an assumption is wrong (${assumed})` : `${b.subject.metric} is faster than the ceiling ${bound.id} (${basisText(bound)}) allows: find out what is wrong, ${WHICH_IS_WRONG}. It takes as fixed: ${assumed}` });
   }
   // Optimal only when every measured metric of the program is as close to a proven bound as it can be measured.
   if (best.length && gaps.length === best.length && gaps.every((x) => x.g.state === "closed")) out.push({ id: `optimal:${label}:${gaps.map((x) => x.g.bound.id).join("+")}`, ts: now, kind: "optimal", by: "harness", refs: [`trial:${label}`, ...gaps.map((x) => `bound:${x.g.bound.id}`)], text: `${ctx.project.subject!.name} on ${ctx.project.subject!.hardware}, ${ctx.project.subject!.workload}, ${ctx.project.subject!.semantics}: within measurement uncertainty of the proven bound` });

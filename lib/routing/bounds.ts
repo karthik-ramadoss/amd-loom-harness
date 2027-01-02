@@ -97,6 +97,15 @@ export function boundErrors(b: Partial<Bound>): string[] {
   return out;
 }
 
+/** One standard uncertainty of a measurement whose spread nobody wrote down, as a fraction of it. Used to doubt a bound, never to close one. */
+export const SPREAD_UNKNOWN = 0.01;
+
+/**
+ * The bounds that a measurement is faster than by more than its noise, whatever they rest on. That ends nothing: the
+ * measurement, its workload, what the bound counts or the bound itself is wrong, and which one has to be found out.
+ */
+export const beaten = (best: Measured, bounds: Bound[], sigmas = 2): Bound[] => bounds.filter((b) => !mismatch(b, best.subject) && best.ms < b.ms - sigmas * (best.sigma ?? SPREAD_UNKNOWN * best.ms));
+
 /** The bound that leaves the least room, of those that apply. */
 export const strongest = (bounds: Bound[], s: Subject, which: (b: Bound) => boolean = () => true): Bound | undefined => bounds.filter((b) => which(b) && !mismatch(b, s)).sort((a, b) => b.ms - a.ms)[0];
 

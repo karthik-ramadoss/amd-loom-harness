@@ -18,12 +18,13 @@
 import type { LoomConfig } from "./config.ts";
 import { sdkVersion } from "./conditions.ts";
 import { rankCandidates } from "./creativity.ts";
+import { type Calibrated, calibratedText, calibrator } from "./forecastworth.ts";
 import { type LeverFamily, kernelStem, leverFamily, leverRows, sameFamily } from "./levernotes.ts";
 import type { Ledger, LedgerEntry } from "./ledger.ts";
 import { type Opportunity, boundText, mapGaps, opportunityMap } from "./opportunity.ts";
 import { isDiscrepancy } from "./routing/adaptive.ts";
-import { isProven } from "./routing/bounds.ts";
-import { boundsOf, openOpportunities, readCampaign } from "./routing/campaign.ts";
+import { basisText, isProven } from "./routing/bounds.ts";
+import { WHICH_IS_WRONG, bestMeasured, boundsOf, contradictions, openOpportunities, readCampaign } from "./routing/campaign.ts";
 import { answers, findings } from "./routing/findings.ts";
 import { ledgerEvidence } from "./routing/signals.ts";
 import { mdeFor, stackSummary } from "./stack.ts";
@@ -57,6 +58,8 @@ export interface Work {
   held?: string;
   /** Trials that went the same way before, here or in a lane beside this one (lib/closeddoors.ts). */
   prior?: string[];
+  /** What was said it gives, and what it is counted as (lib/forecastworth.ts). */
+  forecast?: Calibrated & { most?: number };
 }
 
 /** Chances and hours by kind, before anything is known of an item. Rough on purpose: the order matters, not the digits. */
@@ -78,6 +81,8 @@ export const PRIORS = {
   finding: { info: 3, hours: 0.5 },
   /** No part's share is known: everything after it is ranked by it. */
   profile: { info: 3, hours: 0.25 },
+  /** What ranks the work is wrong somewhere. */
+  beaten: { info: 2, hours: 0.5 },
   /** Cheap measurements, worth a share of the bound they would settle. */
   exposure: { share: 0.1, hours: 0.25 },
   ceiling: { share: 0.05, hours: 0.5 },
@@ -152,21 +157,28 @@ export function workList(cfg: LoomConfig, ledger: Ledger, o: WorkOpts = {}): Wor
       id, kind: c.kind, title: c.locked ? "a lead (locked)" : c.title, worth: c.score * 100 * half, hours: c.kind === "rework" ? PRIORS.rework.hours : PRIORS.idea.hours, refs: [c.id],
       ...(c.hotspot ? { part: c.hotspot } : {}),
       because: [c.why, since.length ? `${since.length} conclusions on the same part since (${since.slice(-2).map((r) => r.lever).join(", ").slice(0, 120)}): half` : "", c.needs ?? ""].filter(Boolean).join("; "),
-      ...(c.locked ? { held: c.locked } : {}), ...(c.priorTrials?.length ? { prior: c.priorTrials } : {}),
+      ...(c.forecast ? { forecast: c.forecast } : {}), ...(c.locked ? { held: c.locked } : {}), ...(c.priorTrials?.length ? { prior: c.priorTrials } : {}),
       how: `${c.kind === "idea" ? "Your idea" : c.kind === "lead" ? "The lead" : "The rework"} ${c.id}${c.hotspot ? ` on ${c.hotspot}` : ""} has not been settled: "${c.title}"${c.kind === "lead" ? ` (loom_lead ${c.id})` : ""}. ${since.length ? "First see whether what was concluded on that part since was this. " : ""}Work out its cheapest falsifier and run that; conclude it with loom_note kind lever, naming ${c.id}.`,
     });
   }
 
+  const calibrate = calibrator(cfg);
+  /** A gain somebody else says: what such claims came to here counts. */
+  const claimed = (pct: number, basis: "reference" | "guess", p: number) => {
+    const c = calibrate(basis, pct);
+    return { gain: c.pct, p, forecast: c, ...(c.factor < 0.995 ? { because: calibratedText(c) } : {}) };
+  };
   const on = { champion, sdk };
   for (const t of readTechniques(cfg.stateDir)) {
     const again = t.status === "closed" ? retestable(t, on) : undefined;
     if (t.status !== "open" && !(again && t.closedOn?.sdk && t.closedOn.sdk !== sdk)) continue;
     const p = (t.p ?? PRIORS.technique.p) * 0.5 ** (t.noise ?? 0) * (again ? 0.5 : 1);
-    add({ id: `technique:${t.id}`, kind: "technique", title: t.title, ...(t.gainPct !== undefined ? { gain: t.gainPct, p } : { info: 0.5 }), hours: t.costGpuH ?? RUNG_COST[t.rung] ?? 1, refs: [t.id, t.source], topic: `technique:${t.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60)}`, because: again ? `closed before (${t.closedReason ?? "measured worse"}), but ${again}` : undefined, how: techniqueHow(t, again) });
+    const c = t.gainPct !== undefined ? claimed(t.gainPct, "reference", p) : { info: 0.5 };
+    add({ id: `technique:${t.id}`, kind: "technique", title: t.title, ...c, hours: t.costGpuH ?? RUNG_COST[t.rung] ?? 1, refs: [t.id, t.source], topic: `technique:${t.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60)}`, because: [again ? `closed before (${t.closedReason ?? "measured worse"}), but ${again}` : "", "because" in c ? c.because : ""].filter(Boolean).join("; "), how: techniqueHow(t, again) });
   }
 
   for (const x of openOpportunities(campaign)) {
-    add({ id: `opportunity:${x.id}`, kind: "opportunity", title: x.text, ...(x.gainPct !== undefined ? { gain: x.gainPct, p: PRIORS.opportunity.p } : { info: 0.5 }), hours: PRIORS.opportunity.hours, refs: x.refs ?? [], because: x.why?.slice(0, 160), how: `An open opportunity (${x.id}): ${x.text}${x.why ? `\n${x.why}` : ""}\nTest its cheapest falsifier before building it. Then record it: loom-pi routing evidence --kind finding --ref RECORD TEXT, or loom-pi routing close ${x.id} --ref RECORD WHY.` });
+    add({ id: `opportunity:${x.id}`, kind: "opportunity", title: x.text, ...(x.gainPct !== undefined ? claimed(x.gainPct, "guess", PRIORS.opportunity.p) : { info: 0.5 }), hours: PRIORS.opportunity.hours, refs: x.refs ?? [], ...(x.why ? { because: x.why.slice(0, 160) } : {}), how: `An open opportunity (${x.id}): ${x.text}${x.why ? `\n${x.why}` : ""}\nTest its cheapest falsifier before building it. Then record it: loom-pi routing evidence --kind finding --ref RECORD TEXT, or loom-pi routing close ${x.id} --ref RECORD WHY.` });
   }
 
   // The map: parts with room, and what is missing to know how much.
@@ -176,6 +188,7 @@ export function workList(cfg: LoomConfig, ledger: Ledger, o: WorkOpts = {}): Wor
     const key = topicOf(x);
     const word = x.lever === "kernel" || x.lever === "overhead" ? "hot spot" : "lever";
     add({ id: `hotspot:${x.target}`, kind: "hotspot", title: `${x.target} (${boundText(x)})`, ...(x.unknown ? { info: 1 } : { gain: x.boundPct, p: prior.p }), hours: prior.hours, part: x.target, refs: x.from ? [x.from] : [], topic: `part:${key}`, because: x.exposure === "unknown" ? "not known to be on the critical path" : undefined, how: `${levers[0] === x ? `The latest profile's top ${word}` : `The next open ${word}`} is ${x.target} (${x.why}; ${boundText(x)}). Work it: profile first if the profile predates ${champion ?? "your last change"}, check its closed doors in loom_status, then try one change on it. Near its ceiling, local tuning has little left: look for fewer bytes or FLOPs, fusion, another unit or another algorithm. If nothing on it is worth a trial now, record what you checked and what would reopen it with loom_note and end your turn; the next one follows.` });
+    if (x.beaten) continue;
     if (x.lever !== "kernel" || !x.from || x.unknown) continue;
     const measure = (what: string, share: number, hours: number, how: string) => add({ id: `measure:${what}:${x.target}`, kind: "measure", title: `${what} of ${x.target}`, info: x.boundPct * share, hours, part: x.target, refs: [x.from!], topic: `${what}:${key}`, because: `it settles a bound of ${num(x.boundPct)}%`, how });
     if (x.stale) measure("time", PRIORS.exposure.share, PRIORS.exposure.hours, `The time of ${x.target} on record is old (${x.stale}), and ${boundText(x)} rests on it. Measure it again on what runs now and write it down: loom_note kind profile (wallMs, parts with timeMs and exposedMs).`);
@@ -189,11 +202,16 @@ export function workList(cfg: LoomConfig, ledger: Ledger, o: WorkOpts = {}): Wor
     add({ id: `discrepancy:${e.refs![0].slice(7)}`, kind: "discrepancy", title: e.text!.slice(0, 120), info: 1.5, hours: 1, refs: e.refs, how: `A prediction from a model of the hardware and its measurement disagree: ${e.text}. Find out which is wrong (the measurement, the model, or the change did not do what it should): the same model stands behind other forecasts. Name ${e.refs![0].slice(7)} in the note that says it.` });
   }
 
+  // A ceiling that was beaten is no end of anything: it is wrong, or what beat it is.
+  const wrong = (name: string, title: string, how: string, refs: string[], part?: string) => add({ id: `discrepancy:${name}`, kind: "discrepancy", title, ...PRIORS.beaten, refs, ...(part ? { part } : {}), because: "what ranks the work rests on this ceiling", how: `${how} Find out which is wrong: ${WHICH_IS_WRONG}. Then write down what it is.` });
+  for (const x of map) if (x.beaten) wrong(`ceiling-of-${x.target}`, `${x.target} at ${x.beaten.toFixed(0)}% of its ceiling`, `${x.target} is on record at ${x.beaten.toFixed(0)}% of its ceiling, more than there can be: until that is settled half of its time counts as recoverable.`, x.from ? [x.from] : [], x.target);
+  const subjectOf = (cfg.routing as { subject?: Parameters<typeof bestMeasured>[2] }).subject;
+  for (const { b, bound } of contradictions(bestMeasured(st, rows, subjectOf), boundsOf(campaign))) wrong(`bound-${bound.id}`, `faster than the ceiling ${bound.id}`, `${champion} is at ${b.ms.toPrecision(4)} ms on ${b.subject.metric}, and the ceiling ${bound.id} (${basisText(bound)}) says ${bound.ms.toPrecision(4)} ms is the least. It takes as fixed: ${bound.assumptions.map((a) => a.text).join("; ")}. A ceiling that is wrong is taken back with loom-pi routing revise ${bound.id} --ref RECORD WHY.`, [b.ref, `bound:${bound.id}`]);
+
   const groups = stackSummary(cfg).groups.filter((g) => g.entries.length >= 2 && g.sumPct >= mdeFor(cfg, g.metric));
   for (const s of champion ? groups : []) add({ id: `stack:${s.entries.map((e) => e.id).join("+")}`, kind: "stack", title: `${s.entries.length} parked exact changes together`, gain: s.sumPct, p: PRIORS.stack.p, hours: PRIORS.stack.hours, refs: s.entries.map((e) => e.id), how: `${s.entries.length} exact changes are parked that are too small to measure alone: ${s.entries.map((e) => `${e.id} ${e.lever} (+${e.estimatePct.toFixed(2)}%)`).join("; ")}. Together they come to about +${s.sumPct.toFixed(2)}% ${s.metric}, which a trial here can resolve. Apply them together on ${champion} and submit one loom_try (exact: true, idea: the ideas they tried).` });
 
-  const subject = (cfg.routing as { subject?: { name?: string } }).subject;
-  if (subject?.name && champion && !boundsOf(campaign).some(isProven)) add({ id: "bound:program", kind: "bound", title: "how far the largest parts can go, proved", info: 1, hours: 1, refs: [], topic: "bound:program", how: `Nothing on record proves how far ${subject.name} can still go, so every ceiling is an estimate. Bound the largest part first: an execution model and a recording (loom-pi discover limits MODEL TABLE), then loom-pi routing bound ID --basis proven --graph MODEL --recording TABLE --part DEVICE:GROUP --target PCT --metric M --at RECORDED; or hand the derivation over (loom_handoff, role bound-derivation).` });
+  if (subjectOf?.name && champion && !boundsOf(campaign).some(isProven)) add({ id: "bound:program", kind: "bound", title: "how far the largest parts can go, proved", info: 1, hours: 1, refs: [], topic: "bound:program", how: `Nothing on record proves how far ${subjectOf.name} can still go, so every ceiling is an estimate. Bound the largest part first: an execution model and a recording (loom-pi discover limits MODEL TABLE), then loom-pi routing bound ID --basis proven --graph MODEL --recording TABLE --part DEVICE:GROUP --target PCT --metric M --at RECORDED; or hand the derivation over (loom_handoff, role bound-derivation).` });
 
   if (map.length && champion) add({ id: "rethink", kind: "rethink", title: "what the ceilings take as fixed", info: 0.01, hours: 1, refs: [], how: `By now every open lever of ${champion} has been looked at. That is no end: ask what keeps ${champion} from being faster, and what shows that it has to be so. Take the largest cost that is left and question what its ceiling takes as fixed: is all of that work needed, can its traffic or an intermediate result go, can a dependency be relaxed, can it overlap or move to another device, does another algorithm or order have another bound, is the ceiling itself right? Record each answer that opens something as an idea (loom_note kind idea, with its target and expected gain), and each that closes something with its evidence and the assumption it rests on.` });
 

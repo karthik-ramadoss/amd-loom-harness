@@ -95,6 +95,21 @@ export const CLAIM_HOURS = 4;
 /** Under LOOM_DISTRO_TEST never the user's. */
 export const workDir = (env: NodeJS.ProcessEnv = process.env, home = os.homedir()) => env.LOOM_WORK_DIR || (env.LOOM_DISTRO_TEST ? path.join(os.tmpdir(), `loom-work-${process.pid}`) : path.join(env.XDG_CACHE_HOME || path.join(home, ".cache"), "loom-harness", "work"));
 
+/** The state folders of the project's other lanes: those beside this one. */
+export function lanesBeside(workspace: string, stateDir: string): string[] {
+  const own = path.resolve(workspace);
+  const parent = path.dirname(own);
+  const rel = path.relative(own, path.resolve(own, stateDir));
+  if (rel.startsWith("..")) return [];
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(parent);
+  } catch {
+    // no folder to look in
+  }
+  return names.map((n) => path.join(parent, n)).filter((d) => d !== own).map((d) => path.join(d, rel)).filter((d) => fs.existsSync(path.join(d, "experiments.jsonl")));
+}
+
 /** Lanes of one project are folders beside each other. */
 function claimFile(workspace: string, dir: string): string {
   const parent = path.dirname(path.resolve(workspace));

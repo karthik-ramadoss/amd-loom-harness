@@ -13,7 +13,7 @@ import { bestMeasured, boundsOf, checkpointTexts, levelName, metricText, openOpp
 import type { Decision } from "./decide.ts";
 import type { PricedModel } from "./economics.ts";
 import type { RoutingContext } from "./resolve.ts";
-import { controllerOf, decideIn } from "./run.ts";
+import { controllerOf, decideIn, failedRuns } from "./run.ts";
 import { overrideFor, type Outcome, type StoreRow, type StoredEvidence, pastRuns, plain } from "./store.ts";
 
 const usd = (x: number) => `$${x.toFixed(2)}`;
@@ -308,7 +308,6 @@ export function simulate(o: { ctx: RoutingContext; prices: (alias: string) => Pr
   const cfg = controllerOf(o.ctx);
   const outcomes = new Map<string, Outcome>();
   for (const r of o.rows) if (r.type === "outcome") outcomes.set(r.id, { ...(outcomes.get(r.id) ?? {}), ...r });
-  const failed = new Set([...outcomes].flatMap(([id, x]) => (x.result === "failed" ? [id] : [])));
   const scopes = new Map<string, Scope>();
   // What the recorded budget did to the lane is decided again, not copied; the rest of the evidence is as it was.
   const given = o.evidence.filter((e) => !/^(paused|resumed|run):/.test(e.id));
@@ -340,7 +339,7 @@ export function simulate(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     if (cfg && !scopes.has(key)) scopes.set(key, newScope(d.lane, d.ts, d.request.family));
     // Before reviews had reasons, each one was treated as the required ones are.
     const request = o.ctx.roles.roles[d.role]?.review && !d.review ? { ...d.request, review: { required: true } } : d.request;
-    const r = decideIn({ ctx: o.ctx, prices: o.prices }, { scope: scopes.get(key), past, observations, entries: entries(budget, new Date(d.ts)), failed }, request);
+    const r = decideIn({ ctx: o.ctx, prices: o.prices }, { scope: scopes.get(key), past, observations, entries: entries(budget, new Date(d.ts)), failed: failedRuns(o.rows, d.ts) }, request);
     if (r.scope) scopes.set(key, r.scope);
     const now = r.decision;
     past.push(now);

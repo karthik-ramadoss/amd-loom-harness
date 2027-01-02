@@ -78,12 +78,13 @@ export function optionalReview(p: OptionalReviews, q: ReviewAsk, past: PastRevie
   return why ? { tier: why.tier, why: `${why.tier}: ${why.means}` } : { tier: "R1", why: "R1: one independent look" };
 }
 
-const LINES = /:\d+(?:[-:]\d+)*$/;
+/** The place in a file that a reference names, and the spaces around it. */
+export const fileOf = (ref: string): string => ref.trim().replace(/(?::\d+(?:[-:]\d+)*|#.*)$/, "");
 
 /** The identity of what a review reads: the bytes of the files its sources name; without one, what the sources say. */
 export function artifactOf(workspace: string, sources: string[]): string | undefined {
   const isFile = (f: string) => fs.existsSync(f) && fs.statSync(f).isFile();
-  const files = [...new Set(sources.map((s) => path.resolve(workspace, s.trim().replace(LINES, ""))))].filter(isFile).sort();
+  const files = [...new Set(sources.map((s) => path.resolve(workspace, fileOf(s))))].filter(isFile).sort();
   const said = files.length ? files.map((f) => `${path.relative(workspace, f)}\0${createHash("sha256").update(fs.readFileSync(f)).digest("hex")}`) : [...new Set(sources.map((s) => s.trim()).filter(Boolean))].sort();
   return said.length ? createHash("sha256").update(said.join("\0")).digest("hex").slice(0, 16) : undefined;
 }

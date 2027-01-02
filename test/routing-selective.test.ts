@@ -45,7 +45,7 @@ test("what was reviewed is known by its bytes, wherever the lines are that were 
   const ws = tmp("sel-");
   fs.writeFileSync(path.join(ws, "k.loom"), "one");
   const a = artifactOf(ws, ["k.loom:10-20"]);
-  for (const same of [["k.loom"], ["./k.loom"], [path.join(ws, "k.loom")], ["k.loom", "k.loom:3"], ["k.loom", "see the note of 3 March"]]) assert.equal(artifactOf(ws, same), a, same.join());
+  for (const same of [["k.loom"], ["./k.loom"], [path.join(ws, "k.loom")], ["k.loom", "k.loom:3"], ["k.loom#L1"], ["k.loom", "see the note of 3 March"]]) assert.equal(artifactOf(ws, same), a, same.join());
   fs.writeFileSync(path.join(ws, "k.loom"), "two");
   assert.notEqual(artifactOf(ws, ["k.loom"]), a);
   assert.equal(artifactOf(ws, ["trial t12", "b3"]), artifactOf(ws, ["b3", "trial t12 "]), "without a file, what they say");

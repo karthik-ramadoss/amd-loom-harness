@@ -173,6 +173,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   const rest = q.override && d.scope?.rest?.reason === "budget" ? d.scope.rest : undefined;
   const s = rest ? { ...d.scope!, state: rest.from, specialists: rest.resume?.specialists ?? 0 } : d.scope;
   const owner: Owner = { assignment: q.id, lane: q.lane, ...(q.family ? { hypothesis: `${q.lane}/${q.family}` } : q.approach ? { hypothesis: `${q.lane}/${q.approach}` } : {}), ...(q.campaign ? { campaign: q.campaign } : {}), ...(q.project ? { project: q.project } : {}) };
+  const required = !!q.review?.required || s?.state === "validate";
   const base: Decision = {
     id: q.id,
     ts: q.ts,
@@ -192,6 +193,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     preset: (d.ctx.adaptive?.preset ?? d.ctx.preset).name,
     ...(d.ctx.adaptive ? { preference: d.ctx.adaptive.preference } : {}),
     alternatives: [],
+    ...(cat?.review ? { review: { ...q.review, required } } : {}),
     remaining: remaining(d.entries, owner, budgetPolicy(d.ctx).limits, new Date(q.ts)),
     config: d.ctx.hash,
     request: q,
@@ -231,11 +233,9 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   // 5. A review that nothing requires is asked for a reason and within limits of its own.
   // A lane that is a reviewer was started by the operator.
   const optional = cat.review && q.slot !== "lane" ? (d.ctx.adaptive?.preset ?? d.ctx.preset).review?.optional : undefined;
-  const required = !!q.review?.required || s?.state === "validate";
   // A companion asked as such has no way to give a reason; a role asked for by name has (loom_handoff).
   const named = q.role !== undefined;
   let tier: ReviewTier | undefined;
-  if (cat.review) base.review = { ...q.review, required };
   if (optional && !required) {
     const x = optionalReview(optional, q.review ?? {}, d.past.flatMap((p) => (p.action === "run" && p.review ? [{ id: p.id, ts: p.ts, model: p.model, review: p.review, failed: d.failed?.has(p.id) }] : [])), q.ts, { named });
     if ("refuse" in x) return refuse(x.refuse);

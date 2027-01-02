@@ -71,7 +71,12 @@ export interface Memory {
   failed?: Set<string>;
 }
 
-const failedRuns = (rows: StoreRow[]): Set<string> => new Set(rows.flatMap((r) => (r.type === "outcome" && r.result === "failed" ? [r.id] : [])));
+/** Runs whose end was a failure, by `at`. What is said later of one that did answer does not take its answer away. */
+export function failedRuns(rows: StoreRow[], at = "~"): Set<string> {
+  const ends = rows.flatMap((r) => (r.type === "outcome" && r.ts <= at ? [r] : []));
+  const answered = new Set(ends.flatMap((r) => (r.result === "failed" ? [] : [r.id])));
+  return new Set(ends.flatMap((r) => (answered.has(r.id) ? [] : [r.id])));
+}
 
 /** The deadline that has passed, in words. A duration counts from the start of the lane's scope, else from its first run. */
 export function pastDeadline(ctx: RoutingContext, o: { scope?: Scope; past: Decision[]; lane: string; ts: string }): string | undefined {

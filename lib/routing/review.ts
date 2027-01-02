@@ -13,7 +13,7 @@ import type { Git } from "../git.ts";
 import { globToRegExp } from "../protect.ts";
 import { readState } from "../state.ts";
 import type { ProjectRouting, ReviewKind } from "./schema.ts";
-import { notHeld } from "./selective.ts";
+import { fileOf, notHeld } from "./selective.ts";
 import { storeDir } from "./store.ts";
 
 export interface Trusted {
@@ -79,7 +79,7 @@ const readReviews = (stateDir: string): ReviewRow[] => {
 
 /** Why an objection may not move the lane: it cites a review that nothing required, and that has no evidence for it. */
 export function unsupportedObjection(stateDir: string, refs: string[]): string | undefined {
-  const r = readReviews(stateDir).findLast((x) => x.optional && refs.map((n) => n.trim().replace(/(?::\d+(?:[-:]\d+)*|#.*)$/, "")).some((n) => n === x.decision || (n.length > 3 && x.answer.endsWith(n))));
+  const r = readReviews(stateDir).findLast((x) => x.optional && refs.map(fileOf).some((n) => n === x.decision || (n.length > 3 && x.answer.endsWith(n))));
   return r && fs.existsSync(r.answer) ? notHeld(fs.readFileSync(r.answer, "utf-8")) : undefined;
 }
 

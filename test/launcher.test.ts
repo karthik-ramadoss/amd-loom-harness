@@ -126,7 +126,7 @@ test("doctor on a configured, quiet machine is ready", async () => {
   const dir = tmp("ws-");
   const cfg = resolveConfig({ workspace: dir, commands: { build: "b", perf: "p", gate: "g" }, skillsDir: dir, venv: dir }, { cwd: dir });
   const w = doctorWorld();
-  const checks = await runDoctor(cfg, { pi: "/usr/bin/pi", root: ROOT, run: w.run, probe: w.probe });
+  const checks = await runDoctor(cfg, { pi: "/usr/bin/pi", root: ROOT, run: w.run, probe: w.probe, piAgentDir: dir });
   assert.ok(!checks.some((c) => c.level === "fail"), formatDoctor(checks));
   assert.match(formatDoctor(checks), /ready/);
 });
@@ -135,7 +135,7 @@ test("doctor says what to fix: missing commands, not a git repo, someone else on
   const dir = tmp("ws-");
   const cfg = resolveConfig({ workspace: dir, skillsDir: dir, venv: dir }, { cwd: dir });
   const w = doctorWorld({ git: false, procs: "  4242     1  5400 loom-serve loom-serve --model=x\n" });
-  const text = formatDoctor(await runDoctor(cfg, { pi: "/usr/bin/pi", root: ROOT, run: w.run, probe: w.probe }));
+  const text = formatDoctor(await runDoctor(cfg, { pi: "/usr/bin/pi", root: ROOT, run: w.run, probe: w.probe, piAgentDir: dir }));
   assert.match(text, /commands\.build, commands\.perf not set/);
   assert.match(text, /not a git repo.*\n\s+fix: run: loom-pi init --git/);
   assert.match(text, /in use by someone else: loom-serve pid 4242 \(90 min\)/);
@@ -145,7 +145,7 @@ test("doctor without pi fails, and local agent advice mentions --parameter_idle_
   const dir = tmp("ws-");
   const cfg = resolveConfig({ workspace: dir, agent: { location: "local", port: 8079 }, skillsDir: dir, venv: dir }, { cwd: dir });
   const w = doctorWorld();
-  const checks = await runDoctor(cfg, { pi: undefined, root: ROOT, run: w.run, probe: w.probe });
+  const checks = await runDoctor(cfg, { pi: undefined, root: ROOT, run: w.run, probe: w.probe, piAgentDir: dir });
   assert.equal(checks.find((c) => c.name === "pi")!.level, "fail");
   assert.match(formatDoctor(checks), /--parameter_idle_ms/);
 });
@@ -236,7 +236,7 @@ test("doctor flags a configured command, or the script it runs, that kills serve
   fs.writeFileSync(path.join(dir, "bench_fast.py"), "subprocess.run(['bash', '-c', 'ps -eo pid,comm | awk \\'$2==\"loom-serve\"{print $1}\\' | xargs -r kill'])\n");
   const cfg = resolveConfig({ workspace: dir, skillsDir: dir, venv: dir, source: ["kit"], commands: { build: "true", perf: "python3 {workspace}/bench_fast.py {pkg}", gate: "pkill -x llama-server; true" } }, { cwd: dir });
   const w = doctorWorld();
-  const text = formatDoctor(await runDoctor(cfg, { pi: "/usr/bin/pi", root: ROOT, run: w.run, probe: w.probe }));
+  const text = formatDoctor(await runDoctor(cfg, { pi: "/usr/bin/pi", root: ROOT, run: w.run, probe: w.probe, piAgentDir: dir }));
   assert.match(text, /commands\.perf: kills servers by name/);
   assert.match(text, /commands\.gate: kills servers by name/);
   assert.doesNotMatch(text, /commands\.build: kills/);
@@ -246,7 +246,7 @@ test("doctor fails a command whose script does not exist, but not one that runs 
   const dir = tmp("ws-");
   const cfg = resolveConfig({ workspace: dir, skillsDir: dir, venv: dir, source: ["kit"], commands: { build: "python3 {src}/kit/build.py {pkg}", perf: "true", gate: "bash {workspace}/prof/gate_dev.sh {pkg}" } }, { cwd: dir });
   const w = doctorWorld();
-  const checks = await runDoctor(cfg, { pi: "/usr/bin/pi", root: ROOT, run: w.run, probe: w.probe });
+  const checks = await runDoctor(cfg, { pi: "/usr/bin/pi", root: ROOT, run: w.run, probe: w.probe, piAgentDir: dir });
   const text = formatDoctor(checks);
   assert.match(text, /\[FAIL\] commands\.gate: runs .*prof\/gate_dev\.sh, which does not exist/);
   assert.doesNotMatch(text, /commands\.build: runs/);

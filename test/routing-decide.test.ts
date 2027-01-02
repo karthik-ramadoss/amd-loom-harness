@@ -234,6 +234,7 @@ test("shadow learning is written down and changes nothing; empirical follows it,
 });
 
 test("exploration: only with a dollar budget, a fixed share by assignment id, and not on trusted work", () => {
+  let refused = 0;
   const count = (budgets: Budgets | undefined, role: string) => {
     const l = lane({ budgets });
     l.exploit();
@@ -242,6 +243,7 @@ test("exploration: only with a dollar budget, a fixed share by assignment id, an
       const d = route(l.d, { id: `x-${i}`, lane: "lane", role, task: `t${i}`, campaign: "c" });
       if (d.exploration) n++;
       if (d.action === "run") cancel(l.d, d, "test");
+      else refused++;
     }
     return n;
   };
@@ -249,6 +251,8 @@ test("exploration: only with a dollar budget, a fixed share by assignment id, an
   assert.ok(n > 0 && n < 20, `${n} of 120`);
   assert.equal(count({ campaign: { usd: 1000 } }, "profiling"), n, "the same ones again");
   assert.deepEqual([count(undefined, "profiling"), count({ campaign: { usd: 1000 } }, "benchmark-construction")], [0, 0]);
+  // A share that holds no run: the work goes to the model it would have had, not away.
+  assert.deepEqual([count({ campaign: { usd: 20 } }, "profiling"), refused], [0, 0]);
 });
 
 test("a static preset is decided, budgeted and recorded too, without states or tools first", () => {

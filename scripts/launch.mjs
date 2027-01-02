@@ -747,7 +747,9 @@ async function doPane(opts, cwd) {
     const cli = cfg && (route ? (route.backend === "pi" ? undefined : route.backend) : (opts.cli ?? (cfg.agents.cli === "pi" ? undefined : cfg.agents.cli)));
     if (route) {
       console.log(`${target}: ${route.role} on ${route.model} (${route.backend}, ${route.cliModel}, ${route.effort}), preset ${route.preset}${route.fallback ? `; FALLBACK ${route.fallback.from} -> ${route.fallback.to}: ${route.fallback.reason}` : ""}`);
-      const no = cfg && (await import("../lib/routing/lanerun.ts")).laneRefusal(cfg, { role: route.role, coverage: route.coverage, ...(opts.overrideBudget ? { override: {} } : {}) }, { env: { ...process.env, ...routed.env } });
+      const L = await import("../lib/routing/lanerun.ts");
+      if (cfg) await L.endDead(cfg, { env: { ...process.env, ...routed.env } }).catch((e) => console.error(`loom-pi: an earlier session's budget: ${e.message}`));
+      const no = cfg && L.laneRefusal(cfg, { role: route.role, coverage: route.coverage, ...(opts.overrideBudget ? { override: {} } : {}) }, { env: { ...process.env, ...routed.env } });
       if (no) throw new Error(`${target} is not started (routing): ${no}`);
       if (routed.plain) console.log(`${target}: a plain pane runs without the harness, so its use is not charged to a budget`);
     }
@@ -1218,6 +1220,7 @@ async function laneStart(opts, cwd) {
   const { RUN_ENV, slotRouting } = await import("../lib/routing/slots.ts");
   const dir = findWorkspace(opts.dir ? path.resolve(cwd, opts.dir) : cwd);
   const env = { ...process.env, LOOM_ROUTING: JSON.stringify(runtimeRouting(opts.routing, process.env, dir)) };
+  await L.endDead(loadConfig(dir), { env }).catch((e) => console.error(`loom-pi: an earlier session's budget: ${e.message}`));
   L.syncLane(loadConfig(dir), { env });
   return {
     routeStart: (p, more = {}) => {

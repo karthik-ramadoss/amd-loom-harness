@@ -43,7 +43,7 @@ export function wilson(k: number, n: number, z = 1.645): { low: number; high: nu
 /** The models of a stratum with what is known of each. Runs whose usefulness is unknown are left out, not failures. */
 export function arms(obs: Observation[], s: { role: string; coverage: Coverage; state?: string }, models: string[]): Arm[] {
   return models.map((model) => {
-    const mine = obs.filter((o) => o.model === model && o.role === s.role && o.coverage === s.coverage && o.state === s.state && o.useful !== undefined);
+    const mine = obs.filter((o) => o.model === model && o.role === s.role && o.coverage === s.coverage && o.state === s.state && o.useful !== undefined && !o.session);
     const useful = mine.filter((o) => o.useful).length;
     const costs = mine.map((o) => o.usd).filter((x): x is number => typeof x === "number");
     return { model, n: mine.length, useful, ...wilson(useful, mine.length), ...(costs.length === mine.length && costs.length ? { usd: costs.reduce((a, b) => a + b, 0) / costs.length } : {}) };
@@ -69,7 +69,7 @@ export function recommend(obs: Observation[], s: { role: string; coverage: Cover
 
 /** Expected cost to completion: a run's cost over its chance of being useful. Undefined without enough runs. */
 export function completionCost(obs: Observation[], s: { role: string; coverage: Coverage }, model: string, min: number): number | undefined {
-  const mine = obs.filter((o) => o.model === model && o.role === s.role && o.coverage === s.coverage && o.useful !== undefined && typeof o.usd === "number");
+  const mine = obs.filter((o) => o.model === model && o.role === s.role && o.coverage === s.coverage && o.useful !== undefined && typeof o.usd === "number" && !o.session);
   if (mine.length < min) return undefined;
   const k = mine.filter((o) => o.useful).length;
   return mine.reduce((a, o) => a + o.usd!, 0) / mine.length / ((k + 1) / (mine.length + 2));

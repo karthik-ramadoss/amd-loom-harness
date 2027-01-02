@@ -8,8 +8,8 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
-import { type Ask, check, entries, limitsInForce, readRows, release, remaining, reserve, settle } from "../lib/routing/budget.ts";
-import { costOf, estimateRun, pricingFor } from "../lib/routing/economics.ts";
+import { type Ask, check, entries, limitsInForce, reached, readRows, release, remaining, reserve, settle } from "../lib/routing/budget.ts";
+import { SESSION_REQUESTS, costOf, estimateRun, estimateSession, pricingFor } from "../lib/routing/economics.ts";
 import type { ModelEntry } from "../lib/routing/schema.ts";
 import { tmp } from "./helpers.ts";
 
@@ -55,6 +55,58 @@ test("estimates: the 80th percentile of comparable runs, else weaker bases by na
   assert.equal(full.basis, "one-full-request");
   near(full.usd, 1.8 + 1);
   assert.deepEqual([estimateRun("m", "records", model(), undefined, []).usd, estimateRun("m", "records", model(), undefined, []).basis], [null, "none"]);
+});
+
+test("a lane session is estimated from sessions, never from single questions, and the other way round", () => {
+  const big = model({ contextTokens: 1_000_000, maxOutputTokens: 100_000, observed: { assignments: 9, usdPerAssignment: 3, source: "s", date: "2027-01-01" } });
+  const runs = (usd: number[], session: boolean) => usd.map((x) => ({ model: "m", role: "records", usd: x, ...(session ? { session } : {}) }));
+  const questions = runs([1, 1, 1, 1, 1], false);
+  const cold = estimateSession("m", big, PRICE, questions);
+  assert.deepEqual([cold.basis, cold.n], ["full-requests", 0]);
+  near(cold.usd, 2.8 * SESSION_REQUESTS);
+  near(cold.least!, 2.8);
+  near(estimateSession("m", big, PRICE, runs([90], true)).usd, 90);
+  assert.equal(estimateSession("m", model({ observed: { ...big.observed!, usdPerSession: 40 } }), PRICE, []).usd, 40);
+  assert.equal(estimateSession("m", big, PRICE, runs([10, 20, 30, 40, 400], true)).usd, 40);
+  assert.equal(estimateRun("m", "records", big, PRICE, runs([10, 20, 30, 40, 400], true)).usd, 3, "five sessions say nothing of a question");
+  assert.equal(estimateSession("m", model({ observed: big.observed }), PRICE, []).usd, 3 * SESSION_REQUESTS, "without a context size: the registry's question");
+  assert.equal(estimateSession("m", model({ contextTokens: 1_000_000 }), undefined, []).usd, null, "and no price is no guess");
+});
+
+test("while a run goes on, what it has not used of its reservation stays set aside; the day it is in holds it", () => {
+  const dir = tmp("rt-budget-");
+  const limits = { campaign: { usd: 100 }, day: { usd: 60 } };
+  const on = (min: number) => entries(readRows(dir), new Date(at(min)));
+  reserve(dir, ask("1", 40), limits);
+  settle(dir, "1", at(30), { usd: 5 }, { running: true });
+  assert.deepEqual(on(31).map((e) => [e.spent.usd, e.held.usd, e.counts.usd]), [[5, 35, 40]]);
+  assert.deepEqual(remaining(on(31), ask("x", 0).owner, limits, new Date(at(31))).map((r) => [r.level, r.used, r.reserved, r.left]), [["campaign", 5, 35, 60], ["day", 5, 35, 20]]);
+  settle(dir, "1", at(24 * 60), { usd: 15 }, { running: true });
+  assert.deepEqual(remaining(on(24 * 60 + 1), ask("x", 0).owner, limits, new Date(at(24 * 60 + 1))).map((r) => [r.level, r.used, r.reserved]), [["campaign", 15, 25], ["day", 10, 25]]);
+  // Use that cannot be read any more: what was known and what was set aside stay, whichever is more.
+  settle(dir, "1", at(24 * 60 + 30), {}, { unknown: ["usd"], running: true });
+  assert.deepEqual(on(24 * 60 + 31).map((e) => [e.spent.usd, e.held.usd]), [[15, 25]]);
+  settle(dir, "1", at(24 * 60 + 40), {}, { unknown: ["usd"] });
+  assert.deepEqual(on(24 * 60 + 41).map((e) => [e.state, e.counts.usd]), [["settled", 40]]);
+});
+
+test("a running run has come to its limit by what it used, not by what is set aside for it; the others' holds count in full", () => {
+  const dir = tmp("rt-budget-");
+  const limits = { campaign: { usd: 100 } };
+  const p = { reserveFraction: 0.3 };
+  const now = new Date(at(60));
+  const is = (id: string, part?: number) => reached(entries(readRows(dir), now), id, limits, p, now, part);
+  reserve(dir, ask("1", 40), limits, p);
+  reserve(dir, ask("2", 30), limits, p);
+  assert.equal(is("1"), undefined, "nothing used yet, and 70 set aside");
+  settle(dir, "1", at(50), { usd: 39 }, { running: true });
+  assert.deepEqual([is("1"), is("1", 0.9)?.used], [undefined, 69]);
+  settle(dir, "1", at(51), { usd: 41 }, { running: true });
+  assert.deepEqual(is("1"), { level: "campaign", key: "usd", limit: 70, used: 71, kept: 30 });
+  assert.equal(is("2"), undefined, "the other one is not held to what this one did: 41 and its own nothing");
+  reserve(dir, ask("3", 28, { frontier: true, discovery: true }), limits, p);
+  assert.equal(is("3"), undefined, "frontier work has what was kept for it");
+  assert.equal(reached(entries(readRows(dir), now), "nobody", limits, p, now), undefined);
 });
 
 test("limits: the project's over a preset's, the command line only narrows, null grants nothing", () => {

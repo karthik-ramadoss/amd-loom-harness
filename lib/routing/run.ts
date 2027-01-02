@@ -34,7 +34,7 @@ const defaultId = (now: Date) => `r${now.getTime().toString(36)}-${process.pid.t
 export const controllerOf = (ctx: RoutingContext): ControllerCfg | undefined => (ctx.adaptive ? controllerCfg(ctx.adaptive.preset.adaptive!, ctx.adaptive.preference) : undefined);
 
 export function observationsOf(rows: StoreRow[]): Observation[] {
-  return pastRuns(rows).map((r) => ({ model: r.model, role: r.role, usd: r.usd, tokens: r.tokens, gpuMinutes: r.gpuMinutes, wallMinutes: r.wallMinutes, coverage: r.decision.coverage ?? "B", state: r.decision.state, useful: r.outcome.result === "unknown" ? undefined : r.outcome.result === "useful" }));
+  return pastRuns(rows).map((r) => ({ model: r.model, role: r.role, usd: r.usd, tokens: r.tokens, gpuMinutes: r.gpuMinutes, wallMinutes: r.wallMinutes, ...(r.decision.slot === "lane" ? { session: true } : {}), coverage: r.decision.coverage ?? "B", state: r.decision.state, useful: r.outcome.result === "unknown" ? undefined : r.outcome.result === "useful" }));
 }
 
 const BUDGET_PAUSE = "budget: ";
@@ -85,7 +85,7 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     for (const [k, x] of Object.entries(o.ctx.registry.models)) {
       const cost = x.prefer.length ? estimateRun(k, "", x, o.prices(k), m.observations).usd : null;
       if (cost === null) continue;
-      const no = check(m.entries, { id: q.id, ts: q.ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { usd: cost, ...(q.needs ?? {}) }, model: k, frontier: bp.frontier.includes(k), discovery: true }, bp.limits, { reserveFraction: bp.policy.reserveFraction });
+      const no = check(m.entries, { id: q.id, ts: q.ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { usd: cost, ...(q.needs ?? {}) }, model: k, frontier: bp.frontier.includes(k), discovery: true, ...(q.parent ? { parent: q.parent } : {}) }, bp.limits, { reserveFraction: bp.policy.reserveFraction });
       if (!no.length) return undefined;
       first ??= no[0].why;
     }
@@ -184,7 +184,7 @@ export function finish(d: RunDeps, decision: Decision, u: Used): Outcome {
   d.trace?.emit("routing-outcome", { ...o, type: undefined });
   if (decision.action === "run" && decision.state) {
     const family = decision.scope.includes("/") ? decision.scope.slice(decision.scope.indexOf("/") + 1) : undefined;
-    laneState(d, decision.lane, family, [{ id: `run:${decision.id}`, ts, kind: "assignment-ended", by: "harness", model: decision.model }]);
+    laneState(d, decision.lane, family, [{ id: `run:${decision.id}`, ts, kind: "assignment-ended", by: "harness", model: decision.model, began: decision.state as Evidence["began"] }]);
   }
   return o;
 }

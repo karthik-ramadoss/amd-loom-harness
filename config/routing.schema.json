@@ -465,6 +465,11 @@
                       "type": "number",
                       "minimum": 0
                     },
+                    "usdPerSession": {
+                      "type": "number",
+                      "minimum": 0,
+                      "description": "A lane's whole session on it, which lasts for hours: what is set aside for one before this machine has enough of its own."
+                    },
                     "successRate": {
                       "type": "number",
                       "minimum": 0,

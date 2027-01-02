@@ -7,8 +7,8 @@
 
 import { createHash } from "node:crypto";
 import { type Direction, type Scope, direction, resting } from "./adaptive.ts";
-import { type Ask, type Entry, type Owner, type Policy, type Refusal, type Remaining, check, limitsInForce, remaining } from "./budget.ts";
-import { type Estimate, type PricedModel, estimateRun } from "./economics.ts";
+import { type Ask, type Entry, type Owner, type Policy, type Refusal, type Remaining, check, laneHold, limitsInForce, remaining } from "./budget.ts";
+import { type Estimate, type PricedModel, estimateRun, estimateSession } from "./economics.ts";
 import { type Observation, type Recommendation, completionCost, recommend } from "./learn.ts";
 import { type Route, RouteError, type RoutingContext, inState, resolveRoute } from "./resolve.ts";
 import type { Backend, BudgetKey, Budgets, Coverage, PolicyState } from "./schema.ts";
@@ -253,7 +253,16 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
 
   const min = a?.learning.minimumObservations ?? 30;
   const chain = route.chain.filter((m) => !exclude.includes(m));
-  const est = (m: string) => estimateRun(m, route.role, d.ctx.registry.models[m], d.prices(m), d.observations);
+  const session = q.slot === "lane";
+  const est = (m: string) => (session ? estimateSession(m, d.ctx.registry.models[m], d.prices(m), d.observations) : estimateRun(m, route.role, d.ctx.registry.models[m], d.prices(m), d.observations));
+  // What it would set aside on a model.
+  const askOn = (model: string, explores = false): { ask: Ask; estimate: Estimate } => {
+    const estimate = est(model);
+    const frontier = bp.frontier.includes(model);
+    const ask: Ask = { id: q.id, ts: q.ts, owner, model, frontier, discovery: !!q.seat || st === "discover" || DISCOVERY.has(route.role), exploration: explores, ...(q.parent ? { parent: q.parent } : {}), amounts: { ...(estimate.usd !== null ? { usd: estimate.usd } : {}), ...(q.needs ?? {}), ...(frontier ? { specialists: 1 } : {}), ...(q.escalate ? { escalations: 1 } : {}) }, ...(estimate.usd === null ? { unknown: ["usd"] as BudgetKey[] } : {}) };
+    if (session && estimate.usd !== null) ask.amounts.usd = laneHold(d.entries, ask, bp.limits, bp.policy, estimate.least ?? estimate.usd);
+    return { ask, estimate };
+  };
   const shadow = a?.learning.enabled && a.learning.mode !== "off" && !cat.review ? recommend(d.observations, { role: route.role, coverage: route.coverage, state: s?.state }, route.model, chain, min) : undefined;
 
   // 8. Economy only pays for an escalation that is expected to be cheaper to completion, when both costs are known.
@@ -286,7 +295,10 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     if (share < a!.exploration.budgetFraction) {
       const seenBy = (m: string) => d.observations.filter((o) => o.model === m && o.role === route.role && o.coverage === route.coverage).length;
       const other = chain.filter((m) => m !== route.model).sort((x, y) => seenBy(x) - seenBy(y))[0];
-      if (other && swap(other)) {
+      // A share that is used up, or too small for one run, is no reason to refuse the work itself.
+      const full = other ? check(d.entries, askOn(other, true).ask, bp.limits, bp.policy)[0] : undefined;
+      if (full) why.push(`no exploration this time: ${full.why}`);
+      else if (other && swap(other)) {
         exploration = true;
         why.push(`exploration: ${other} instead, which has the fewest runs in this role`);
       }
@@ -298,10 +310,10 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   if (a && s && frontier && !cat.review && s.specialists >= a.stability.maxSpecialistAssignments) return done({ action: "refuse", reasons: [`${s.specialists} frontier runs in ${s.state} since it was entered, the most allowed: hand back what was found (loom-pi routing handback), so that the rest can go to a cheaper model`], policy: ctx.preset.name, model: route.model });
 
   // 11. The budgets.
-  const estimate = est(route.model);
-  const unknown: BudgetKey[] = estimate.usd === null ? ["usd"] : [];
-  const ask: Ask = { id: q.id, ts: q.ts, owner, model: route.model, frontier, discovery: !!q.seat || st === "discover" || DISCOVERY.has(route.role), exploration, amounts: { ...(estimate.usd !== null ? { usd: estimate.usd } : {}), ...(q.needs ?? {}), ...(frontier ? { specialists: 1 } : {}), ...(q.escalate ? { escalations: 1 } : {}) }, ...(unknown.length ? { unknown } : {}) };
+  const { ask, estimate } = askOn(route.model, exploration);
   const no = check(d.entries, ask, bp.limits, bp.policy);
+  if (session && !no.length && estimate.usd !== null && ask.amounts.usd! < estimate.usd) why.push(`$${ask.amounts.usd!.toFixed(2)} is what its budget leaves of the $${estimate.usd.toFixed(2)} a session is expected to use: it pauses when that is spent`);
+  if (session && d.entries.some((e) => e.state === "running" && (e.held.usd ?? 0) > 0) && no.some((r) => r.key === "usd" && r.asked > 0 && ["campaign", "project", "day", "frontier-reserve", "discovery-reserve"].includes(r.level))) why.push("other runs hold a part of it: wait for them, or give each lane its own part (budgets.lane.usd), which is then all it sets aside");
   const out: Partial<Decision> = {
     policy: ctx.preset.name,
     coverage: route.coverage,

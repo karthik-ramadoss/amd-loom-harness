@@ -6,9 +6,9 @@
 
 import { Ledger } from "../ledger.ts";
 import { progressMetrics, readState } from "../state.ts";
-import { LEVELS, type Scope, direction, newScope, resting, step, unsearched } from "./adaptive.ts";
+import { type Evidence, LEVELS, type Scope, direction, newScope, resting, step, unsearched } from "./adaptive.ts";
 import { CEILING_QUESTIONS, type ProbeResult, gap, mismatch, near, probe } from "./bounds.ts";
-import type { Entry, Remaining } from "./budget.ts";
+import { type BudgetRow, type Entry, type Remaining, entries, reservation } from "./budget.ts";
 import { bestMeasured, boundsOf, checkpointTexts, levelName, metricText, openOpportunities, readCampaign, referencesOf } from "./campaign.ts";
 import type { Decision } from "./decide.ts";
 import type { PricedModel } from "./economics.ts";
@@ -145,7 +145,7 @@ export function formatGroups(stats: GroupStat[], by: Group, mix?: Record<string,
 }
 
 /** Spend by what it was for, and what came of it. Improvements are counted once, from the champion, not per run. */
-export function formatEconomics(ctx: RoutingContext, stateDir: string, rows: StoreRow[], entries: Entry[], left: Remaining[]): string {
+export function formatEconomics(ctx: RoutingContext, stateDir: string, rows: StoreRow[], budget: Entry[], left: Remaining[]): string {
   const runs = pastRuns(rows);
   const known = runs.filter((r) => typeof r.usd === "number");
   const sum = (xs: typeof runs) => xs.reduce((a, r) => a + (r.usd ?? 0), 0);
@@ -171,7 +171,7 @@ export function formatEconomics(ctx: RoutingContext, stateDir: string, rows: Sto
   const out = [
     "Spend",
     `  billed ${usd(kind("billed"))}, estimated (API-equivalent) ${usd(kind("estimated"))}, not known for ${runs.length - known.length} of ${runs.length} runs`,
-    `  reserved for runs in flight: ${usd(entries.filter((e) => e.state === "running").reduce((a, e) => a + (e.counts.usd ?? 0), 0))}; lapsed without a report: ${usd(entries.filter((e) => e.state === "lapsed").reduce((a, e) => a + (e.counts.usd ?? 0), 0))}`,
+    `  set aside for runs in flight: ${usd(budget.filter((e) => e.state === "running").reduce((a, e) => a + (e.held.usd ?? 0), 0))}; for runs that stopped reporting: ${usd(budget.filter((e) => e.state === "lapsed").reduce((a, e) => a + (e.held.usd ?? 0), 0))}`,
     `  GPU ${(gpu / 60).toFixed(2)} h; tokens ${k(runs.reduce((a, r) => a + (r.tokens?.input ?? 0), 0))} new, ${k(runs.reduce((a, r) => a + (r.tokens?.cacheRead ?? 0), 0))} cached, ${k(runs.reduce((a, r) => a + (r.tokens?.output ?? 0), 0))} out`,
     ...(est.length ? [`  estimates: ${usd(est.reduce((a, r) => a + r.decision.estimate!.usd!, 0))} set aside for ${est.length} runs that cost ${usd(sum(est))}`] : []),
     "What came of it",
@@ -288,7 +288,7 @@ export function simulate(o: { ctx: RoutingContext; prices: (alias: string) => Pr
   let at = 0;
   const past: Decision[] = [];
   const observations: Parameters<typeof decideIn>[1]["observations"] = [];
-  const entries: Entry[] = [];
+  const budget: BudgetRow[] = [];
   const open: Array<{ ts: string; done: () => void }> = [];
   const out: Replayed[] = [];
   const feed = (key: string, lane: string, family: string | undefined, es: StoredEvidence[] | ReturnType<typeof plain>[], created: string) => {
@@ -311,7 +311,7 @@ export function simulate(o: { ctx: RoutingContext; prices: (alias: string) => Pr
       feed(e.scope, lane, fam.join("/") || undefined, [plain(e)], e.created);
     }
     if (cfg && !scopes.has(key)) scopes.set(key, newScope(d.lane, d.ts, d.request.family));
-    const r = decideIn({ ctx: o.ctx, prices: o.prices }, { scope: scopes.get(key), past, observations, entries: entries.map((e) => ({ ...e })) }, d.request);
+    const r = decideIn({ ctx: o.ctx, prices: o.prices }, { scope: scopes.get(key), past, observations, entries: entries(budget, new Date(d.ts)) }, d.request);
     if (r.scope) scopes.set(key, r.scope);
     const now = r.decision;
     past.push(now);
@@ -319,18 +319,16 @@ export function simulate(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     const outcome = same ? outcomes.get(d.id) : undefined;
     out.push({ was: d, now, same, ...(outcome ? { outcome } : {}) });
     if (!r.ask) continue;
-    const e: Entry = { id: d.id, ts: d.ts, owner: r.ask.owner, model: r.ask.model, frontier: !!r.ask.frontier, discovery: !!r.ask.discovery, exploration: !!r.ask.exploration, reserved: r.ask.amounts, counts: r.ask.amounts, days: { [d.ts.slice(0, 10)]: r.ask.amounts }, state: "running", unknown: [] };
-    entries.push(e);
+    const ask = r.ask;
+    budget.push(reservation(ask));
     const end = outcomes.get(d.id);
     if (!end) continue;
     open.push({
       ts: end.ts,
       done: () => {
-        e.state = "settled";
-        if (outcome) e.counts = { ...r.ask!.amounts, ...(typeof outcome.usd === "number" ? { usd: outcome.usd } : {}), ...(outcome.gpuMinutes !== undefined ? { gpuMinutes: outcome.gpuMinutes } : {}), ...(outcome.experiments !== undefined ? { experiments: outcome.experiments } : {}) };
-        e.days = { [end.ts.slice(0, 10)]: e.counts };
-        if (outcome && now.model) observations.push({ model: now.model, role: now.role, usd: outcome.usd, coverage: now.coverage ?? "B", state: now.state, useful: outcome.result === "unknown" ? undefined : outcome.result === "useful" });
-        if (now.action === "run" && cfg) feed(key, d.lane, d.request.family, [{ id: `run:${d.id}`, ts: end.ts, kind: "assignment-ended", by: "harness", model: now.model }], d.ts);
+        budget.push({ type: "settle", id: d.id, ts: end.ts, amounts: { ...ask.amounts, ...(typeof outcome?.usd === "number" ? { usd: outcome.usd } : {}), ...(outcome?.gpuMinutes !== undefined ? { gpuMinutes: outcome.gpuMinutes } : {}), ...(outcome?.experiments !== undefined ? { experiments: outcome.experiments } : {}) } });
+        if (outcome && now.model) observations.push({ model: now.model, role: now.role, usd: outcome.usd, ...(now.slot === "lane" ? { session: true } : {}), coverage: now.coverage ?? "B", state: now.state, useful: outcome.result === "unknown" ? undefined : outcome.result === "useful" });
+        if (now.action === "run" && cfg) feed(key, d.lane, d.request.family, [{ id: `run:${d.id}`, ts: end.ts, kind: "assignment-ended", by: "harness", model: now.model, began: now.state as Evidence["began"] }], d.ts);
       },
     });
   }

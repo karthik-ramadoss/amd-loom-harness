@@ -31,7 +31,7 @@ const git = (dir: string, ...a: string[]): string => {
 };
 
 /** What the candidate changes against where it started: `A file`, `M file`, `D file`; a renamed file counts as both. */
-const changed = (c: Candidate): string[] => git(c.dir, "diff", "--name-status", "--no-renames", `${c.base}..HEAD`).split("\n").filter(Boolean).map((l) => `${l[0]} ${l.split("\t")[1]}`);
+const changed = (io: Io, c: Candidate, commit: string): string[] => git(io.root, "diff", "--name-status", "--no-renames", `${c.base}..${commit}`).split("\n").filter(Boolean).map((l) => `${l[0]} ${l.split("\t")[1]}`);
 
 function runEvaluator(evaluator: string, tree: string): ReturnType<typeof parseCases> {
   const r = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", evaluator, tree, "--json"], { encoding: "utf-8", cwd: path.dirname(evaluator), maxBuffer: 64 << 20 });
@@ -39,25 +39,30 @@ function runEvaluator(evaluator: string, tree: string): ReturnType<typeof parseC
   return parseCases(r.stdout);
 }
 
-/** The trusted tree at the commit a candidate starts from, for as long as it is needed. */
-function atBase<T>(io: Io, commit: string, fn: (tree: string) => T): T {
-  const tree = path.join(io.dir, "base", commit.slice(0, 12));
-  if (!fs.existsSync(tree)) {
-    git(io.root, "worktree", "add", "--detach", tree, commit);
-    linkModules(io.root, tree);
-  }
+/** A tree of its own at a commit, for as long as it is needed: what somebody left in a working folder is not in it. */
+function atCommit<T>(io: Io, commit: string, fn: (tree: string) => T): T {
+  const tree = path.join(io.dir, "eval", commit.slice(0, 12));
+  if (fs.existsSync(tree)) git(io.root, "worktree", "remove", "--force", tree);
+  git(io.root, "worktree", "add", "--detach", tree, commit);
   try {
+    copyModules(io.root, tree);
     return fn(tree);
   } finally {
     git(io.root, "worktree", "remove", "--force", tree);
   }
 }
 
-/** A worktree has no packages of its own. */
-function linkModules(root: string, tree: string): void {
+/** A worktree has no packages. It gets its own copy: what runs there does not write into those of the running harness. */
+function copyModules(root: string, tree: string): void {
   const from = path.join(root, "node_modules"), to = path.join(tree, "node_modules");
-  if (fs.existsSync(from) && !fs.existsSync(to)) fs.symlinkSync(fs.realpathSync(from), to);
+  if (fs.existsSync(from) && !fs.existsSync(to)) fs.cpSync(fs.realpathSync(from), to, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });
 }
+
+/** The commit a candidate's branch is at: what a merge would take in, whatever its folder shows. */
+const headOf = (io: Io, c: Candidate): string | undefined => {
+  const r = spawnSync("git", ["-C", io.root, "rev-parse", "--verify", "-q", `refs/heads/${c.branch}^{commit}`], { encoding: "utf-8" });
+  return r.status === 0 ? r.stdout.trim() : undefined;
+};
 
 export function improve(o: Opts, io: Io): void {
   const [sub = "status", id, ...rest] = o._;
@@ -72,10 +77,17 @@ export function improve(o: Opts, io: Io): void {
   const needs = (mode: "propose" | "develop", what: string) => {
     if (!allows(io.policy, mode)) throw new Error(`${what} needs mode ${mode}; it is ${io.policy.mode} (~/.config/loom-harness/improve.json, a person's to change)`);
   };
+  const fileOf = (f: string) => path.resolve(f.replace(/^~(?=\/)/, io.env.HOME ?? "~"));
+  /** What keeps a candidate from being accepted: the branch as it is now, by the evaluator a person configured. */
+  const open = (e: Entry): string[] => {
+    const own = io.policy.evaluator && fileOf(io.policy.evaluator), ev = e.evaluation;
+    const judged = !ev || (own && ev.evaluator === own && fs.existsSync(own) && ev.evaluatorSha === shaOf(own));
+    return [...missing(e, e.candidate && headOf(io, e.candidate)), ...(judged ? [] : [`it was judged by ${ev!.evaluator}, not by the evaluator in improve.json as it is now`])];
+  };
   const evaluatorOf = (trees: string[]): string => {
     const f = one(o, "--evaluator") ?? io.policy.evaluator;
     if (!f) throw new Error("no evaluator: give --evaluator FILE, or `evaluator` in improve.json");
-    const full = path.resolve(f.replace(/^~(?=\/)/, io.env.HOME ?? "~")), bad = evaluatorError(full, trees);
+    const full = fileOf(f), bad = evaluatorError(full, trees);
     if (bad) throw new Error(bad);
     return full;
   };
@@ -91,7 +103,7 @@ export function improve(o: Opts, io: Io): void {
   if (sub === "add") {
     if (io.policy.mode === "off") throw new Error("improvements are switched off (improve.json)");
     const f = one(o, "--file");
-    const list: Array<NewEntry & { examples?: Example[] }> = f ? JSON.parse(fs.readFileSync(f, "utf-8")) : [{ kind: id as ImproveKind, title: rest.join(" "), text: one(o, "--text") ?? "", area: one(o, "--area") as Area | undefined, cause: one(o, "--cause"), proposal: one(o, "--proposal"), validate: one(o, "--validate"), benefit: one(o, "--benefit") as Amount | undefined, effort: one(o, "--effort") as Amount | undefined, ...(one(o, "--project") ? { examples: [{ project: one(o, "--project")!, session: one(o, "--session") ?? ts, ...(one(o, "--ref") ? { ref: one(o, "--ref") } : {}) }] } : {}) }];
+    const list: Array<NewEntry & { examples?: Example[] }> = f ? [JSON.parse(fs.readFileSync(f, "utf-8"))].flat() : [{ kind: id as ImproveKind, title: rest.join(" "), text: one(o, "--text") ?? "", area: one(o, "--area") as Area | undefined, cause: one(o, "--cause"), proposal: one(o, "--proposal"), validate: one(o, "--validate"), benefit: one(o, "--benefit") as Amount | undefined, effort: one(o, "--effort") as Amount | undefined, ...(one(o, "--project") ? { examples: [{ project: one(o, "--project")!, session: one(o, "--session") ?? ts, ...(one(o, "--ref") ? { ref: one(o, "--ref") } : {}) }] } : {}) }];
     for (const { examples = [], ...e } of list) {
       const r = submit(io.dir, Object.fromEntries(Object.entries(e).filter(([, v]) => v !== undefined)) as unknown as NewEntry, examples, by, io.now());
       io.print(`${r.id}: ${r.known ? "was on the list" : "new"}, ${r.examples} independent example${r.examples === 1 ? "" : "s"}`);
@@ -107,12 +119,13 @@ export function improve(o: Opts, io: Io): void {
     if (busy) throw new Error(`${busy.id} is in work (${busy.status}): one at a time; rule on it or reject it first`);
     if (["accepted", "superseded", "rejected"].includes(e.status)) throw new Error(`${e.id} is ${e.status}: reopen it first`);
     const base = git(io.root, "rev-parse", "--verify", `${one(o, "--base") ?? "HEAD"}^{commit}`);
+    if (spawnSync("git", ["-C", io.root, "merge-base", "--is-ancestor", base, "HEAD"]).status !== 0) throw new Error(`${base.slice(0, 9)} is not in the trusted branch: what it changed would come in with the candidate, and nobody would have looked at it`);
     const dir = path.join(io.dir, "candidates", e.id);
     let branch = `improve/${e.id}`;
     for (let n = 2; spawnSync("git", ["-C", io.root, "rev-parse", "--verify", "-q", `refs/heads/${branch}`]).status === 0; n++) branch = `improve/${e.id}-${n}`;
     if (fs.existsSync(dir)) throw new Error(`${dir} is there from before: look at it, then git worktree remove it`);
     git(io.root, "worktree", "add", "-b", branch, dir, base);
-    linkModules(io.root, dir);
+    copyModules(io.root, dir);
     const c: Candidate = { type: "candidate", id: e.id, ts, by, branch, dir, base };
     append(io.dir, c);
     const note = path.join(io.dir, "briefs", `${e.id}.md`);
@@ -129,22 +142,24 @@ export function improve(o: Opts, io: Io): void {
   if (sub === "evaluate") {
     const e = find(), c = e.candidate;
     if (!c) throw new Error(`${e.id}: nothing was built (loom-pi improve develop ${e.id})`);
-    if (git(c.dir, "status", "--porcelain", "--untracked-files=normal").split("\n").some((l) => l && !/node_modules$/.test(l))) throw new Error(`${c.dir} has changes that are not committed: what is evaluated is a commit`);
-    const commit = git(c.dir, "rev-parse", "HEAD");
+    if (fs.existsSync(c.dir) && git(c.dir, "status", "--porcelain", "--untracked-files=normal").split("\n").some((l) => l && !/node_modules\/?$/.test(l))) throw new Error(`${c.dir} has changes that are not committed: what is evaluated is a commit`);
+    const commit = headOf(io, c);
+    if (!commit) throw new Error(`the branch ${c.branch} is gone`);
     if (commit === c.base) throw new Error(`${c.branch} holds no commit yet`);
-    const f = evaluatorOf([c.dir, io.root]), sha = shaOf(f);
-    const r = compareCases(atBase(io, c.base, (tree) => runEvaluator(f, tree)), runEvaluator(f, c.dir));
-    const t = io.policy.tests ? spawnSync("bash", ["-c", io.policy.tests], { cwd: c.dir, encoding: "utf-8", maxBuffer: 256 << 20 }) : undefined;
-    append(io.dir, { type: "evaluation", id: e.id, ts, by, commit, base: c.base, evaluator: f, evaluatorSha: sha, ...r, ...(t ? { testsOk: t.status === 0 } : {}), files: changed(c) });
+    const f = evaluatorOf([...(fs.existsSync(c.dir) ? [c.dir] : []), io.root]), sha = shaOf(f);
+    const was = atCommit(io, c.base, (tree) => runEvaluator(f, tree));
+    const [is, t] = atCommit(io, commit, (tree) => [runEvaluator(f, tree), io.policy.tests ? spawnSync("bash", ["-c", io.policy.tests], { cwd: tree, encoding: "utf-8", maxBuffer: 256 << 20 }) : undefined] as const);
+    append(io.dir, { type: "evaluation", id: e.id, ts, by, commit, base: c.base, evaluator: f, evaluatorSha: sha, ...compareCases(was, is), ...(t ? { testsOk: t.status === 0 } : {}), files: changed(io, c, commit) });
     if (t && t.status !== 0) io.print(`${t.stdout}${t.stderr}`.trimEnd().split("\n").slice(-15).join("\n"));
-    const after = find(), open = missing(after, commit);
-    return io.print(`${formatEntry(after)}\n${open.length ? `before it can be accepted: ${open.join("; ")}` : "a person may accept it"}\nThis says that the behaviour changed, not that any program gets faster.`);
+    const after = find(), left = open(after);
+    return io.print(`${formatEntry(after)}\n${left.length ? `before it can be accepted: ${left.join("; ")}` : "a person may accept it"}\nThis says that the behaviour changed, not that any program gets faster.`);
   }
   if (sub === "review") {
     const e = find(), verdict = rest[0], ref = one(o, "--ref");
     if (!e.evaluation) throw new Error(`${e.id} was not evaluated: there is nothing to review yet`);
     if (verdict !== "admit" && verdict !== "object") throw new Error("a review admits or objects");
     if (!one(o, "--by") || !ref || !fs.existsSync(ref)) throw new Error("say who reviewed it (--by) and where the review is (--ref FILE)");
+    if (io.env.LOOM_IMPROVE) throw new Error(`this session builds ${io.env.LOOM_IMPROVE}: it reviews nothing`);
     if (by === e.candidate!.by) throw new Error(`${by} built it: somebody else reviews it`);
     append(io.dir, { type: "review", id: e.id, ts, by, commit: e.evaluation.commit, verdict, ref: path.resolve(ref) });
     return io.print(`${e.id}: ${by} ${verdict === "admit" ? "admits" : "objects to"} ${e.evaluation.commit.slice(0, 9)}`);
@@ -154,12 +169,12 @@ export function improve(o: Opts, io: Io): void {
     if (!why) throw new Error("say why");
     if (sub === "accept") {
       if (!io.person) throw new Error("a person accepts a change of the harness, at a terminal of their own: no agent does, whatever it was told");
-      const open = missing(e, e.candidate && fs.existsSync(e.candidate.dir) ? git(e.candidate.dir, "rev-parse", "HEAD") : undefined);
-      if (open.length) throw new Error(`${e.id} cannot be accepted: ${open.join("; ")}`);
+      const left = open(e);
+      if (left.length) throw new Error(`${e.id} cannot be accepted: ${left.join("; ")}`);
     }
     append(io.dir, { type: "ruling", id: e.id, ts, by: io.person ? "user" : "agent", ruling: sub === "accept" ? "accepted" : sub === "reject" ? "rejected" : "reopened", why, ...(e.evaluation ? { commit: e.evaluation.commit } : {}) });
     const cls = e.evaluation && classOf(e.evaluation.files);
-    return io.print(sub === "accept" ? `${e.id} accepted (${cls!.risk}${cls!.about.length ? `: ${cls!.about.join("; ")}` : ""}). Nothing was merged. To take it in: git merge ${e.candidate!.branch}; running lanes change over with loom-pi reload, and back by reverting that merge.` : `${e.id} ${sub === "reject" ? "rejected; it stays on record with its evidence" : "is open again"}`);
+    return io.print(sub === "accept" ? `${e.id} accepted (${cls!.risk}${cls!.about.length ? `: ${cls!.about.join("; ")}` : ""}). Nothing was merged. To take it in: git merge ${e.evaluation!.commit.slice(0, 12)} (${e.candidate!.branch}); running lanes change over with loom-pi reload, and back by reverting that merge.` : `${e.id} ${sub === "reject" ? "rejected; it stays on record with its evidence" : "is open again"}`);
   }
   throw new Error(USAGE);
 }

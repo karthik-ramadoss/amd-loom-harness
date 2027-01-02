@@ -101,7 +101,8 @@ export interface Entry extends Opportunity {
   candidate?: Candidate;
   /** Of the candidate as it was last evaluated. */
   evaluation?: Evaluation;
-  review?: Review;
+  /** Of this candidate, in order; each says which commit. */
+  reviews: Review[];
   ruling?: Ruling;
   status: "open" | "building" | "evaluated" | "reviewed" | "accepted" | "rejected" | "superseded";
   score: number;
@@ -179,7 +180,7 @@ export function entries(rows: ImproveRow[]): Entry[] {
   for (const r of rows) {
     if (r.type === "opportunity") {
       const before = by.get(r.id);
-      by.set(r.id, { ...(before ?? { examples: [], status: "open" as const }), ...r, score: 0, why: "" });
+      by.set(r.id, { ...(before ?? { examples: [], reviews: [], status: "open" as const }), ...r, score: 0, why: "" });
       continue;
     }
     const e = by.get(r.id);
@@ -187,10 +188,10 @@ export function entries(rows: ImproveRow[]): Entry[] {
     if (r.type === "example") {
       const { type: _t, id: _i, ts: _s, by: _b, ...x } = r;
       e.examples.push(x);
-    } else if (r.type === "candidate") Object.assign(e, { candidate: r, evaluation: undefined, review: undefined, ruling: undefined, status: "building" });
-    else if (r.type === "evaluation") Object.assign(e, { evaluation: r, status: e.review?.commit === r.commit ? "reviewed" : "evaluated" });
-    else if (r.type === "review") Object.assign(e, { review: r, ...(e.evaluation?.commit === r.commit ? { status: "reviewed" } : {}) });
-    else if (r.ruling === "reopened") Object.assign(e, { ruling: undefined, candidate: undefined, evaluation: undefined, review: undefined, status: "open" });
+    } else if (r.type === "candidate") Object.assign(e, { candidate: r, evaluation: undefined, reviews: [], ruling: undefined, status: "building" });
+    else if (r.type === "evaluation") Object.assign(e, { evaluation: r, status: e.reviews.some((x) => x.commit === r.commit) ? "reviewed" : "evaluated" });
+    else if (r.type === "review") Object.assign(e, { reviews: [...e.reviews, r], ...(e.evaluation?.commit === r.commit ? { status: "reviewed" } : {}) });
+    else if (r.ruling === "reopened") Object.assign(e, { ruling: undefined, candidate: undefined, evaluation: undefined, reviews: [], status: "open" });
     else Object.assign(e, { ruling: r, status: r.ruling });
   }
   const closed = (e: Entry) => Number(["accepted", "rejected", "superseded"].includes(e.status));
@@ -244,12 +245,12 @@ export function submit(dir: string, o: NewEntry, examples: Example[], by: string
 
 /** What a person has to agree to, whatever the rest of a change is: files that hold trust, limits, rights or this gate. */
 const AUTHORITY: Record<string, string[]> = {
-  "what counts as verified": ["lib/routing/{review,verification,proof,bounds}.ts", "lib/discover/verify.ts", "proofs/**"],
+  "what counts as verified": ["lib/routing/{review,selective,verification,proof,bounds}.ts", "lib/discover/verify.ts", "proofs/**"],
   "what counts as correct or faster": ["lib/{measure,stats,guards,gate,numericgate,determinism,trial,submitverdict,mainpromote,approval,championcheck,calibrate}.ts"],
   "what an agent may do": ["lib/{guard,protect,orchguard,laneisolation,toolfilter}.ts", "extensions/{loom-guard,tool-filter}.ts", "lib/host/**"],
-  "what may be spent": ["lib/routing/{budget,economics}.ts", "config/presets/**", "config/models.json", "config/claude-prices.json"],
+  "what may be spent": ["lib/routing/{budget,economics,decide,run}.ts", "config/presets/**", "config/models.json", "config/claude-prices.json"],
   "releases": ["lib/release*.ts", "lib/devrelease.ts", "lib/autorelease.ts", ".github/**"],
-  "how improvements are judged": ["lib/improve.ts", "extensions/improve.ts"],
+  "how improvements are judged": ["lib/{improve,improvecli}.ts", "extensions/improve.ts", "scripts/launch.mjs"],
 };
 const LOW = ["docs/**", "*.md", "skills/**", "templates/**"];
 const expand = (g: string): string[] => {
@@ -314,11 +315,14 @@ export function missing(e: Entry, head: string | undefined): string[] {
   if (!e.candidate) return ["nothing was built"];
   if (!ev) return ["it was not evaluated"];
   const out: string[] = [];
-  if (head && head !== ev.commit) out.push(`it changed since it was evaluated (${ev.commit.slice(0, 9)}, now ${head.slice(0, 9)})`);
+  if (!head) out.push("its branch is gone");
+  else if (head !== ev.commit) out.push(`it changed since it was evaluated (${ev.commit.slice(0, 9)}, now ${head.slice(0, 9)})`);
   if (ev.testsOk !== true) out.push(ev.testsOk === false ? "its tests fail" : "its tests were not run");
   if (ev.lost.length) out.push(`it loses ${ev.lost.join(", ")}`);
-  if (!e.review || e.review.commit !== ev.commit) out.push("nobody else reviewed it");
-  else if (e.review.verdict === "object") out.push(`${e.review.by} objects (${e.review.ref})`);
+  // An objection stands until the one who made it admits this commit; another's word does not lift it.
+  const last = new Map(e.reviews.filter((r) => r.commit === ev.commit).map((r) => [r.by, r]));
+  if (!last.size) out.push("nobody else reviewed it");
+  for (const r of last.values()) if (r.verdict === "object") out.push(`${r.by} objects (${r.ref})`);
   return out;
 }
 
@@ -360,15 +364,15 @@ export function formatEntry(e: Entry): string {
     ...(e.validate ? [`  to validate: ${e.validate}`] : []),
     ...(e.related?.length ? [`  related: ${e.related.join(", ")}`] : []),
     ...(e.candidate ? [`  built in ${e.candidate.dir} (${e.candidate.branch}, from ${e.candidate.base.slice(0, 9)})`] : []),
-    ...(ev ? [`  evaluated ${day(ev.ts)} at ${ev.commit.slice(0, 9)}: gains ${ev.gained.join(", ") || "nothing"}; loses ${ev.lost.join(", ") || "nothing"}; ${ev.same} the same; tests ${ev.testsOk === undefined ? "not run" : ev.testsOk ? "pass" : "fail"}`, `  touches ${ev.files.length} files, ${cls!.risk}${cls!.about.length ? ` (${cls!.about.join("; ")})` : ""}`] : []),
-    ...(e.review ? [`  reviewed by ${e.review.by}: ${e.review.verdict} (${e.review.ref})`] : []),
+    ...(ev ? [`  evaluated ${day(ev.ts)} at ${ev.commit.slice(0, 9)}: gains ${ev.gained.join(", ") || "nothing"}; loses ${ev.lost.join(", ") || "nothing"}; ${ev.same} the same; tests ${ev.testsOk === undefined ? "not run" : ev.testsOk ? "pass" : "fail"}; by ${ev.evaluator}`, `  touches ${ev.files.length} files, ${cls!.risk}${cls!.about.length ? ` (${cls!.about.join("; ")})` : ""}`] : []),
+    ...e.reviews.map((r) => `  reviewed at ${r.commit.slice(0, 9)} by ${r.by}: ${r.verdict} (${r.ref})`),
     ...(e.ruling ? [`  ${e.ruling.ruling} ${day(e.ruling.ts)} by ${e.ruling.by}: ${e.ruling.why}`] : []),
   ].join("\n");
 }
 
 export function formatStatus(all: Entry[], p: Policy): string {
   const n = (...s: Entry["status"][]) => all.filter((e) => s.includes(e.status));
-  const waiting = n("evaluated", "reviewed").filter((e) => e.status === "reviewed" && !missing(e, undefined).length);
+  const waiting = n("evaluated", "reviewed").filter((e) => e.status === "reviewed" && !missing(e, e.evaluation?.commit).length);
   const line = (e: Entry) => `  ${e.score.toFixed(2).padStart(6)}  ${e.id}  ${e.title.slice(0, 90)}`;
   return [
     `improve: mode ${p.mode}; ${n("open").length} open, ${n("building", "evaluated", "reviewed").length} in work, ${n("accepted").length} accepted, ${n("rejected").length} rejected`,

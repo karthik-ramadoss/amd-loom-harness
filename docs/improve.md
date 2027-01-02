@@ -32,7 +32,7 @@ There is no mode in which a change is released by itself.
 
 ## A candidate
 
-    loom-pi improve develop ID          a worktree and branch of its own from the trusted commit, and a brief
+    loom-pi improve develop ID          a worktree and branch of its own from a commit of the trusted branch, and a brief
     loom-pi improve evaluate ID         the trusted commit and the candidate by the same evaluator, and the tests
     loom-pi improve review ID admit|object --by WHO --ref FILE
     loom-pi improve accept|reject|reopen ID WHY
@@ -41,9 +41,11 @@ There is no mode in which a change is released by itself.
 - **One at a time.** A session that builds one has `LOOM_IMPROVE=ID` in its environment and cannot start another.
 - **The brief** shows the examples. Those marked `heldOut` are counted in it and not shown.
 - **The evaluator** is a script outside both trees: `node EVALUATOR CHECKOUT --json` prints `[{"id": …, "pass": true}]`. One that
-  the candidate could change is refused. Its hash is recorded. What is evaluated is a commit, and a later one asks again.
+  the candidate could change is refused. What is evaluated is the commit its branch is at, in a fresh folder with its own copy of
+  the packages; a later commit asks again. Only the evaluator in `improve.json`, as it is now, counts for accepting.
 - **The result** names what was gained and what was lost. It says that behaviour changed, not that a program got faster.
-- **The review** is by somebody other than the author.
+- **The review** is by somebody other than the author, and not from the session that builds. An objection stands until the one who
+  made it admits the commit. Who reviewed is what the recorder says: the person who accepts sees each review and its file.
 - **Accepting** takes a person at a terminal: passing tests, nothing lost, a review that admits this very commit. It merges
   nothing; it prints the merge.
 

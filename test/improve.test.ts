@@ -47,7 +47,7 @@ test("the order comes from benefit, independent examples, reach and records over
 test("what a change needs follows from the files it touches: trust, limits, rights, this gate and old tests are a person's", () => {
   assert.deepEqual(classOf(["A docs/x.md", "A test/new.test.ts"]), { risk: "low", about: [] });
   assert.deepEqual(classOf(["M lib/work.ts", "A test/new.test.ts"]), { risk: "normal", about: [] });
-  for (const [f, what] of [["M lib/routing/review.ts", /verified/], ["M lib/measure.ts", /correct or faster/], ["M lib/guard.ts", /may do/], ["M config/presets/adaptive.json", /spent/], ["M .github/workflows/tests.yml", /releases/], ["M lib/improve.ts", /judged/], ["M test/work.test.ts", /before/], ["D test/work.test.ts", /before/]] as const) {
+  for (const [f, what] of [["M lib/routing/review.ts", /verified/], ["M lib/measure.ts", /correct or faster/], ["M lib/guard.ts", /may do/], ["M config/presets/adaptive.json", /spent/], ["M .github/workflows/tests.yml", /releases/], ["M lib/improve.ts", /judged/], ["M lib/improvecli.ts", /judged/], ["M scripts/launch.mjs", /judged/], ["M lib/routing/selective.ts", /verified/], ["M lib/routing/decide.ts", /spent/], ["M test/work.test.ts", /before/], ["D test/work.test.ts", /before/]] as const) {
     const c = classOf(["A docs/x.md", f]);
     assert.equal(c.risk, "authority", f);
     assert.match(c.about.join(), what);
@@ -112,7 +112,7 @@ test("from a report to an accepted change: built apart, evaluated as a commit, r
   r.run(["review", id, "admit", "--by", "model-b", "--ref", r.evaluator]);
   assert.match(r.run(["status"]), /needs your decision:\n.*answers-are-not-fixed/);
   assert.throws(() => r.run(["accept", id, "good"]), /a person accepts/);
-  assert.match(r.run(["accept", id, "good"], { person: true }), /Nothing was merged\. To take it in: git merge improve\/answers-are-not-fixed/);
+  assert.match(r.run(["accept", id, "good"], { person: true }), /Nothing was merged\. To take it in: git merge [0-9a-f]{12} \(improve\/answers-are-not-fixed\)/);
   assert.equal(r.one(id).status, "accepted");
   assert.equal(JSON.parse(fs.readFileSync(path.join(r.root, "answer.json"), "utf-8")).fixed, false);
   assert.match(r.run(["history", id]), /opportunity.*\n.*candidate.*\n.*evaluation.*\n.*review.*\n.*ruling/);
@@ -135,6 +135,84 @@ test("a change that loses a case, fails its tests, was objected to or moved on s
   r.run(["reject", id, "loses old"]);
   assert.equal(r.one(id).status, "rejected");
   assert.match(r.run(["opportunities", id]), /evaluated 2027-01-01.*loses old/s);
+});
+
+/** A candidate that fixes the case, evaluated. */
+function fixed(policy: Partial<Policy> = {}) {
+  const r = repo(policy), id = "answers-are-not-fixed";
+  r.run(["add", "wrong", "answers are not fixed", "--text", "t"]);
+  r.run(["develop", id, "--by", "model-a"]);
+  const c = r.one(id).candidate!;
+  r.put(c.dir, "answer.json", JSON.stringify({ old: true, fixed: true }));
+  r.git(c.dir, "commit", "-qam", "fix");
+  r.run(["evaluate", id]);
+  const accept = (x: Partial<Io> = {}) => r.run(["accept", id, "good"], { person: true, ...x });
+  const review = (verdict: string, by: string, x: Partial<Io> = {}) => r.run(["review", id, verdict, "--by", by, "--ref", r.evaluator], x);
+  return { ...r, id, c, accept, review };
+}
+
+test("what is accepted is the commit the branch is at, whatever its folder shows", () => {
+  const r = fixed();
+  r.review("admit", "model-b");
+  const reviewed = r.git(r.c.dir, "rev-parse", "HEAD");
+  r.git(r.c.dir, "commit", "-qm", "later", "--allow-empty");
+  r.git(r.c.dir, "checkout", "-q", "--detach", reviewed);
+  assert.throws(() => r.accept(), /changed since it was evaluated/);
+  r.git(r.root, "worktree", "remove", "--force", r.c.dir);
+  assert.throws(() => r.accept(), /changed since it was evaluated/, "also without its folder");
+  r.git(r.root, "branch", "-D", r.c.branch);
+  assert.throws(() => r.accept(), /its branch is gone/);
+});
+
+test("a file that is in no commit does not help a candidate, and what runs there writes into packages of its own", () => {
+  const r = repo({ tests: "test -f tmp/helper && touch node_modules/written" });
+  r.put(r.root, "node_modules/x/index.js", "1");
+  r.put(r.root, ".gitignore", "tmp\nnode_modules\n");
+  r.git(r.root, "add", ".gitignore");
+  r.git(r.root, "commit", "-qm", "ignore");
+  r.run(["add", "wrong", "answers are not fixed", "--text", "t"]);
+  r.run(["develop", "answers-are-not-fixed"]);
+  const c = r.one("answers-are-not-fixed").candidate!;
+  r.put(c.dir, "tmp/helper", "");
+  r.put(c.dir, "node_modules/x/index.js", "2");
+  r.git(c.dir, "commit", "-qm", "x", "--allow-empty");
+  assert.match(r.run(["evaluate", "answers-are-not-fixed"]), /its tests fail/);
+  assert.equal(fs.readFileSync(path.join(r.root, "node_modules/x/index.js"), "utf-8"), "1");
+  assert.deepEqual(fs.readdirSync(path.join(r.root, "node_modules")), ["x"]);
+});
+
+test("a candidate starts from the trusted branch: what another branch changed does not come in with it", () => {
+  const r = repo();
+  r.git(r.root, "checkout", "-qb", "side");
+  r.put(r.root, "lib/guard.ts", "weaker");
+  r.git(r.root, "add", "-A");
+  r.git(r.root, "commit", "-qm", "side");
+  const side = r.git(r.root, "rev-parse", "HEAD");
+  r.git(r.root, "checkout", "-q", "main");
+  r.run(["add", "missing", "a thing that is missing", "--text", "t"]);
+  assert.throws(() => r.run(["develop", "a-thing-that-is-missing", "--base", side]), /not in the trusted branch/);
+});
+
+test("only the evaluator a person configured counts, as it is now", () => {
+  const r = fixed();
+  r.review("admit", "model-b");
+  const own = path.join(tmp("eval-"), "own.mjs");
+  fs.writeFileSync(own, 'console.log(JSON.stringify([{ id: "all", pass: !process.argv[2].includes("base") }]))');
+  assert.match(r.run(["evaluate", r.id, "--evaluator", own]), /judged by .*own\.mjs, not by the evaluator in improve\.json/);
+  assert.throws(() => r.accept(), /judged by .*own\.mjs/);
+  r.run(["evaluate", r.id]);
+  fs.appendFileSync(r.evaluator, "\n// another");
+  assert.throws(() => r.accept(), /as it is now/);
+});
+
+test("whoever builds it does not review it, and another's word does not lift an objection", () => {
+  const r = fixed();
+  assert.throws(() => r.review("admit", "model-b", { env: { LOOM_IMPROVE: r.id } }), /this session builds .*: it reviews nothing/);
+  r.review("object", "model-b");
+  r.review("admit", "model-c");
+  assert.throws(() => r.accept(), /model-b objects/);
+  r.review("admit", "model-b");
+  assert.match(r.accept(), /accepted/);
 });
 
 test("one at a time, only in mode develop, and an improvement starts no other", () => {

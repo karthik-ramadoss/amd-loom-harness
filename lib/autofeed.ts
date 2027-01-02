@@ -16,7 +16,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { LoomConfig } from "./config.ts";
 import { Ledger, type LedgerEntry } from "./ledger.ts";
-import { memberDiff, parked, stackEnv } from "./stack.ts";
+import { memberDiff, parked, stackEnv } from "./stackread.ts";
 import { readState } from "./state.ts";
 import { readCalibration } from "./calibrate.ts";
 

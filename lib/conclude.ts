@@ -14,6 +14,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { LoomConfig } from "./config.ts";
+import { sdkVersion } from "./conditions.ts";
 import type { Git } from "./git.ts";
 import { type Ledger, UNMEASURED } from "./ledger.ts";
 import { evaluateForecast, extractActualForForecast, forecastFromEntry } from "./forecast.ts";
@@ -142,6 +143,8 @@ export async function conclude(d: ConcludeDeps, item: QueueItem, o: SubmitOutcom
             ? `failed: ${o.cls}: ${o.why}`
             : `${UNMEASURED}: ${o.why}`;
   const [box, device] = o.measuredOn.split(":");
+  // Known for this machine only: a box builds and runs with its own.
+  const sdk = box === "local" ? sdkVersion(cfg.venv) : undefined;
   const threadId = input.threadId;
   const threadBy = input.threadBy;
   const verdictPath = path.join(o.resultDir, "verdict.json");
@@ -153,7 +156,7 @@ export async function conclude(d: ConcludeDeps, item: QueueItem, o: SubmitOutcom
     ...(o.commit ? { commit: o.commit } : {}),
     env: o.env ?? frozen.env,
     ...(frozen.envDiff ? { envDiff: frozen.envDiff } : {}),
-    conditions: { hash: frozen.hash, box, ...(device ? { device } : {}), recipe: o.recipe, measuredOn: o.measuredOn, ...(o.uncalibrated ? { uncalibrated: true } : {}) },
+    conditions: { hash: frozen.hash, box, ...(device ? { device } : {}), recipe: o.recipe, measuredOn: o.measuredOn, ...(sdk ? { sdk } : {}), ...(o.uncalibrated ? { uncalibrated: true } : {}) },
     ...(Object.keys(metrics).length ? { metrics } : {}),
     stages: o.steps,
     verdict,

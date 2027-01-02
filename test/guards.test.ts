@@ -49,6 +49,25 @@ test("a guard re-measures a transient slow round instead of letting it widen the
   assert.equal(calls, 10, "4 pairs, then the outlier round once more");
 });
 
+test("a guard's ledger row keeps what both arms measured; a blind guard's keeps the verdict only", async () => {
+  const { guardRow, runGuards } = await import("../lib/guards.ts");
+  const probe = { procs: async () => [], busy: () => [0], tempC: () => 45, exists: () => false, memAvailableBytes: () => 64 * 2 ** 30 };
+  const row = async (blind: boolean) => {
+    const cfg = resolveConfig({ measure: { guards: [{ name: "long32k", command: "x", marginPct: 2, pairs: 2, metrics: ["dec32k_tps", "ttft_ms"], ...(blind ? { blind: true } : {}) }] } }, { cwd: "/" });
+    const runCommand = async (_c: string, pkg: string) => ({ ok: true as const, metrics: pkg === "trial" ? { dec32k_tps: 51, ttft_ms: 990 } : { dec32k_tps: 50, ttft_ms: 1000 } });
+    const [g] = await runGuards({ cfg, probe, sleep: async () => {}, runPerf: async () => ({ ok: false, detail: "unused" }), runCommand }, cfg, "champ", "trial");
+    return guardRow({ ...g, seconds: 12.4 });
+  };
+  const open = await row(false);
+  assert.deepEqual([open.name, open.verdict, open.pairs, open.seconds], ["long32k", "ok", 2, 12]);
+  const { dec32k_tps: dec, ttft_ms: ttft } = open.metrics!;
+  assert.deepEqual([dec.champ, dec.trial, dec.gainPct], [50, 51, 2]);
+  assert.deepEqual([ttft.champ, ttft.trial], [1000, 990]);
+  assert.ok(ttft.gainPct! > 0, "less time is a gain");
+  const blind = await row(true);
+  assert.deepEqual(blind, { name: "long32k", verdict: "ok", pairs: 2, seconds: 12 });
+});
+
 test("a guard's first look is sized from the calibrated floors, so it can resolve its margin (capped)", async () => {
   const { guardPairs } = await import("../lib/guards.ts");
   const gr = { name: "d0", command: "x", marginPct: 2, pairs: 2, metrics: ["dec_tps"] };

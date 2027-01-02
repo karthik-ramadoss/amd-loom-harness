@@ -30,6 +30,12 @@ export interface InboxMessage {
 
 const dir = (stateDir: string) => path.join(stateDir, "inbox");
 
+/** A person at a terminal: an agent's shell has the launcher's variable or its client's own, and no terminal. */
+export const atTerminal = (env: NodeJS.ProcessEnv = process.env, tty = !!process.stdin.isTTY && !!process.stdout.isTTY): boolean => tty && !env.LOOM_DISTRO_ROOT && !env.CLAUDECODE;
+
+/** Who sends with `loom-pi tell`: the user only from a terminal, else the role the shell was given. */
+export const senderOf = (person: boolean, env: NodeJS.ProcessEnv = process.env): string => (person ? "user" : env.LOOM_MAIL_ROLE || "an overseer or a script");
+
 export function post(stateDir: string, text: string, opts: { when?: When; from?: string } = {}, now: () => Date = () => new Date()): InboxMessage {
   if (!text.trim()) throw new Error("empty message");
   const t = now();
@@ -93,10 +99,10 @@ export function formatMessage(m: InboxMessage): string {
 
 const rulesFile = (stateDir: string) => path.join(stateDir, "rules.jsonl");
 
-export function addRule(stateDir: string, text: string, now: () => Date = () => new Date()): void {
+export function addRule(stateDir: string, text: string, now: () => Date = () => new Date(), by?: string): void {
   if (!text.trim()) throw new Error("empty rule");
   fs.mkdirSync(stateDir, { recursive: true });
-  fs.appendFileSync(rulesFile(stateDir), JSON.stringify({ ts: now().toISOString(), text: text.trim() }) + "\n");
+  fs.appendFileSync(rulesFile(stateDir), JSON.stringify({ ts: now().toISOString(), text: text.trim(), ...(by ? { by } : {}) }) + "\n");
 }
 
 /** The standing rules, oldest first; with `upTo`, only those added by then (the ones folded into the prompt). */

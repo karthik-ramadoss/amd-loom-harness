@@ -108,6 +108,7 @@ test("keep: staged, built (champion once), benched to a decision, gated, kept as
   assert.match(r.summary, /m_tps: 10\d\.\d\d -> 10\d\.\d\d \(\+2\.\d\d% \[\+\d\.\d\d%, \+\d\.\d\d%\], better, n=3\)/);
   assert.match(r.summary, /gates: exact pass \(48\/48\)/);
   assert.deepEqual(box.calls.map((c) => `${c.step}${c.champion ? "*" : ""}`), ["build*", "build", "bench", "gate"], "the champion's build first, one look decided, then the gate");
+  assert.equal(w.ledger.query({ kind: "variant" })[0].conditions!.sdk, undefined, "a box has its own SDK, which nobody asked");
   const champ = readState(w.cfg.stateDir).champion!;
   assert.deepEqual([champ.label, champ.measuredOn], ["t1", "box-a"]);
   assert.equal(sh(w.ws, "git log -1 --format=%s"), champ.commit && sh(w.ws, `git log -1 --format=%s ${champ.commit}`));
@@ -258,7 +259,9 @@ test("a local-only workspace: no boxes, the default local transport, a real benc
   await loadTransports();
   // The bench reads each arm's tree (exported by the default stage) and prints one LOOM_PAIR per pair.
   const bench = `bash {workspace}/bench.sh {championDir} {candDir} {pairs} {offset}`;
-  const w = workspace({ bench: { cmd: bench, looks: [3, 5], primary: ["speed"] }, gates: [{ name: "same", cmd: "bash {workspace}/gate.sh {candDir}" }], keep: { noiseFloorPct: 0.5 } });
+  const venv = tmp("sub-venv-");
+  fs.mkdirSync(path.join(venv, "lib", "python3", "site-packages", "hrx_loom-9.8.7.dist-info"), { recursive: true });
+  const w = workspace({ bench: { cmd: bench, looks: [3, 5], primary: ["speed"] }, gates: [{ name: "same", cmd: "bash {workspace}/gate.sh {candDir}" }], keep: { noiseFloorPct: 0.5 } }, { venv });
   fs.writeFileSync(
     path.join(w.ws, "bench.sh"),
     `#!/bin/bash
@@ -288,6 +291,7 @@ done
   assert.equal(k.verdict.uncalibrated, false);
   assert.match(k.summary, /KEPT vs HEAD \w+ on local, 3 pairs: speed \+4\.9\d%/);
   assert.equal(readState(w.cfg.stateDir).champion!.measuredOn, "local");
+  assert.deepEqual(levers(w).length && w.ledger.query({ kind: "variant" }).map((v) => v.conditions!.sdk), ["9.8.7", "9.8.7"], "measured on this machine, with its SDK");
   const rows = fs.readFileSync(path.join(w.cfg.stateDir, "box-runs.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
   assert.ok(rows.some((x) => x.box === "local" && x.stage === "bench") && rows.some((x) => x.stage === "stage"), "a box-runs row per step");
 });

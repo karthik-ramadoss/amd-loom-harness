@@ -967,7 +967,7 @@ export default function (piBase: ExtensionAPI) {
       askedUser = true;
       questionOpen = true;
       emitEvent(c, "question", String(p.question));
-      return text("Asked. The answer will arrive as a message from the user. Continue with work that does not depend on it, or end your turn; the queue will not be auto-continued until then.");
+      return text("Asked. The answer will arrive as a message, which names its sender. Continue with work that does not depend on it, or end your turn; the queue will not be auto-continued until then.");
     },
   });
 }

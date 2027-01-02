@@ -887,14 +887,15 @@ async function doTell(opts, cwd) {
   const o = options(opts.rest, [], ["--now", "--next", "--after", "--wake", "--rule"]);
   const msg = o._.join(" ").trim();
   if (!msg) throw new Error("usage: loom-pi tell [--now | --next | --after | --wake | --rule] TEXT");
+  const from = inbox.senderOf(inbox.atTerminal());
   if (o["--rule"]) {
-    inbox.addRule(cfg.stateDir, msg);
-    inbox.post(cfg.stateDir, `New standing rule (it stays in force, and is kept in every compaction summary): ${msg}`, { when: "now" });
+    inbox.addRule(cfg.stateDir, msg, undefined, from);
+    inbox.post(cfg.stateDir, `New standing rule (it stays in force, and is kept in every compaction summary): ${msg}`, { when: "now", from });
     return void console.log("rule added; the agent gets it at its next turn boundary");
   }
   // Default wake: an overseer's untagged note woke an idle lane at once (2026-12-06..10: 45 cold re-sends from tells).
   const when = o["--now"] ? "now" : o["--after"] ? "after" : o["--next"] ? "next" : "wake";
-  inbox.post(cfg.stateDir, msg, { when });
+  inbox.post(cfg.stateDir, msg, { when, from });
   console.log({ now: "queued for the next turn boundary", next: "queued for when the current run ends", after: "queued for when the current queue item is finished", wake: "queued for the agent's next wake-up (the next turn boundary if it is running, at once if it waits on nothing)" }[when]);
 }
 
@@ -957,9 +958,8 @@ async function doImprove(opts) {
   const { improveDir, readPolicy } = await import("../lib/improve.ts");
   const { improve } = await import("../lib/improvecli.ts");
   const o = options(opts.rest, ["--text", "--area", "--cause", "--proposal", "--validate", "--benefit", "--effort", "--project", "--session", "--ref", "--file", "--base", "--by", "--evaluator"], ["--all", "--json"]);
-  // An agent's shell has the launcher's variable or its client's own, and no terminal.
-  const person = !!process.stdin.isTTY && !!process.stdout.isTTY && !process.env.LOOM_DISTRO_ROOT && !process.env.CLAUDECODE;
-  improve(o, { root: ROOT, dir: improveDir(), policy: readPolicy(), env: process.env, now: () => new Date(), person, print: (s) => console.log(s) });
+  const { atTerminal } = await import("../lib/inbox.ts");
+  improve(o, { root: ROOT, dir: improveDir(), policy: readPolicy(), env: process.env, now: () => new Date(), person: atTerminal(), print: (s) => console.log(s) });
 }
 
 async function doRow(opts, cwd) {

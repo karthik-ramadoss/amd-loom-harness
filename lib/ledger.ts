@@ -40,6 +40,15 @@ let harness: string | undefined;
 export const stampHarness = (version: string | undefined): void => void (harness = version);
 export const harnessStamp = (): { harness?: string } => (harness ? { harness } : {});
 
+/** What a guard measured: both arms, and the change in the better direction with its 95% interval. */
+export interface GuardNumbers {
+  champ?: number;
+  trial?: number;
+  gainPct?: number;
+  lowPct?: number;
+  highPct?: number;
+}
+
 export interface LedgerEntry {
   id: string;
   ts: string;
@@ -84,8 +93,8 @@ export interface LedgerEntry {
   limiters?: Record<string, string>;
   /** Fingerprint of its change (lib/creativity.ts diffSignature), for the novelty check. */
   diffSig?: string[];
-  /** Each guard run: verdict, pairs and wall seconds (lib/guards.ts guardCosts orders guards cheapest first from these). */
-  guards?: Array<{ name: string; verdict: string; pairs: number; seconds?: number }>;
+  /** Each guard run (lib/guards.ts guardRow): verdict, pairs, wall seconds (guardCosts orders guards cheapest first from these), numbers. */
+  guards?: Array<{ name: string; verdict: string; pairs: number; seconds?: number; metrics?: Record<string, GuardNumbers> }>;
   /** Registered generator choices the build took from the environment (lib/cleanchoices.ts). */
   dirtyChoices?: string[];
   /** Task rows (finish, release): the package (basename) they were run on; release: the published commit. */

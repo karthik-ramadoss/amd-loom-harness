@@ -18,7 +18,7 @@ import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { CHECKPOINT_MESSAGE, CHECKPOINT_RESEND, afterCompaction, SUMMARY_HEADER, type PolicyState, buildSummary, clearCompacting, decide, decideIdle, harnessCompacting, markCompacting, recordNote } from "../lib/compaction.ts";
+import { CHECKPOINT_MESSAGE, CHECKPOINT_RESEND, afterCompaction, SUMMARY_HEADER, type PolicyState, buildSummary, trim, clearCompacting, decide, decideIdle, harnessCompacting, markCompacting, recordNote } from "../lib/compaction.ts";
 import { checkEvidence } from "../lib/evidence.ts";
 import { backingOffUntil, requestHarnessSummary, takeHarnessSummaryRequest } from "../lib/supervise.ts";
 import { type LoomConfig, loadConfig } from "../lib/config.ts";
@@ -28,7 +28,7 @@ import { Ledger } from "../lib/ledger.ts";
 import { inFlight } from "../lib/queue.ts";
 import { emitEvent } from "../lib/events.ts";
 import { holdsWork } from "../lib/pause.ts";
-import { standingRules } from "../lib/inbox.ts";
+import { directions, formatMessage, standingRules } from "../lib/inbox.ts";
 import { formatQueue, items } from "../lib/workqueue.ts";
 import { closedDoorsForQueueItem } from "../lib/closeddoors.ts";
 import { sdkVersion } from "../lib/conditions.ts";
@@ -45,13 +45,21 @@ import { guardThread, prepareNoteThread } from "../lib/thread.ts";
 
 const asList = (v: unknown): string[] => (v instanceof Set ? [...v] : Array.isArray(v) ? v : []).map(String);
 
-const userTexts = (entries: any[]): string[] =>
-  entries
+/** How many messages of loom-pi tell a summary keeps, and how much of each. */
+const TOLD = 8, TOLD_CHARS = 1000;
+
+/** What the agent was told in this session, oldest first: what was typed, and the last messages of loom-pi tell. */
+function directives(entries: any[], stateDir: string): string[] {
+  const typed = entries
     .filter((e) => e?.type === "message" && e.message?.role === "user")
     .map((e) => {
       const c = e.message.content;
-      return typeof c === "string" ? c : Array.isArray(c) ? c.map((x: any) => x?.text ?? "").join("\n") : "";
+      return { ts: String(e.timestamp ?? ""), text: typeof c === "string" ? c : Array.isArray(c) ? c.map((x: any) => x?.text ?? "").join("\n") : "" };
     });
+  const start = entries.find((e) => e?.timestamp)?.timestamp;
+  const told = start ? directions(stateDir, TOLD, start).map((m) => ({ ts: m.ts, text: trim(formatMessage(m), TOLD_CHARS) })) : [];
+  return [...typed, ...told].sort((a, b) => a.ts.localeCompare(b.ts)).map((x) => x.text);
+}
 
 /**
  * A lever or idea note's family, source class and roof (recorded on its row), and after recording: its closed door when
@@ -366,7 +374,7 @@ export default function (piBase: ExtensionAPI) {
     const modifiedFiles = [...new Set([...asList(prep.fileOps?.edited), ...asList(prep.fileOps?.written), ...asList(prep.fileOps?.modifiedFiles)])];
     const active = items(cfg.stateDir).find((x) => x.status === "active");
     const summary = buildSummary({
-      userMessages: userTexts(event.branchEntries ?? []),
+      userMessages: directives(event.branchEntries ?? [], cfg.stateDir),
       // Standing rules (rules.jsonl) and AGENTS.loom.md are already injected in the system prompt; do not repeat them here.
       queue: formatQueue(items(cfg.stateDir), { detail: true, all: false }),
       ledger,

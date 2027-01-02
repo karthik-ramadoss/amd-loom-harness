@@ -895,7 +895,7 @@ async function doTell(opts, cwd) {
   }
   // Default wake: an overseer's untagged note woke an idle lane at once (2026-12-06..10: 45 cold re-sends from tells).
   const when = o["--now"] ? "now" : o["--after"] ? "after" : o["--next"] ? "next" : "wake";
-  inbox.post(cfg.stateDir, msg, { when, from });
+  inbox.post(cfg.stateDir, msg, { when, from, tell: true });
   console.log({ now: "queued for the next turn boundary", next: "queued for when the current run ends", after: "queued for when the current queue item is finished", wake: "queued for the agent's next wake-up (the next turn boundary if it is running, at once if it waits on nothing)" }[when]);
 }
 

@@ -26,6 +26,8 @@ export interface InboxMessage {
   text: string;
   when: When;
   from: string;
+  /** Sent with loom-pi tell. */
+  tell?: boolean;
 }
 
 const dir = (stateDir: string) => path.join(stateDir, "inbox");
@@ -36,10 +38,10 @@ export const atTerminal = (env: NodeJS.ProcessEnv = process.env, tty = !!process
 /** Who sends with `loom-pi tell`: the user only from a terminal, else the role the shell was given. */
 export const senderOf = (person: boolean, env: NodeJS.ProcessEnv = process.env): string => (person ? "user" : env.LOOM_MAIL_ROLE || "an overseer or a script");
 
-export function post(stateDir: string, text: string, opts: { when?: When; from?: string } = {}, now: () => Date = () => new Date()): InboxMessage {
+export function post(stateDir: string, text: string, opts: { when?: When; from?: string; tell?: boolean } = {}, now: () => Date = () => new Date()): InboxMessage {
   if (!text.trim()) throw new Error("empty message");
   const t = now();
-  const msg: InboxMessage = { id: `${t.getTime()}-${Math.random().toString(36).slice(2, 8)}`, ts: t.toISOString(), text: text.trim(), when: opts.when ?? "next", from: opts.from ?? "user" };
+  const msg: InboxMessage = { id: `${t.getTime()}-${Math.random().toString(36).slice(2, 8)}`, ts: t.toISOString(), text: text.trim(), when: opts.when ?? "next", from: opts.from ?? "user", ...(opts.tell ? { tell: true } : {}) };
   fs.mkdirSync(dir(stateDir), { recursive: true });
   const f = path.join(dir(stateDir), `${msg.id}.json`);
   fs.writeFileSync(`${f}.tmp`, JSON.stringify(msg));
@@ -78,6 +80,32 @@ export function take(stateDir: string, when: When[], due: (m: InboxMessage) => b
     }
   }
   return out;
+}
+
+/**
+ * The last `n` directions delivered since `since` (loom-pi tell: the user's or an overseer's word), oldest first. What the
+ * harness itself posts, a report ([fact], [result]) and the announcement of a standing rule, which is kept anyway, are none.
+ */
+export function directions(stateDir: string, n: number, since = ""): InboxMessage[] {
+  const done = path.join(dir(stateDir), "delivered");
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(done).filter((f) => f.endsWith(".json")).sort().reverse();
+  } catch {
+    return []; // nothing was delivered yet
+  }
+  const out: InboxMessage[] = [];
+  for (const f of names) {
+    if (out.length >= n) break;
+    try {
+      const m = JSON.parse(fs.readFileSync(path.join(done, f), "utf-8")) as InboxMessage;
+      if (m.ts < since) break;
+      if ((m.tell || m.from === "user") && !/^(\[(fact|result)\]|New standing rule)/.test(m.text)) out.push(m);
+    } catch {
+      // not a message
+    }
+  }
+  return out.reverse();
 }
 
 /**

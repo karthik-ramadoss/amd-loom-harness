@@ -301,7 +301,7 @@ export function recordNote(ledger: Ledger, p: NoteParams): LedgerEntry {
 /* summary                                                                                     */
 
 export interface SummaryInput {
-  /** The user's messages, oldest first, as typed (skill expansions are shortened here). */
+  /** What was typed or sent with loom-pi tell, oldest first (skill expansions are shortened here). */
   userMessages: string[];
   /** The harness rules the model must keep following. */
   rules?: string;
@@ -328,7 +328,7 @@ export interface SummaryInput {
   tracks?: string[][];
 }
 
-const trim = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+export const trim = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 /** `<skill name="x" ...>long text</skill>` becomes `[skill x invoked]`. */
 export function shortenUserMessage(text: string): string {
@@ -351,7 +351,7 @@ export function buildSummary(i: SummaryInput): string {
   const max = i.maxChars ?? 24_000;
   const sections: Section[] = [];
 
-  // The user's words, verbatim: they are the directives that must survive every compaction.
+  // What the agent was told, verbatim: the directives that must survive every compaction.
   // A bare harness command (/loom-reload, sent as text by an older harness) is not something the user said.
   const msgs = i.userMessages.map(shortenUserMessage).filter((m) => m.trim() && !/^\/loom-[\w-]+\s*$/.test(m.trim()));
   const dir: string[] = [];
@@ -359,7 +359,7 @@ export function buildSummary(i: SummaryInput): string {
     const recent = idx >= msgs.length - 3;
     dir.push(`- ${trim(m.replace(/\n{3,}/g, "\n\n"), recent ? 6000 : 1500)}`);
   });
-  sections.push({ title: "Directives (the user's words, verbatim; follow them)", lines: dir, priority: 9, keep: 3 });
+  sections.push({ title: "Directives (what you were told, verbatim, oldest first; the newest counts; follow them)", lines: dir, priority: 9, keep: 3 });
 
   if (i.standingRules?.length) sections.push({ title: "Standing rules the user added during the run (follow them)", lines: i.standingRules.map((r) => `- ${trim(r, 800)}`), priority: 10, keep: i.standingRules.length });
   if (i.queue?.length) sections.push({ title: "Work queue (the user's order; loom_queue to start, finish or stop items)", lines: i.queue, priority: 10, keep: i.queue.length });

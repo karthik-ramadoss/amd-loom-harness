@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import compaction from "../extensions/compaction.ts";
+import { post, take } from "../lib/inbox.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { enqueue } from "../lib/queue.ts";
 import { tmp } from "./helpers.ts";
@@ -75,6 +76,32 @@ test("the full cycle: checkpoint, notes, handoff, compaction with a structured s
   // after compaction no orientation is added: our summary already carries it
   await h.fire("session_compact", { fromExtension: true });
   assert.equal(h.sent.filter((x) => x.m.customType === "loom-orientation").length, 0);
+});
+
+test("what was sent with loom-pi tell survives a compaction, in order with what was typed", async () => {
+  const h = harness();
+  const dir = path.join(h.ws, ".loom-distro");
+  await h.fire("session_start", { reason: "startup" });
+  const at = (min: number) => new Date(Date.UTC(2027, 0, 1, 10, min));
+  const tell = (min: number, text: string, from = "user", o: object = { tell: true }) => (post(dir, text, { when: "now", from, ...o }, () => at(min)), take(dir, ["now"]));
+  tell(-60, "from the session before");
+  tell(10, "4K context first now", "proj-overseer");
+  tell(11, "a lead is waiting", "the harness", {});
+  tell(12, "[fact] box-a is free");
+  tell(13, "New standing rule (it stays in force): no lossy formats");
+  tell(20, `long ${"x".repeat(3000)}`);
+  post(dir, "not delivered yet", { tell: true }, () => at(21));
+  const typed = (min: number, text: string) => ({ type: "message", timestamp: at(min).toISOString(), message: { role: "user", content: text } });
+  const branchEntries = [{ type: "session", timestamp: at(0).toISOString() }, typed(1, "32K context first"), typed(15, "and keep the sampler exact")];
+  const summary = async () => String((await h.fire("session_before_compact", { reason: "manual", preparation: { firstKeptEntryId: "k", tokensBefore: 1 }, branchEntries })).compaction.summary);
+  const lines = (await summary()).split("## Directives")[1].split("\n## ")[0].split("\n").filter((l) => l.startsWith("- "));
+  assert.deepEqual(lines.slice(0, 3), ["- 32K context first", "- Message from proj-overseer (10:10 UTC): 4K context first now", "- and keep the sampler exact"]);
+  assert.match(lines[3], /^- Message from the user \(10:20 UTC\): long x+…$/);
+  assert.ok(lines[3].length < 1100 && lines.length === 4, "a long one is cut; the harness's own, reports, rules and other sessions are left out");
+  // Many messages do not push out what was typed: the last eight stay.
+  for (let i = 0; i < 30; i++) tell(30 + i, `step ${i}`, "proj-overseer");
+  const many = await summary();
+  assert.ok(many.includes("32K context first") && many.includes("step 29") && many.includes("step 22") && !many.includes("step 21"));
 });
 
 test("the transient ladder's request: the harness summary even without a fresh handoff, once", async () => {

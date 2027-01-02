@@ -18,11 +18,13 @@ const NOW = new Date("2027-01-01T00:00:00.000Z");
 const ex = (project: string, session: string, ref?: string): Example => ({ project, session, ...(ref ? { ref } : {}) });
 const idea = (o = {}) => ({ kind: "repeated" as const, title: "compile reports are read with one-off scripts", text: "registers and spills", ...o });
 
-test("the same problem in other words is another example of one entry; a session that says it twice is one example", () => {
+test("the same problem in other words is another example of one entry; a session that says it twice on one day is one example", () => {
   const dir = tmp("improve-");
   const a = submit(dir, idea(), [ex("p1", "s1", "jobs/a.log")], "lane-a", NOW);
   const b = submit(dir, idea({ title: "one-off scripts read the compile reports" }), [ex("p2", "s2", "jobs/b.log")], "lane-b", NOW);
   const again = submit(dir, idea(), [ex("p1", "s1", "jobs/c.log")], "lane-a", NOW);
+  const later = submit(dir, idea(), [ex("p1", "s1", "jobs/a.log")], "lane-a", new Date("2027-01-02T00:00:00.000Z"));
+  assert.equal(later.examples, 3, "sessions run for weeks: what comes back the next day counts");
   const other = submit(dir, idea({ title: "the profile is not taken after a change" }), [ex("p1", "s1")], "lane-a", NOW);
   assert.deepEqual([a.known, b.known, b.id === a.id, b.examples, again.examples], [false, true, true, 2, 2]);
   assert.notEqual(other.id, a.id);

@@ -8,7 +8,7 @@ and never changes the harness that runs.
 
 An agent says it with `loom_improve` and goes on; a person with `loom-pi improve add`. Four kinds: `missing`, `repeated`,
 `wrong`, `learned`. The same problem in other words becomes another example of the entry that is there. Two reports of one
-session are one example.
+session on one day are one example.
 
     loom-pi improve                     what is open, in work, and what needs your decision
     loom-pi improve opportunities [ID]  the list, best first, with the terms; or one entry with everything known

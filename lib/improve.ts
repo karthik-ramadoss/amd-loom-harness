@@ -27,8 +27,10 @@ export type Amount = keyof typeof LEVEL;
 
 export interface Example {
   project: string;
-  /** What makes it another one: two reports of one session are one example. */
+  /** What makes it another one, with the day: two reports of one session on one day are one example. */
   session: string;
+  /** 2027-01-31. Sessions run for weeks here, and what comes back every day is more than one example. */
+  day?: string;
   /** The record that shows it. */
   ref?: string;
   text?: string;
@@ -154,10 +156,13 @@ export const append = (dir: string, row: ImproveRow): void => {
   fs.appendFileSync(file(dir), `${JSON.stringify(row)}\n`);
 };
 
-/** The examples that stand for themselves: one of each session, with a record before one without. */
+/** The examples that stand for themselves: one of each session and day, with a record before one without. */
 export function independent(examples: Example[]): Example[] {
   const by = new Map<string, Example>();
-  for (const e of [...examples].sort((a, b) => Number(!!b.ref) - Number(!!a.ref))) if (!by.has(`${e.project}\0${e.session}`)) by.set(`${e.project}\0${e.session}`, e);
+  for (const e of [...examples].sort((a, b) => Number(!!b.ref) - Number(!!a.ref))) {
+    const key = [e.project, e.session, e.day ?? ""].join("\0");
+    if (!by.has(key)) by.set(key, e);
+  }
   return [...by.values()];
 }
 
@@ -225,9 +230,10 @@ export function submit(dir: string, o: NewEntry, examples: Example[], by: string
     }
     const had = hit?.examples ?? [], added: Example[] = [];
     for (const e of examples) {
-      if ([...had, ...added].some((x) => x.project === e.project && x.session === e.session && x.ref === e.ref)) continue;
-      added.push(e);
-      append(dir, { type: "example", id, ts, by, ...e });
+      const x = { ...e, day: e.day ?? ts.slice(0, 10) };
+      if ([...had, ...added].some((h) => h.project === x.project && h.session === x.session && h.day === x.day && h.ref === x.ref)) continue;
+      added.push(x);
+      append(dir, { type: "example", id, ts, by, ...x });
     }
     return { id, known: !!hit, examples: independent([...had, ...added]).length };
   });

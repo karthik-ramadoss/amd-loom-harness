@@ -32,6 +32,8 @@ export interface RuntimeRouting {
   checkpoints?: string[];
   deadline?: string;
   campaign?: string;
+  /** The workspace whose role, coverage and state these are: what a lane starts in another folder has its own. */
+  dir?: string;
 }
 
 /** What is on this machine: the CLIs, pi's models, files (a Codex profile). Injected in tests. */

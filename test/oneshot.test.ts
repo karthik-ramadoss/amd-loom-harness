@@ -26,6 +26,8 @@ test("which one-shots get a host: agy always, Claude Code and Codex only when th
   assert.equal(needsHost("claude", ["Read", "Grep", "Glob"]), false);
   assert.equal(needsHost("claude", ["Read", "Edit"]), true);
   assert.equal(isOneShot({ kind: "claude", tools: ["read"] }), false, "a read-only claude companion runs as before");
+  assert.equal(isOneShot({ kind: "claude", tools: ["read", "edit", "bash"] }), false, "and so does any without a preset: its permissions stay the user's own");
+  assert.equal(isOneShot({ kind: "claude", tools: ["read", "edit"], run: {} as any }), true);
   assert.equal(isOneShot({ kind: "pi", tools: ["edit"] }), false);
   assert.equal(isOneShot({ kind: "codex", tools: ["read"] }), true);
   assert.deepEqual(allowedTools("codex", ["Read", "Edit", "Bash"]), ["read", "edit", "bash", "apply_patch"], "Codex edits with patches (found live)");

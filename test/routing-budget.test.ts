@@ -80,6 +80,43 @@ test("every level with a limit applies, and only to what belongs to it", () => {
   assert.deepEqual(reserve(dir, ask("8", 0, { amounts: { escalations: 1 }, ts: at(24 * 60) }), day), [], "a new day");
 });
 
+test("a campaign limit holds a lane that names no campaign: all its runs are one", () => {
+  const dir = tmp("rt-budget-");
+  const limits = { campaign: { usd: 10 } };
+  const owner = (id: string, lane = "a") => ({ assignment: id, lane, project: "p" });
+  assert.deepEqual(reserve(dir, ask("1", 6, { owner: owner("1") }), limits), []);
+  assert.match(reserve(dir, ask("2", 6, { owner: owner("2") }), limits)[0].why, /campaign usd: 6 used or reserved of 10, 6 asked for/);
+  assert.deepEqual(reserve(dir, ask("3", 6, { owner: owner("3", "b") }), limits), [], "another lane is another campaign");
+  assert.deepEqual(reserve(dir, ask("4", 6, { owner: { ...owner("4"), campaign: "a" } }), limits), [], "and so is a named one");
+});
+
+test("tokens, minutes and experiments that are used up let no further model run start, and a tool that needs none of them may", () => {
+  const dir = tmp("rt-budget-");
+  reserve(dir, ask("1", 1), {});
+  settle(dir, "1", at(1), { usd: 1, inputTokens: 500, gpuMinutes: 30, wallMinutes: 90, experiments: 4 });
+  const es = entries(readRows(dir), new Date(at(2)));
+  const run = ask("2", 1, { model: "worker" });
+  for (const [key, used] of [["inputTokens", 500], ["gpuMinutes", 30], ["wallMinutes", 90], ["experiments", 4]] as const) {
+    assert.match(check(es, run, { lane: { [key]: used } })[0].why, new RegExp(`lane ${key}: ${used} used of ${used}, nothing is left`));
+    assert.deepEqual(check(es, run, { lane: { [key]: used + 1 } }), []);
+  }
+  assert.deepEqual(check(es, ask("3", 0, { amounts: {} }), { lane: { usd: 1, inputTokens: 500 } }), []);
+});
+
+test("the day's limit counts what was charged that day, also by a run that started on an earlier one", () => {
+  const dir = tmp("rt-budget-");
+  const limits = { day: { usd: 10, specialists: 1 } };
+  const on = (min: number) => remaining(entries(readRows(dir), new Date(at(min))), ask("x", 0).owner, limits, new Date(at(min))).map((r) => [r.key, r.used + r.reserved]);
+  reserve(dir, ask("1", 4), limits);
+  assert.deepEqual(on(1), [["usd", 4], ["specialists", 0]]);
+  settle(dir, "1", at(60), { usd: 3, specialists: 1 }, { running: true });
+  settle(dir, "1", at(24 * 60), { usd: 12, specialists: 1 }, { running: true });
+  assert.deepEqual(on(24 * 60 + 1), [["usd", 9], ["specialists", 0]], "the second day's share, not all 12");
+  assert.match(check(entries(readRows(dir), new Date(at(24 * 60 + 1))), ask("2", 2, { ts: at(24 * 60 + 1) }), limits)[0].why, /day usd: 9 used or reserved of 10/);
+  settle(dir, "1", at(24 * 60 + 5), { usd: 11, specialists: 1 });
+  assert.deepEqual(on(24 * 60 + 6), [["usd", 8], ["specialists", 0]], "a final count that is lower takes back from its day");
+});
+
 test("settling replaces the reservation, a part it could not read keeps it, a lapsed run still counts", () => {
   const dir = tmp("rt-budget-");
   const limits = { campaign: { usd: 10, gpuMinutes: 60 } };

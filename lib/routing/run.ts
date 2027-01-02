@@ -85,7 +85,7 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     for (const [k, x] of Object.entries(o.ctx.registry.models)) {
       const cost = x.prefer.length ? estimateRun(k, "", x, o.prices(k), m.observations).usd : null;
       if (cost === null) continue;
-      const no = check(m.entries, { id: q.id, ts: q.ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { usd: cost, ...(q.needs ?? {}) }, frontier: bp.frontier.includes(k), discovery: true }, bp.limits, { reserveFraction: bp.policy.reserveFraction });
+      const no = check(m.entries, { id: q.id, ts: q.ts, owner: { assignment: q.id, lane: q.lane, campaign: q.campaign, project: q.project }, amounts: { usd: cost, ...(q.needs ?? {}) }, model: k, frontier: bp.frontier.includes(k), discovery: true }, bp.limits, { reserveFraction: bp.policy.reserveFraction });
       if (!no.length) return undefined;
       first ??= no[0].why;
     }
@@ -167,13 +167,16 @@ export interface Used {
 
 const total = (ts: Tokens[]): Tokens => ts.reduce((a, t) => ({ input: a.input + t.input, cacheRead: (a.cacheRead ?? 0) + (t.cacheRead ?? 0), cacheWrite: (a.cacheWrite ?? 0) + (t.cacheWrite ?? 0), output: a.output + t.output, reasoning: (a.reasoning ?? 0) + (t.reasoning ?? 0) }), { input: 0, output: 0 } as Tokens);
 
+/** What a run counts for by having started, whatever it uses. */
+export const startsOf = (ctx: RoutingContext, d: Decision): Amounts => ({ ...(d.escalation ? { escalations: 1 } : {}), ...(d.model && budgetPolicy(ctx).frontier.includes(d.model) ? { specialists: 1 } : {}) });
+
 /** The end of a routed run: its use in place of its reservation, and its outcome. Anything not known stays unknown. */
 export function finish(d: RunDeps, decision: Decision, u: Used): Outcome {
   const ts = (d.now?.() ?? new Date()).toISOString();
   const dir = d.budgetDir ?? routingDir();
   const cost: Cost = decision.action === "tool" ? { usd: 0, kind: "billed" } : (u.cost ?? (u.requests ? costOf(prices(d)(decision.model!), u.requests) : { usd: null, kind: "unknown" }));
   const tokens = u.requests ? total(u.requests) : undefined;
-  const amounts: Amounts = { ...(cost.usd !== null ? { usd: cost.usd } : {}), ...(tokens ? { inputTokens: tokens.input + (tokens.cacheRead ?? 0) + (tokens.cacheWrite ?? 0), outputTokens: tokens.output } : {}), ...(u.gpuMinutes !== undefined ? { gpuMinutes: u.gpuMinutes } : {}), ...(u.wallMinutes !== undefined ? { wallMinutes: u.wallMinutes } : {}), ...(u.experiments !== undefined ? { experiments: u.experiments } : {}), ...(u.quota !== undefined ? { quota: u.quota } : {}), ...(decision.escalation ? { escalations: 1 } : {}), ...(decision.model && budgetPolicy(d.ctx).frontier.includes(decision.model) ? { specialists: 1 } : {}) };
+  const amounts: Amounts = { ...(cost.usd !== null ? { usd: cost.usd } : {}), ...(tokens ? { inputTokens: tokens.input + (tokens.cacheRead ?? 0) + (tokens.cacheWrite ?? 0), outputTokens: tokens.output } : {}), ...(u.gpuMinutes !== undefined ? { gpuMinutes: u.gpuMinutes } : {}), ...(u.wallMinutes !== undefined ? { wallMinutes: u.wallMinutes } : {}), ...(u.experiments !== undefined ? { experiments: u.experiments } : {}), ...(u.quota !== undefined ? { quota: u.quota } : {}), ...startsOf(d.ctx, decision) };
   const unknown: BudgetKey[] = [...(cost.usd === null ? (["usd"] as const) : []), ...(u.gpuMinutes === undefined ? (["gpuMinutes"] as const) : []), ...(u.experiments === undefined ? (["experiments"] as const) : []), ...(u.wallMinutes === undefined ? (["wallMinutes"] as const) : [])];
   settle(dir, decision.id, ts, amounts, { unknown });
   const o: Outcome = { type: "outcome", id: decision.id, ts, result: u.result ?? "unknown", usd: cost.usd, costKind: cost.kind, ...(tokens ? { tokens } : {}), ...(u.quota !== undefined ? { quota: u.quota } : {}), ...(u.wallMinutes !== undefined ? { wallMinutes: u.wallMinutes } : {}), ...(u.gpuMinutes !== undefined ? { gpuMinutes: u.gpuMinutes } : {}), ...(u.experiments !== undefined ? { experiments: u.experiments } : {}), ...(u.kind ? { kind: u.kind } : {}), ...(u.text ? { text: u.text.slice(0, 400) } : {}), ...(u.refs?.length ? { refs: u.refs } : {}) };

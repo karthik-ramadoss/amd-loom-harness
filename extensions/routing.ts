@@ -21,7 +21,7 @@ import { Ledger } from "../lib/ledger.ts";
 import { pauseRun } from "../lib/pause.ts";
 import { DIRECTIONS } from "../lib/routing/adaptive.ts";
 import { type Handoff, formatHandoff, handoffErrors } from "../lib/routing/handoff.ts";
-import { type LaneSession, chargeLane, transitionText } from "../lib/routing/lanerun.ts";
+import { type LaneSession, chargeLane, seenNow, transitionText } from "../lib/routing/lanerun.ts";
 import { VERDICT_LINE, recordReview, reviewRefusal, trustedChanges } from "../lib/routing/review.ts";
 import { openRound, startRound } from "../lib/routing/rounds.ts";
 import { COVERAGE } from "../lib/routing/schema.ts";
@@ -44,6 +44,7 @@ export default function (pi: ExtensionAPI) {
   let piId: string | undefined;
   let lastMs = 0;
   let charging = false;
+  let seen: number | undefined;
 
   const sessionNow = (): LaneSession | undefined => {
     if (!process.env.LOOM_HOSTED) {
@@ -59,13 +60,18 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  const charge = async (final = false) => {
-    if (!cfg || charging || (!final && Date.now() - lastMs < CHARGE_EVERY_MS)) return;
+  const charge = async (o: { final?: boolean; now?: boolean } = {}) => {
+    if (!cfg || charging) return;
+    // A session that is new is written down at once: the next one would not know of it.
+    const known = ids.size;
+    const session = sessionNow();
+    if (!o.final && !o.now && ids.size === known && Date.now() - lastMs < CHARGE_EVERY_MS) return;
     charging = true;
     lastMs = Date.now();
     try {
-      const c = await chargeLane(cfg, { id: process.env[RUN_ENV], session: sessionNow(), final }, { trace: getTrace() });
-      if (!c || final) return;
+      const c = await chargeLane(cfg, { id: process.env[RUN_ENV], session, final: o.final, seen }, { trace: getTrace() });
+      if (!c || o.final) return;
+      seen = c.seen;
       if (c.spent) {
         await pauseRun(cfg, { run: defaultRunner, store: new JobStore(path.join(cfg.stateDir, "jobs")) }, { reason: `routing budget spent: ${c.spent}. Everything is kept; loom-pi resume goes on once the budget in loom-distro.json (routing.budgets) has room, or after the operator's loom-pi routing override` });
         return;
@@ -95,15 +101,23 @@ export default function (pi: ExtensionAPI) {
     }
     piId = ctx.sessionManager?.getSessionId?.();
     lastMs = 0;
+    seen = seenNow(cfg.stateDir);
   });
   // A change to what trust rests on is reviewed by another model before it is measured (docs/routing.md "Review").
   pi.on("tool_call", async (event: any) => {
     if (!cfg || !["loom_try", "loom_submit"].includes(event.toolName)) return undefined;
-    const reason = reviewRefusal(cfg.stateDir, await trustedChanges(cfg, new Git(defaultRunner, cfg.workspace)));
+    const commit = event.toolName === "loom_submit" ? event.input?.commit : undefined;
+    let reason: string | undefined;
+    try {
+      reason = reviewRefusal(cfg.stateDir, await trustedChanges(cfg, new Git(defaultRunner, commit ? cfg.submit.repo : cfg.workspace), commit));
+    } catch (e) {
+      reason = `whether trusted files changed (routing.review.paths) can't be told${commit ? ` for commit ${commit}` : ""}: ${(e as Error).message}`;
+    }
     return reason ? { block: true, reason } : undefined;
   });
   pi.on("turn_end", () => charge());
-  pi.on("session_shutdown", () => charge(true));
+  // Another session in the same lane (/new, /resume, /fork) or a reload goes on with the run.
+  pi.on("session_shutdown", (e: any) => charge(["new", "resume", "fork", "reload"].includes(e?.reason) ? { now: true } : { final: true }));
 
   const list = (d: string) => Type.Optional(Type.Array(Type.String(), { description: d }));
   pi.registerTool({
@@ -146,7 +160,10 @@ export default function (pi: ExtensionAPI) {
       if (r.review && sheet.deliverable) sheet.deliverable = `${sheet.deliverable}. ${VERDICT_LINE}`;
       const bad = handoffErrors(sheet as Partial<Handoff>);
       if (bad.length) return text(`the sheet is not ready:\n- ${bad.join("\n- ")}`, { status: "refused" });
-      const base: Companion = resolveCompanions(cfg)[RUNNER(!!r.review)];
+      // The routing decides this run, so a command of the workspace's own in the runner's place is not it.
+      const runner = RUNNER(!!r.review);
+      const { [runner]: own, ...others } = cfg.companions;
+      const base: Companion = resolveCompanions(own?.kind === "command" ? { ...cfg, companions: others } : cfg)[runner];
       let prep;
       try {
         prep = await prepareRun(defaultRunner, cfg, base, { name: base.name, question: formatHandoff(sheet as Handoff) }, { ask: { role, ...(approach ? { approach } : {}), ...(changed ? { changed } : {}), ...(coverage ? { coverage } : {}), ...(leverage ? { leverage } : {}), ...(escalate ? { escalate } : {}) } }, { trace: getTrace() });

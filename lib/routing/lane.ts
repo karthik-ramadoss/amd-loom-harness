@@ -28,9 +28,17 @@ export function probeFrom(o: { env: NodeJS.ProcessEnv; home: string; exists: (f:
   };
 }
 
-/** The command line's routing over what a parent passed in $LOOM_ROUTING. */
-export function runtimeRouting(flags: RuntimeRouting | undefined, env: NodeJS.ProcessEnv): RuntimeRouting {
-  const inherited = runtimeFromEnv(env);
+/** What a parent passed in $LOOM_ROUTING, for a lane in `dir`: the role, coverage and state of another folder's are not its. */
+function inheritedBy(env: NodeJS.ProcessEnv, dir: string | undefined): RuntimeRouting {
+  const r = runtimeFromEnv(env);
+  if (!dir || !r.dir || r.dir === dir) return r;
+  const { role: _r, coverage: _c, state: _s, dir: _d, ...rest } = r;
+  return rest;
+}
+
+/** The command line's routing over what a parent passed in $LOOM_ROUTING. `dir`: the workspace of the lane it is for. */
+export function runtimeRouting(flags: RuntimeRouting | undefined, env: NodeJS.ProcessEnv, dir?: string): RuntimeRouting {
+  const inherited = inheritedBy(env, dir);
   const f = flags ?? {};
   return {
     ...inherited,
@@ -47,6 +55,23 @@ export function runtimeRouting(flags: RuntimeRouting | undefined, env: NodeJS.Pr
   };
 }
 
+const empty = (v: unknown) => v === undefined || (typeof v === "object" && v !== null && !Object.keys(v).length);
+
+/**
+ * $LOOM_ROUTING for the processes of an agent in `dir`. With nothing said but what the workspace's own settings say there
+ * is none. Routing options without any preset would do nothing, and are refused.
+ */
+export function carried(r: RuntimeRouting, o: { dir?: string; preset?: string; flags?: RuntimeRouting }): Record<string, string> {
+  const said = (x: RuntimeRouting | undefined) => Object.entries(x ?? {}).filter(([k, v]) => k !== "dir" && !empty(v));
+  if (!r.preset && !o.preset) {
+    if (o.flags?.role) throw new Error(`--role ${o.flags.role} needs a preset: pass --preset NAME or set routing.preset in loom-distro.json`);
+    const flags = said(o.flags).map(([k]) => k);
+    if (flags.length) throw new Error(`routing options (${flags.join(", ")}) need a preset: pass --preset NAME or set routing.preset in loom-distro.json`);
+    return {};
+  }
+  return said(r).length ? { LOOM_ROUTING: JSON.stringify({ ...r, ...(o.dir ? { dir: o.dir } : {}) }) } : {};
+}
+
 export interface LaneRouting {
   ctx: RoutingContext;
   route: Route;
@@ -60,18 +85,25 @@ export interface LaneRouting {
  * --cli, taken as the role's CLI. Undefined when no preset is selected, or a lane has no role.
  */
 export function laneRouting(o: { root: string; rawCfg: any; flags?: RuntimeRouting; cli?: Backend; pane?: boolean; stateDir?: string; lane?: string; env: NodeJS.ProcessEnv; home: string; exists: (f: string) => boolean; read: (f: string) => string; list?: (d: string) => string[] }): LaneRouting | undefined {
-  const runtime = runtimeRouting(o.flags, o.env);
+  const dir = o.stateDir ? path.dirname(o.stateDir) : undefined;
+  const runtime = runtimeRouting(o.flags, o.env, dir);
   const project = o.rawCfg?.routing ?? {};
-  const role = runtime.role ?? project.role;
   const ctx = routingContext({ root: o.root, project, runtime, env: o.env, home: o.home, read: o.read, exists: o.exists, list: o.list, probe: probeFrom(o) });
+  // An overseer that starts a lane in its own folder is not that lane.
+  const mine = o.pane || o.flags?.role || ctx?.roles.roles[runtime.role ?? ""]?.kind !== "pane" ? runtime.role : undefined;
+  const role = mine ?? project.role;
   if (!ctx || !role) return undefined;
   if (o.pane && ctx.roles.roles[role]?.kind !== "pane") throw new Error(`--role ${role} is not a pane's role: a plain pane plays ${Object.entries(ctx.roles.roles).filter(([, r]) => r.kind === "pane").map(([k]) => k).join(", ")}; start a lane for ${role}`);
   // Under an adaptive preset a lane starts in the state it is in (triage when it has none).
-  if (ctx.adaptive && !o.pane && o.stateDir) runtime.state = laneStateOf(o, o.lane ?? path.basename(path.dirname(o.stateDir)));
+  // A review runs under the validate policy whatever that state, as its decision says (decide.ts).
+  if (ctx.adaptive && !o.pane && o.stateDir) {
+    const at = laneStateOf(o, o.lane ?? path.basename(path.dirname(o.stateDir)));
+    runtime.state = ctx.roles.roles[role]?.review && at !== "discover" ? "validate" : at;
+  }
   if (o.cli) runtime.roles = { ...runtime.roles, [role]: { ...(runtime.roles?.[role] ?? {}), backend: o.cli } };
   const c2 = { ...(runtime.state ? inState(ctx, runtime.state) : ctx), runtime };
   const route = resolveRoute(c2, { role, slot: o.pane ? "pane:overseer" : "lane" });
-  return { ctx: c2, route, runtime: { ...runtime, role }, env: { LOOM_ROUTING: JSON.stringify({ ...runtime, role }) } };
+  return { ctx: c2, route, runtime: { ...runtime, role }, env: carried({ ...runtime, role }, { dir, preset: ctx.preset.name }) };
 }
 
 /**
@@ -82,15 +114,13 @@ export function laneRouting(o: { root: string; rawCfg: any; flags?: RuntimeRouti
 export function newAgentRouting(o: Omit<Parameters<typeof laneRouting>[0], "pane">): { env: Record<string, string>; route?: Route; plain: boolean } | undefined {
   const { role: _r, state: _s, coverage: _c, ...inherited } = runtimeFromEnv(o.env);
   const env = { ...o.env, LOOM_ROUTING: JSON.stringify(inherited) };
-  const runtime = runtimeRouting(o.flags, env);
+  const dir = o.stateDir ? path.dirname(o.stateDir) : undefined;
+  const runtime = runtimeRouting(o.flags, env, dir);
   const role = runtime.role ?? o.rawCfg?.routing?.role;
   const ctx = routingContext({ root: o.root, project: o.rawCfg?.routing ?? {}, runtime, env, home: o.home, read: o.read, exists: o.exists, list: o.list, probe: probeFrom(o) });
-  if (!ctx) {
-    if (o.flags?.role) throw new Error(`--role ${o.flags.role} needs a preset: pass --preset NAME or set routing.preset in loom-distro.json`);
-    return undefined;
-  }
-  const carry = (r: RuntimeRouting) => ({ LOOM_ROUTING: JSON.stringify({ ...r, state: undefined }) });
-  if (!role) return { env: runtime.preset ? carry(runtime) : {}, plain: false };
+  const carry = (r: RuntimeRouting) => carried({ ...r, state: undefined }, { dir, preset: ctx?.preset.name, flags: o.flags });
+  if (!ctx) return void carry(runtime);
+  if (!role) return { env: carry(runtime), plain: false };
   const plain = ctx.roles.roles[role]?.kind === "pane";
   const r = laneRouting({ ...o, env, pane: plain })!;
   return { env: carry(r.runtime), route: r.route, plain };

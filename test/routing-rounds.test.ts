@@ -16,6 +16,7 @@ import { type Proposal, type RoundBrief, briefErrors, compareProposals, formatRo
 import { laneState } from "../lib/routing/run.ts";
 import { type SlotIo, slotRouting } from "../lib/routing/slots.ts";
 import { writeTechniques } from "../lib/techniques.ts";
+import { workspaceMemoryDir } from "../lib/workspacemem.ts";
 import { tmp } from "./helpers.ts";
 
 const price = { input: 1, output: 5, cacheRead: 0.1, unit: "USD per 1M tokens", source: "test", date: "2027-01-01" };
@@ -49,8 +50,15 @@ const ANSWERS: Record<string, string> = {
 const say = (text: string) => ({ code: 0, stdout: JSON.stringify({ type: "result", result: text, total_cost_usd: 0.5, usage: { input_tokens: 1, output_tokens: 1 } }), stderr: "", timedOut: false });
 const modelOf = (args: string[]) => args[args.indexOf("--model") + 1];
 
-test("a round: each model separately and sealed, then compared; what is new is an opportunity, what is on record is said", async () => {
+test("a round: each model separately and sealed, then compared; what is new is an opportunity, what is on record is said", async (t) => {
   const w = world({ preset: "balanced" });
+  // The notes its models keep about this folder are the lane's own view too.
+  const was = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = path.join(w.io.home!, "claude");
+  t.after(() => void (was === undefined ? delete process.env.CLAUDE_CONFIG_DIR : (process.env.CLAUDE_CONFIG_DIR = was)));
+  const notes = workspaceMemoryDir(w.cfg.workspace);
+  fs.mkdirSync(notes, { recursive: true });
+  fs.writeFileSync(path.join(notes, "MEMORY.md"), "- the lane's favourite is tiling");
   writeTechniques(w.cfg.stateDir, [{ id: "T1", kind: "mechanism", title: "Pack router weights to q6", mechanism: "the weights shrink by a quarter, so the matvec reads less", source: "s", applies: "a", bound: "b", test: "t", rung: 1, status: "closed", trials: ["t3"], added: "", updated: "" }]);
   const { round, runs } = openRound(w.cfg, BRIEF, {}, w.io);
   assert.deepEqual(round.seats.map((s) => [s.model, s.asks, s.out]), [["astra", "derive", undefined], ["strategist", "hardware", undefined], ["worker", "prior-work", undefined]]);
@@ -62,6 +70,7 @@ test("a round: each model separately and sealed, then compared; what is new is a
   const onDisk = () => fs.readdirSync(w.cfg.stateDir, { recursive: true }).map(String).filter((f) => fs.statSync(path.join(w.cfg.stateDir, f)).isFile()).some((f) => fs.readFileSync(path.join(w.cfg.stateDir, f), "utf-8").includes("<proposal"));
   const run: Runner = async (_cmd, args, opts) => {
     briefs.push(opts!.input!);
+    assert.equal(opts!.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
     await new Promise((r) => setImmediate(r));
     assert.equal(onDisk(), false, "an answer is readable before the round is over");
     assert.equal(readRounds(w.cfg.stateDir)[0].ideas, undefined);

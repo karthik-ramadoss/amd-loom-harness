@@ -65,6 +65,8 @@ export interface Companion {
   command?: string[];
   /** Run by the harness only (the overseer), not offered to the agent. */
   internal?: boolean;
+  /** false: its brief leaves out the workspace's memory notes (a discovery seat is told facts only). */
+  memory?: boolean;
   /** Reuse a saved answer to the same brief (default true). The implementer's work is never a cached answer. */
   cache: boolean;
   /** kind pi: extension files loaded with -e although discovery is off (-ne), e.g. the guard for a companion that edits. */
@@ -395,7 +397,7 @@ export async function prepare(run: Runner, cfg: LoomConfig, ledger: Ledger, c: C
   const { brief: body, fileKey } = await buildBrief(run, cfg.workspace, input, maxBriefChars);
   const packet = c.statePacket ? statePacket(cfg, ledger) : "";
   const ctx = c.context.length ? readContextFiles(cfg.workspace, c.context) : "";
-  const mem = readWorkspaceMemory(cfg.workspace);
+  const mem = c.memory === false ? "" : readWorkspaceMemory(cfg.workspace);
   const brief = redact([packet, ctx, mem, body].filter(Boolean).join("\n\n---\n\n"));
   const identity = JSON.stringify([c.kind, c.model, c.effort, c.role, c.tools, input.question.trim(), fileKey, packet, ctx, mem]);
   // An uncached companion's brief is never the same request twice: the workspace it acts on has changed.
@@ -409,8 +411,8 @@ export async function prepare(run: Runner, cfg: LoomConfig, ledger: Ledger, c: C
 /** A provider-side end of a run that is worth resuming. */
 const TRANSIENT = /content_filter|finish_reason:?\s*(?:other|recitation)|\bterminated\b|ECONNRESET|socket hang up|overloaded|\b(?:502|503|504)\b/i;
 
-/** A companion that runs through lib/host/oneshot.ts: agy and Codex always, Claude Code when it edits or runs commands. */
-export const isOneShot = (c: Pick<Companion, "kind" | "tools">): boolean => c.kind === "agy" || c.kind === "codex" || (c.kind === "claude" && needsHost("claude", c.tools));
+/** A companion that runs through lib/host/oneshot.ts: agy and Codex always, Claude Code when a preset's route gives it work that edits or runs commands. */
+export const isOneShot = (c: Pick<Companion, "kind" | "tools" | "run">): boolean => c.kind === "agy" || c.kind === "codex" || (c.kind === "claude" && !!c.run && needsHost("claude", c.tools));
 
 export interface ExecuteDeps {
   /** Start a one-shot's host (tests pass a fake; default: lib/host/oneshot.ts). */
@@ -459,7 +461,7 @@ async function runOneShot(run: Runner, cfg: LoomConfig, p: Prepared, t0: number,
       const git = new Git(run, cfg.workspace);
       if (await git.isRepo().catch(() => false)) await git.excludeLocally(path.join(".agents", "plugins", "loomhost"));
     }
-    const r = await run(spec.cmd, spec.args, { input: spec.stdin ? p.brief : "", timeoutMs: c.timeoutS * 1000, cwd: cfg.workspace, env: spec.env });
+    const r = await run(spec.cmd, spec.args, { input: spec.stdin ? p.brief : "", timeoutMs: c.timeoutS * 1000, cwd: cfg.workspace, env: { ...spec.env, ...noMemory(c) } });
     return spec.outFile && fs.existsSync(spec.outFile) ? { ...r, stdout: fs.readFileSync(spec.outFile, "utf-8") } : r;
   } finally {
     await host?.stop();
@@ -495,6 +497,9 @@ export async function execute(run: Runner, cfg: LoomConfig, p: Prepared, now: ()
 /** Beside its answer. */
 const sessionDirOf = (p: Prepared) => path.join(path.dirname(p.file), "sessions", p.id);
 
+/** Claude Code reads the folder's memory by itself. */
+const noMemory = (c: Companion): Record<string, string> => (c.memory === false && c.kind === "claude" ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {});
+
 /** The run itself, and its answer. */
 async function ask(run: Runner, cfg: LoomConfig, p: Prepared, now: () => number, deps: ExecuteDeps): Promise<CompanionResult> {
   const c = p.companion;
@@ -503,7 +508,7 @@ async function ask(run: Runner, cfg: LoomConfig, p: Prepared, now: () => number,
   const sessionDir = c.kind === "pi" && c.keepSession ? sessionDirOf(p) : undefined;
   const spec = buildCommand(c, cfg.workspace, { skillsDir: !c.internal && (c.tools?.length ?? 1) > 0 ? cfg.skillsDir : undefined, sessionDir });
   // extensions/wrapup.ts: told to report at 75% of the time limit, before it is killed.
-  const env = { ...spec.env, ...(sessionDir ? { LOOM_WRAPUP_AT: String(t0 + c.timeoutS * 750) } : {}) };
+  const env = { ...spec.env, ...noMemory(c), ...(sessionDir ? { LOOM_WRAPUP_AT: String(t0 + c.timeoutS * 750) } : {}) };
   let r = await run(spec.cmd, spec.args, { input: p.brief, timeoutMs: c.timeoutS * 1000, cwd: cfg.workspace, env });
   // A run the provider cut off (the implementer model's content_filter: 81 of 544 implementer runs, 2026-12-06..10; a dropped
   // connection) resumes its saved session instead of losing its work, up to twice, within the time limit.

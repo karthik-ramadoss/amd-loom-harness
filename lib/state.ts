@@ -44,7 +44,7 @@ export interface HarnessState {
   /** Main held by the strict quality gate (lib/numericgate.ts): the dev head that failed and the first failing release. */
   mainHold?: { devSha?: string; head: string; check: string; status: "fail" | "cannot"; firstBad?: string; detail: string; at: string };
   /** How the session was launched (model and flags), so loom-pi resume can start it again. */
-  launch?: { dir: string; launcherArgs: string[]; model?: string; thinking?: string };
+  launch?: { dir: string; launcherArgs: string[]; routing?: string; model?: string; thinking?: string };
   /** High-value leads already reported as left untried (once each). */
   staleLeads?: string[];
   /** When the own-ideas policy review was raised (once). */

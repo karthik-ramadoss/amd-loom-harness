@@ -199,7 +199,7 @@ test("pane new under a preset: a lane on its role's route, an overseer as a plai
   assert.match(lane.out, /q6-hc: kernel-implementation on worker \(agy, example-worker, xhigh\), preset balanced/);
   assert.match(s.calls().find((c) => c[1] === "run")[3], /q6-hc'$/, "no --cli and no model: the launcher resolves the route each time");
   const [e] = readRegistry(s.reg);
-  assert.deepEqual([e.cli, JSON.parse(e.env.LOOM_ROUTING)], ["agy", { preset: "balanced", role: "kernel-implementation", roles: {} }]);
+  assert.deepEqual([e.cli, JSON.parse(e.env.LOOM_ROUTING)], ["agy", { preset: "balanced", role: "kernel-implementation", roles: {}, dir: s.ws }]);
 
   const over = await at("new", "boss", s.ws, "--preset", "balanced", "--role", "overseer");
   assert.equal(over.code, 0, over.err);

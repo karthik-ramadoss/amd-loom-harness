@@ -84,8 +84,12 @@ without a role keeps its own model, and its companions run under the preset.
 
 The session is a run like any other: decided and held at the start, charged every few minutes from what its CLI recorded
 (tokens, GPU lock time, trials, wall time), and settled at its end. When a budget is spent the harness pauses the lane:
-the agent checkpoints, trials and nudges stop, everything is kept. `loom-pi resume` goes on once there is room; it grants
-none by itself.
+the agent checkpoints, trials and nudges stop, everything is kept. `loom-pi resume` goes on once there is room, under the
+routing the lane was started with; it grants none by itself. All sessions the lane has in one run (`/new`, `/resume`,
+`/clear`) are added up. A CLI that ends before its first request gives back what was held for it.
+
+What the command line says is passed on to whatever the lane starts, except its role, coverage and state: a lane started in
+another folder has its own.
 
 `pane new --role overseer` starts a plain pane on the overseer's route. It runs without the harness, so its use is not
 charged.
@@ -110,8 +114,9 @@ the same under every one of them.
 
 ## Review
 
-Work is reviewed by a model that did not write it: for a review role the models of the lane and of its implementer are
-excluded, and when no other may run the review is refused, not given to the author.
+Work is reviewed by a model that did not write it: for a review role every model that the lane and its implementer ran on
+since the champion was kept is excluded, also one set by hand when the registry knows it. When no other may run, the
+review is refused, not given to the author.
 
 `routing.review.paths` names the files trust rests on, by kind:
 
@@ -121,7 +126,7 @@ excluded, and when no other may run the review is refused, not given to the auth
 
 The kinds are verification-assumptions, correctness-meaning, trusted-boundary, acceptance-criteria, tolerance-weakening,
 hardware-model and inconclusive-to-rejection. `loom_try` and `loom_submit` wait until a review of exactly these bytes ends
-with `VERDICT: admit`; any later edit asks again.
+with `VERDICT: admit`; any later edit asks again. A submitted commit is judged by what it holds, not by the work tree.
 
 ## Adaptive
 
@@ -190,8 +195,8 @@ and is limited per task. A question that comes round to whoever asked it is refu
 ## Discovery rounds
 
 `loom_round` asks the preset's panel (`discovery.panel`) the same question separately: different models, each from another
-angle (first principles, hardware, prior work, other designs). They get verified facts only: a brief with a hypothesis or
-failed attempts is refused, since it would turn several answers into one. Answers stay outside the workspace until the last
+angle (first principles, hardware, prior work, other designs). They get verified facts only, without the notes kept in the
+workspace's memory: a brief with a hypothesis or failed attempts is refused, since it would turn several answers into one. Answers stay outside the workspace until the last
 is in. Then they are compared: ideas several models reached alone, ideas of one, ideas the records already have. New ones
 become open opportunities. Agreement is not evidence, and a round records no finding: a measurement or proof does.
 
@@ -239,7 +244,11 @@ nothing.)
 - Everything is off by default. `null` means this level sets no limit: wider limits and existing authorizations still
   apply.
 - The project replaces a preset's defaults; the command line (`--api-budget-usd`, `--gpu-budget-minutes`,
-  `--wall-budget-minutes`, `--max-experiments`) can only narrow.
+  `--wall-budget-minutes`, `--max-experiments`) can only narrow. Those flags limit the campaign. A lane without a named one
+  (`--campaign`, `routing.campaign`) is a campaign of its own, with everything it used so far; a new name starts at zero.
+- A day is a UTC day, and counts what was charged on it, whenever the run began.
+- Nobody knows beforehand how many tokens, minutes or experiments a run will use. A run may start while some are left, and
+  none starts once they are used up.
 - A run's expected cost is reserved before it starts, under a lock that all lanes of the machine share
   (`~/.cache/loom-harness/routing/budget.jsonl`, `$LOOM_ROUTING_DIR`), and replaced by what it used. What cannot be read
   keeps its reservation.

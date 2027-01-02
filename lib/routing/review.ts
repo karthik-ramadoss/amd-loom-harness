@@ -41,18 +41,27 @@ export function verdictOf(answer: string): "admit" | "object" | undefined {
   return [...answer.matchAll(/^\W*VERDICT:\W*(admit|object)\b/gim)].at(-1)?.[1].toLowerCase() as "admit" | "object" | undefined;
 }
 
-/** The trusted files that differ from the champion (or from the last commit without one), with what they hold now. */
-export async function trustedChanges(cfg: LoomConfig, git: Git): Promise<Trusted[]> {
+/**
+ * The trusted files that differ from the champion (or from the last commit without one), with what they hold now; or in
+ * `commit`, when that is what will be measured.
+ */
+export async function trustedChanges(cfg: LoomConfig, git: Git, commit?: string): Promise<Trusted[]> {
   const paths = (cfg.routing as ProjectRouting).review?.paths ?? {};
   const globs = Object.entries(paths).flatMap(([kind, ps]) => ps.map((p) => ({ kind: kind as ReviewKind, rx: globToRegExp(p) })));
   if (!globs.length || !(await git.isRepo().catch(() => false))) return [];
   const base = readState(cfg.stateDir).champion?.commit;
-  const changed = new Set([...(await git.changedFiles()), ...(base ? await git.changedBetween(base, "HEAD").catch(() => []) : [])]);
+  const kindOf = (f: string) => globs.find((g) => g.rx.test(f))?.kind;
+  const sha = (x: string | Buffer) => createHash("sha256").update(x).digest("hex");
+  if (commit) {
+    const files = (await git.changedBetween(base ?? "HEAD", commit)).filter(kindOf).sort();
+    return Promise.all(files.map(async (f) => ({ kind: kindOf(f)!, file: f, sha256: await git.readFile(commit, f).then((t) => (t === undefined ? "" : sha(t))) })));
+  }
+  const changed = new Set([...(await git.changedFiles(true)), ...(base ? await git.changedBetween(base, "HEAD").catch(() => []) : [])]);
   return [...changed].sort().flatMap((f) => {
-    const kind = globs.find((g) => g.rx.test(f))?.kind;
+    const kind = kindOf(f);
     if (!kind) return [];
     const full = path.join(cfg.workspace, f);
-    return [{ kind, file: f, sha256: fs.existsSync(full) ? createHash("sha256").update(fs.readFileSync(full)).digest("hex") : "" }];
+    return [{ kind, file: f, sha256: fs.existsSync(full) ? sha(fs.readFileSync(full)) : "" }];
   });
 }
 

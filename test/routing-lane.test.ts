@@ -16,10 +16,10 @@ import { defaultRunner } from "../lib/exec.ts";
 import { Git } from "../lib/git.ts";
 import { pending } from "../lib/inbox.ts";
 import { Ledger } from "../lib/ledger.ts";
-import { readPause } from "../lib/pause.ts";
+import { readPause, writePause } from "../lib/pause.ts";
 import { entries, readRows } from "../lib/routing/budget.ts";
-import { newAgentRouting, paneArgs, routingFlag } from "../lib/routing/lane.ts";
-import { chargeLane, giveOverride, laneRefusal, lastLaneRun, startLane, transitionText } from "../lib/routing/lanerun.ts";
+import { laneRouting, newAgentRouting, paneArgs, routingFlag } from "../lib/routing/lane.ts";
+import { abandonLane, chargeLane, giveOverride, laneRefusal, lastLaneRun, startLane, transitionText } from "../lib/routing/lanerun.ts";
 import { type Trusted, recordReview, reviewRefusal, trustedChanges, verdictOf } from "../lib/routing/review.ts";
 import { laneState } from "../lib/routing/run.ts";
 import { type SlotIo, openSlot, slotRouting } from "../lib/routing/slots.ts";
@@ -88,6 +88,53 @@ test("a lane's start is decided and held; its use is charged while it runs, and 
   assert.deepEqual(w.spent(), [["settled", 2]]);
   const o = w.rows().findLast((r) => r.type === "outcome") as any;
   assert.deepEqual([o.id, o.usd, o.wallMinutes, o.result], [d.id, 2, 120, "unknown"]);
+});
+
+test("the sessions of one run are added up, whoever charges next knows only its own", async () => {
+  const w = world({ preset: "premium", roles: { "kernel-implementation": { model: "astra", backend: "codex" } } });
+  const d = startLane(w.cfg, { ...LANE, model: "astra" }, w.io)!;
+  const counts = () => entries(readRows(w.io.budgetDir!), w.io.now!())[0].counts;
+  w.session("one", [[0.1, 1_000_000]]);
+  w.session("two", [[0.3, 2_000_000]]);
+  w.hours(1);
+  const charge = (ids: string[], final = false) => chargeLane(w.cfg, { id: d.id, session: { cli: "agy", ids }, final }, w.io);
+  await charge(["one"]);
+  assert.deepEqual([counts().usd, counts().specialists], [8, 1], "and it still counts as a frontier run");
+  await charge(["two"]);
+  assert.equal(counts().usd, 24);
+  await charge(["two"], true);
+  assert.deepEqual([counts().usd, counts().specialists], [24, 1]);
+});
+
+test("a move of the lane's state that somebody else's look brought in is told at the lane's next one", async () => {
+  const w = world({ preset: "adaptive" });
+  const d = startLane(w.cfg, LANE, w.io)!;
+  const first = (await chargeLane(w.cfg, { id: d.id }, w.io))!;
+  const s = slotRouting(w.cfg, w.io)!;
+  laneState(s.d, s.lane, undefined, [{ id: "scoped", ts: w.io.now!().toISOString(), kind: "scoped", by: "user", established: true, criteria: true, bounded: true }]);
+  const next = (await chargeLane(w.cfg, { id: d.id, seen: first.seen }, w.io))!;
+  assert.deepEqual(next.transitions.map((t) => [t.from, t.to]), [["triage", "exploit"]]);
+  assert.deepEqual((await chargeLane(w.cfg, { id: d.id, seen: next.seen }, w.io))!.transitions, [], "once");
+});
+
+test("a lane whose CLI ended before its first request holds nothing; one that asked anything keeps what was held", async () => {
+  const w = world({ preset: "balanced" });
+  const d = startLane(w.cfg, LANE, w.io)!;
+  assert.equal(await abandonLane(w.cfg, d.id, "agy", w.io), true);
+  assert.deepEqual(w.spent(), []);
+  const e = startLane(w.cfg, LANE, w.io)!;
+  w.session("mine", [[0.1, 1000]]);
+  assert.equal(await abandonLane(w.cfg, e.id, "agy", w.io), false);
+  assert.deepEqual(w.spent(), [["running", 1]]);
+});
+
+test("a lane with a review role starts in whatever state the lane is in, on the model its decision names", () => {
+  for (const role of ["scientific-review", "assumption-review", "strategic-review"])
+    for (const preference of ["economy", "balanced", "performance"]) {
+      const w = world({ preset: "adaptive", preference });
+      const route = laneRouting({ root: ROOT, rawCfg: { routing: w.cfg.routing }, flags: { role }, stateDir: w.cfg.stateDir, lane: slotRouting(w.cfg, w.io)!.lane, env: { PATH: "/bin", XDG_CONFIG_HOME: w.xdg }, home: w.base, exists: (f) => f.startsWith("/bin/") || fs.existsSync(f), read: (f) => fs.readFileSync(f, "utf-8") })!.route;
+      assert.equal(startLane(w.cfg, { role, model: route.model }, w.io)!.model, route.model, `${role}, ${preference}`);
+    }
 });
 
 test("a session that died stops counting as running, and its use stays charged", async () => {
@@ -287,8 +334,30 @@ test("--override-budget on a headless run: a lane without a role gives it to its
   assert.deepEqual([b.run, b.w.rows()], [undefined, []], "nothing was started");
 });
 
+test("a lane that fails to start gives its budget back, and loom-pi resume starts it under the routing it had", () => {
+  const w = world(undefined);
+  const bin = path.join(w.base, "bin");
+  const agentDir = path.join(w.base, ".pi", "agent");
+  const log = path.join(w.base, "starts");
+  for (const d of [bin, agentDir]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({ providers: { gw: { models: [{ id: "gpt-6.3-astra" }] } } }));
+  fs.writeFileSync(path.join(bin, "pi"), `#!/bin/sh\necho "$LOOM_ROUTING" >> ${log}\nexit 7\n`, { mode: 0o755 });
+  const run = (env: Record<string, string>, ...args: string[]) => spawnSync(path.join(ROOT, "bin", "loom-pi"), args, { cwd: w.ws, encoding: "utf-8", timeout: 60_000, env: { PATH: `${bin}:${process.env.PATH}`, HOME: w.base, XDG_CONFIG_HOME: w.xdg, LOOM_ROUTING_DIR: w.io.budgetDir!, ...env } });
+  const r = run({}, w.ws, "--preset", "balanced", "--role", "records", "--role-model", "records=astra@pi", "--api-budget-usd", "9");
+  assert.equal(r.status, 7, r.stderr);
+  assert.deepEqual([w.rows().map((x) => x.type), entries(readRows(w.io.budgetDir!), new Date())], [["decision", "outcome"], []]);
+  const ts = new Date().toISOString();
+  writePause(w.cfg.stateDir, { phase: "paused", requestedAt: ts, pausedAt: ts } as any);
+  // From an overseer's shell, whose own routing is not the lane's.
+  const again = run({ LOOM_ROUTING: JSON.stringify({ preset: "premium", role: "overseer" }) }, "resume", "--skip-checks");
+  assert.equal(again.status, 7, again.stderr);
+  const [first, second] = fs.readFileSync(log, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual([first.preset, first.role, first.budgets], ["balanced", "records", { campaign: { usd: 9 } }]);
+  assert.deepEqual(second, first);
+});
+
 /** The extension on a fake pi, in an environment of its own. */
-async function session(w: ReturnType<typeof world>, env: Record<string, string>, body: (h: { tool: any; tools: Record<string, any>; active: () => string[]; emit: (e: string) => Promise<void>; call: (tool: string) => Promise<any> }) => Promise<void>) {
+async function session(w: ReturnType<typeof world>, env: Record<string, string>, body: (h: { tool: any; tools: Record<string, any>; active: () => string[]; emit: (e: string, ev?: unknown) => Promise<void>; call: (tool: string, input?: unknown) => Promise<any> }) => Promise<void>) {
   const all = { XDG_CONFIG_HOME: w.xdg, LOOM_ROUTING_DIR: w.io.budgetDir!, PATH: path.join(w.base, "bin"), LOOM_HOSTED: undefined, LOOM_ROUTING: undefined, LOOM_ROUTING_RUN: undefined, ...env };
   const saved = Object.fromEntries(Object.keys(all).map((k) => [k, process.env[k]]));
   const put = (o: Record<string, string | undefined>) => Object.entries(o).forEach(([k, v]) => (v === undefined ? delete process.env[k] : (process.env[k] = v)));
@@ -301,11 +370,11 @@ async function session(w: ReturnType<typeof world>, env: Record<string, string>,
     const tools: Record<string, any> = {};
     routingExt({ on: (e: string, f: any) => void on.set(e, [...(on.get(e) ?? []), f]), registerTool: (t: any) => void (tools[t.name] = t), getActiveTools: () => active, setActiveTools: (t: string[]) => (active = t) } as any);
     const ctx = { cwd: w.ws, sessionManager: { getSessionId: () => "pi-1" }, ui: { notify() {} } };
-    const emit = async (e: string) => {
-      for (const f of on.get(e) ?? []) await f({}, ctx);
+    const emit = async (e: string, ev: unknown = {}) => {
+      for (const f of on.get(e) ?? []) await f(ev, ctx);
     };
     await emit("session_start");
-    const call = async (toolName: string) => (await Promise.all((on.get("tool_call") ?? []).map((f) => f({ toolName, input: {} }, ctx)))).find(Boolean) as any;
+    const call = async (toolName: string, input: unknown = {}) => (await Promise.all((on.get("tool_call") ?? []).map((f) => f({ toolName, input }, ctx)))).find(Boolean) as any;
     await body({ tool: tools.loom_handoff, tools, active: () => active, emit, call });
   } finally {
     put(saved);
@@ -339,6 +408,27 @@ test("the extension: a spent budget pauses the lane with its reason; a moved sta
   const [msg] = pending(m.cfg.stateDir);
   assert.equal(msg.from, "routing");
   assert.match(msg.text, /^Routing: exploit -> investigate: .*\n- explain what was unexpected[\s\S]*loom_handoff/);
+});
+
+test("the extension: another session in the lane goes on with its run, and only leaving ends it", async () => {
+  const w = world({ preset: "balanced" });
+  const d = startLane(w.cfg, LANE, { ...w.io, now: () => new Date() })!;
+  const ends = () => w.rows().filter((r) => r.type === "outcome").length;
+  await session(w, { LOOM_ROUTING_RUN: d.id }, async (h) => {
+    for (const reason of ["reload", "new", "resume", "fork"]) await h.emit("session_shutdown", { reason });
+    assert.equal(ends(), 0);
+    await h.emit("session_shutdown", { reason: "quit" });
+    assert.equal(ends(), 1);
+  });
+});
+
+test("loom_handoff: a reviewer the workspace replaced with a command of its own does not take it", async () => {
+  const w = world({ preset: "balanced", budgets: { lane: { usd: 1 } } });
+  fs.writeFileSync(path.join(w.ws, "loom-distro.json"), JSON.stringify({ workspace: ".", piModel: "gw/old", routing: w.cfg.routing, companions: { reviewer: { kind: "command", command: ["ask-me"] } } }));
+  await session(w, {}, async (h) => {
+    const r = await h.tool.execute("1", { role: "scientific-review", objective: "a faster step", question: "is the bound right?", deliverable: "a verdict", stop: ["the record does not say"], sources: ["bounds.md"] });
+    assert.match(r.content[0].text, /lane usd: 0 used or reserved of 1, 6 asked for/, "decided by the routing like any other");
+  });
 });
 
 test("loom_handoff: a sheet that is not ready, an unknown role and an escalation without records are refused before anything starts", async () => {
@@ -394,6 +484,25 @@ test("a trusted file that changed is not measured until another model admitted e
   await session(w, { PATH: `${path.join(w.base, "bin")}:${process.env.PATH}` }, async (h) => {
     assert.match((await h.call("loom_try")).reason, /need an independent review first/);
     assert.equal(await h.call("loom_profile"), undefined);
+  });
+
+  // A commit is judged by what it holds, not by the work tree; a new file in a new folder is a change too.
+  put("gates/tol.json", "1e-5");
+  fs.mkdirSync(path.join(w.ws, "gates", "new"));
+  put("gates/new/spec.json", "{}");
+  assert.deepEqual((await changed()).map((x) => x.file), ["gates/new/spec.json"]);
+  fs.rmSync(path.join(w.ws, "gates", "new"), { recursive: true });
+  git("checkout", "-q", "-b", "loose");
+  put("gates/tol.json", "1e-1");
+  git("commit", "-qam", "loosen");
+  const loose = git("rev-parse", "HEAD").toString().trim();
+  git("checkout", "-q", "-");
+  git("checkout", "-q", "--", ".");
+  assert.deepEqual(await changed(), []);
+  await session(w, { PATH: `${path.join(w.base, "bin")}:${process.env.PATH}` }, async (h) => {
+    assert.match((await h.call("loom_submit", { commit: loose })).reason, /gates\/tol\.json \(tolerance-weakening\): changed since its review/);
+    assert.match((await h.call("loom_submit", { commit: "no-such-commit" })).reason, /can't be told for commit no-such-commit/);
+    assert.equal(await h.call("loom_submit"), undefined);
   });
   assert.equal(verdictOf("no line"), undefined);
 });

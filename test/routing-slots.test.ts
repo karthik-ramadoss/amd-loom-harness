@@ -21,6 +21,7 @@ import { type SlotIo, SlotRefused, claudeResult, openSlot, slotModel } from "../
 import { appendRow, readDecisionRows } from "../lib/routing/store.ts";
 import { ask } from "../lib/scout.ts";
 import { sessionTurns } from "../lib/session-usage.ts";
+import { updateState } from "../lib/state.ts";
 import { tmp } from "./helpers.ts";
 
 const price = (input: number, output: number) => ({ input, output, cacheRead: input / 10, unit: "USD per 1M tokens", source: "test", date: "2027-01-01" });
@@ -112,7 +113,29 @@ test("the author's model does not review its own work", async () => {
   appendRow(w.cfg.stateDir, { type: "decision", ...lane.decision, id: "x", model: "opus" } as { type: "decision" } & Decision);
   const review = openSlot(w.cfg, { slot: "companion:reviewer", task: "review it" }, w.io)!;
   assert.notEqual(review.decision.model, "opus");
-  assert.deepEqual(review.decision.route?.excluded, ["opus"]);
+  assert.deepEqual(review.decision.route?.excluded, ["worker", "opus"], "both wrote some of it");
+});
+
+test("the authors: a lane's own model without a role, every model since the champion was kept, and an implementer set by hand", () => {
+  const excluded = (w: ReturnType<typeof world>) => openSlot(w.cfg, { slot: "companion:reviewer", task: "review it" }, w.io)!.decision.route?.excluded ?? [];
+  const free = world({ preset: "balanced" }, { agents: { cli: "claude", claude: { model: "claude-opus-5-6[1m]" } } });
+  assert.deepEqual(excluded(free), ["opus"]);
+  updateState(free.cfg.stateDir, (s) => void (s.launch = { dir: "", launcherArgs: [], model: "someone-else" }));
+  assert.deepEqual(excluded(free), [], "started on another model, which the registry does not know");
+
+  const w = world({ preset: "balanced" });
+  const ran = (id: string, model: string, hour: number) => appendRow(w.cfg.stateDir, { type: "decision", id, ts: `2027-01-01T0${hour}:00:00.000Z`, action: "run", slot: "lane", model } as any);
+  ran("1", "astra", 1);
+  ran("2", "opus", 2);
+  ran("3", "worker", 4);
+  ran("4", "strategist", 5);
+  appendRow(w.cfg.stateDir, { type: "outcome", id: "4", ts: "2027-01-01T05:00:01.000Z", result: "unknown", usd: 0, text: "did not start: pi ended before its first request" });
+  updateState(w.cfg.stateDir, (s) => void (s.champion = { label: "t1", hash: "h", metrics: {}, ts: "2027-01-01T03:00:00.000Z" }));
+  assert.deepEqual(excluded(w), ["opus", "worker"], "opus was still at work when the champion was kept; astra was not, and strategist never ran");
+  const byHand = world({ preset: "balanced" });
+  fs.mkdirSync(byHand.cfg.stateDir, { recursive: true });
+  fs.writeFileSync(path.join(byHand.cfg.stateDir, "companions.json"), JSON.stringify({ implementer: { kind: "pi", model: "gw/gpt-6.3-astra" } }));
+  assert.deepEqual(excluded(byHand), ["astra"]);
 });
 
 test("a companion set by hand, one with a command, and one of the workspace's own keep their setting", async () => {

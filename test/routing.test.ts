@@ -197,8 +197,18 @@ test("no preset, nothing routed: the launcher's plan is the same as before", () 
   const p = at(["--preset", "lite", "--role", "records", "--", "--thinking", "xhigh"]);
   assert.deepEqual([p.cli, p.route.model], ["agy", "worker"]);
   assert.equal(p.cmd, "/usr/bin/agy-xhigh");
-  assert.deepEqual(JSON.parse(p.env.LOOM_ROUTING), { preset: "lite", role: "records", roles: {} });
+  assert.deepEqual(JSON.parse(p.env.LOOM_ROUTING), { preset: "lite", role: "records", roles: {}, dir: "/w" });
   assert.match(p.notes.join("\n"), /routed: records -> worker@agy \(example-worker-xhigh, xhigh\), preset lite v1/);
+  // What the command line says reaches the companions of a lane without a role too; the workspace's preset is enough.
+  files["/w/loom-distro.json"] = JSON.stringify({ routing: { preset: "lite" } });
+  const free = at(["--api-budget-usd", "5", "--role-model", "records=worker"]);
+  assert.deepEqual([free.route, JSON.parse(free.env.LOOM_ROUTING)], [undefined, { roles: { records: { model: "worker" } }, budgets: { campaign: { usd: 5 } }, dir: "/w" }]);
+  // A role in the environment is the lane's own only when it was given to this folder.
+  files["/w/loom-distro.json"] = JSON.stringify({ routing: { preset: "lite", role: "records" } });
+  const from = (dir: string, role = "profiling") => at([], { PATH: "/usr/bin", ...userDir({ overlay: MACHINE }), LOOM_ROUTING: JSON.stringify({ preset: "lite", role, dir }) }).route.role;
+  assert.deepEqual([from("/elsewhere"), from("/w"), from("/w", "overseer")], ["records", "profiling", "records"]);
+  delete files["/w/loom-distro.json"];
+  assert.throws(() => at(["--api-budget-usd", "5"]), /routing options \(budgets\) need a preset/);
   const onPi = at(["--preset", "lite", "--role", "records", "--cli", "pi"]);
   assert.deepEqual([onPi.cli, onPi.args.slice(-4)], ["pi", ["--model", "gw/example-worker", "--thinking", "xhigh"]], "--cli is the role's CLI");
   assert.match(at(["--preset", "lite"]).notes.join("\n"), /no role .*not routed/);

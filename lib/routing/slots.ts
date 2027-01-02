@@ -13,12 +13,13 @@ import { priceTable } from "../cost.ts";
 import type { Runner } from "../exec.ts";
 import { workspaceTag } from "../lockroot.ts";
 import { type SessionRoots, sessionTurns } from "../session-usage.ts";
+import { readState } from "../state.ts";
 import { policyState } from "./adaptive.ts";
 import type { Decision, Request } from "./decide.ts";
 import type { Cost, Tokens } from "./economics.ts";
 import { type Probe, type Route, RouteError, inState, resolveRoute, routingContext, runtimeFromEnv } from "./resolve.ts";
 import { type RunDeps, type Used, cancel, finish, laneState, route } from "./run.ts";
-import type { Backend } from "./schema.ts";
+import type { Backend, Registry } from "./schema.ts";
 import { readDecisionRows } from "./store.ts";
 
 /** What a slot's command needs of its route. */
@@ -88,16 +89,42 @@ export function slotRouting(cfg: LoomConfig, io: SlotIo = {}): SlotRouting | und
 
 const modelOf = (r: Route): SlotModel => ({ backend: r.backend, model: r.cliModel, effort: r.effortPassed ? r.effort : "", level: r.effort, bin: r.bin, args: r.args });
 
-/** Who wrote what a review would read: the lane's own model and its implementer's. */
-export function authors(stateDir: string): string[] {
-  const ran = readDecisionRows(stateDir).flatMap((r) => (r.type === "decision" && (r as Decision).action === "run" ? [r as Decision] : []));
-  const last = (slot: string) => ran.findLast((x) => x.slot === slot)?.model;
-  return [...new Set([last("lane"), last("companion:implementer")].filter((m): m is string => !!m))];
+/** The registry's name of a model that a setting names by its id ("gw/gpt-x", "claude-x[1m]"). */
+function aliasOf(reg: Registry, id: string | undefined): string | undefined {
+  const plain = (x: string) => x.toLowerCase().replace(/\[[^\]]*\]$/, "").split("/").at(-1);
+  return id ? Object.entries(reg.models).find(([k, m]) => k === id || Object.values(m.backends ?? {}).some((b) => b?.model && plain(b.model) === plain(id)))?.[0] : undefined;
 }
 
-const asked = (s: SlotRouting, q: SlotAsk): Omit<Request, "id" | "ts"> => {
+/**
+ * Who wrote what a review would read: every model the lane and its implementer ran on since the champion was kept, and
+ * those whose model is set by hand, when the registry knows it.
+ */
+export function authors(cfg: LoomConfig, s: SlotRouting): string[] {
+  const rows = readDecisionRows(cfg.stateDir);
+  const state = readState(cfg.stateDir);
+  const never = new Set(rows.flatMap((r) => (r.type === "outcome" && r.text?.startsWith("did not start") ? [r.id] : [])));
+  const ran = (slot: string) => rows.flatMap((r) => (r.type === "decision" && r.action === "run" && r.slot === slot && !never.has(r.id) ? [r as Decision] : []));
+  // The run that was going on when the champion was kept went on after it.
+  const since = (ds: Decision[]) => ds.slice(Math.max(0, ds.findLastIndex((d) => d.ts < (state.champion?.ts ?? "")))).map((d) => d.model);
+  const lane = ran("lane");
+  const hand: Array<string | undefined> = [];
+  if (s.parent ? !lane.some((d) => d.id === s.parent) : !lane.length) {
+    const args = state.launch?.launcherArgs ?? [];
+    const cli = (args.includes("--cli") ? args[args.indexOf("--cli") + 1] : cfg.agents.cli) as "pi" | "claude" | "agy" | "codex";
+    hand.push(state.launch?.model ?? (cli === "pi" ? cfg.piModel : cfg.agents[cli]?.model));
+  }
+  try {
+    // Set with /companion, it keeps its model under a preset (extensions/companion.ts).
+    hand.push(JSON.parse(fs.readFileSync(path.join(cfg.stateDir, "companions.json"), "utf-8")).implementer?.model);
+  } catch {
+    // none is
+  }
+  return [...new Set([...since(lane), ...since(ran("companion:implementer")), ...hand.map((id) => aliasOf(s.d.ctx.registry, id))].filter((m): m is string => !!m))];
+}
+
+const asked = (cfg: LoomConfig, s: SlotRouting, q: SlotAsk): Omit<Request, "id" | "ts"> => {
   const role = q.role ?? s.d.ctx.roles.slots[q.slot];
-  return { ...q, lane: s.lane, project: s.project, ...(s.parent ? { parent: s.parent } : {}), ...(s.d.ctx.roles.roles[role]?.review ? { author: authors(s.d.stateDir) } : {}) };
+  return { ...q, lane: s.lane, project: s.project, ...(s.parent ? { parent: s.parent } : {}), ...(s.d.ctx.roles.roles[role]?.review ? { author: authors(cfg, s) } : {}) };
 };
 
 /** `role`: another than the slot's own (loom_handoff). */
@@ -112,7 +139,7 @@ export function slotModel(cfg: LoomConfig, slot: string, io: SlotIo = {}, as?: s
   const review = s.d.ctx.roles.roles[role].review;
   const state = review && scope?.state !== "discover" ? "validate" : scope && policyState(scope);
   try {
-    return modelOf(resolveRoute(state ? inState(s.d.ctx, state) : s.d.ctx, { role, slot, exclude: review ? authors(cfg.stateDir) : [] }));
+    return modelOf(resolveRoute(state ? inState(s.d.ctx, state) : s.d.ctx, { role, slot, exclude: review ? authors(cfg, s) : [] }));
   } catch (e) {
     if (e instanceof RouteError) return undefined; // the decision itself says it, when the slot runs
     throw e;
@@ -124,7 +151,7 @@ export function openSlot(cfg: LoomConfig, q: SlotAsk, io: SlotIo = {}): SlotRun 
   const s = slotRouting(cfg, io);
   // A companion of the workspace's own has no slot in the catalog.
   if (!s || !s.d.ctx.roles.slots[q.slot]) return undefined;
-  const decision = route(s.d, asked(s, q));
+  const decision = route(s.d, asked(cfg, s, q));
   if (decision.action !== "run" || !decision.route) throw new SlotRefused(decision);
   return { ...modelOf(decision.route), decision };
 }

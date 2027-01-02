@@ -269,7 +269,7 @@ export async function runRound(cfg: LoomConfig, run: Runner, round: Round, runs:
   const base = resolveCompanions(cfg).designer;
   const answers = await Promise.all(
     runs.map(async ({ seat, run: r }) => {
-      const c: Companion = { ...companionOn({ ...base, role: CHARTER, statePacket: false, context: [], cache: false }, r), run: r };
+      const c: Companion = { ...companionOn({ ...base, role: CHARTER, statePacket: false, context: [], memory: false, cache: false }, r), run: r };
       try {
         const p = await prepare(run, cfg, new Ledger(cfg.ledgerPath), c, { name: c.name, question: seatQuestion(round.brief, round.direction, seat.asks) });
         const own = path.join(sealed, `${seat.n}`);

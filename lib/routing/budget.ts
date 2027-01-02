@@ -45,6 +45,8 @@ export interface Entry {
   reserved: Amounts;
   /** What counts: the actual use once settled (the reservation where a part stayed unknown), else the reservation. */
   counts: Amounts;
+  /** The same by the UTC day it was charged on: a lane that runs for days counts on each. */
+  days: Record<string, Amounts>;
   state: "running" | "settled" | "lapsed";
   unknown: BudgetKey[];
   /** Some use was settled, at the end or while it runs. */
@@ -70,17 +72,27 @@ export function readRows(dir: string): BudgetRow[] {
 /** A run charged while it goes on counts as running this long after its last charge (a session that died stops counting). */
 const RUNNING_MS = 2 * 3_600_000;
 
+const dayOf = (ts: string) => ts.slice(0, 10);
+
+/** What a charge adds to its day: what it says so far, less what was charged before. */
+function charged(e: Entry, counts: Amounts, ts: string): Record<string, Amounts> {
+  const days = e.charged ? { ...e.days } : {};
+  const day: Amounts = { ...(days[dayOf(ts)] ?? {}) };
+  for (const k of new Set([...Object.keys(counts), ...(e.charged ? Object.keys(e.counts) : [])]) as Set<keyof Amounts>) day[k] = (day[k] ?? 0) + (counts[k] ?? 0) - (e.charged ? (e.counts[k] ?? 0) : 0);
+  return { ...days, [dayOf(ts)]: day };
+}
+
 export function entries(rows: BudgetRow[], now: Date): Entry[] {
   const by = new Map<string, Entry>();
   for (const r of rows) {
-    if (r.type === "reserve") by.set(r.id, { id: r.id, ts: r.ts, owner: r.owner, model: r.model, frontier: !!r.frontier, discovery: !!r.discovery, exploration: !!r.exploration, reserved: r.amounts, counts: r.amounts, state: Date.parse(r.expiresAt) <= now.getTime() ? "lapsed" : "running", unknown: [] });
+    if (r.type === "reserve") by.set(r.id, { id: r.id, ts: r.ts, owner: r.owner, model: r.model, frontier: !!r.frontier, discovery: !!r.discovery, exploration: !!r.exploration, reserved: r.amounts, counts: r.amounts, days: { [dayOf(r.ts)]: r.amounts }, state: Date.parse(r.expiresAt) <= now.getTime() ? "lapsed" : "running", unknown: [] });
     else if (r.type === "release") by.delete(r.id);
     else {
       const e = by.get(r.id);
       if (!e) continue;
       const counts: Amounts = { ...r.amounts };
       for (const k of r.unknown ?? []) if (k !== "concurrent" && e.reserved[k] !== undefined) counts[k] = e.reserved[k];
-      by.set(r.id, { ...e, counts, state: r.running && now.getTime() - Date.parse(r.ts) < RUNNING_MS ? "running" : "settled", unknown: r.unknown ?? [], charged: true });
+      by.set(r.id, { ...e, counts, days: charged(e, counts, r.ts), state: r.running && now.getTime() - Date.parse(r.ts) < RUNNING_MS ? "running" : "settled", unknown: r.unknown ?? [], charged: true });
     }
   }
   return [...by.values()];
@@ -142,10 +154,15 @@ export interface Refusal {
   why: string;
 }
 
-const belongs = (e: Entry, o: Owner, level: BudgetLevel, day: string): boolean => {
-  if (level === "day") return e.ts.slice(0, 10) === day && (o.project ? e.owner.project === o.project : e.owner.lane === o.lane);
-  return o[level] !== undefined && e.owner[level] === o[level];
-};
+/** Budget keys that runs use up; the others limit what may start. */
+export const CONSUMED = new Set<BudgetKey>(["usd", "inputTokens", "outputTokens", "gpuMinutes", "experiments", "wallMinutes", "quota"]);
+
+/** The entries a level's limits concern. A lane in no named campaign is a campaign of its own. */
+function within(all: Entry[], o: Owner, level: BudgetLevel, day: string): Entry[] {
+  if (level === "day") return all.filter((e) => (e.days[day] || e.state === "running") && (o.project ? e.owner.project === o.project : e.owner.lane === o.lane)).map((e) => ({ ...e, counts: e.days[day] ?? {} }));
+  const of = (x: Owner) => (level === "campaign" ? (x.campaign ?? `lane ${x.lane}`) : x[level]);
+  return of(o) === undefined ? [] : all.filter((e) => of(e.owner) === of(o));
+}
 
 const sum = (es: Entry[], k: BudgetKey): number => (k === "concurrent" ? es.filter((e) => e.state === "running").length : es.reduce((a, e) => a + (e.counts[k] ?? 0), 0));
 
@@ -155,7 +172,7 @@ export function check(all: Entry[], ask: Ask, limits: Budgets, policy: Policy = 
   const day = ask.ts.slice(0, 10);
   const n = (x: number) => Number(x.toFixed(3)).toString();
   for (const level of BUDGET_LEVELS) {
-    const mine = all.filter((e) => belongs(e, ask.owner, level, day));
+    const mine = within(all, ask.owner, level, day);
     for (const [key, limit] of Object.entries(limits[level] ?? {}) as Array<[BudgetKey, number | null]>) {
       if (limit === null || limit === undefined) continue;
       if (ask.unknown?.includes(key)) {
@@ -163,8 +180,12 @@ export function check(all: Entry[], ask: Ask, limits: Budgets, policy: Policy = 
         continue;
       }
       const asked = key === "concurrent" ? 1 : (ask.amounts[key] ?? 0);
-      if (!asked) continue;
       const used = sum(mine, key);
+      if (!asked) {
+        // Nobody can say how many tokens or minutes a model's run will use: it may start while there is some left.
+        if (ask.model && CONSUMED.has(key) && used > 0 && used >= limit) out.push({ level, key, limit, used, asked, why: `${level} ${key}: ${n(used)} used of ${n(limit)}, nothing is left` });
+        continue;
+      }
       if (used + asked > limit + 1e-9) {
         out.push({ level, key, limit, used, asked, why: `${level} ${key}: ${n(used)} used or reserved of ${n(limit)}, ${n(asked)} asked for` });
         continue;
@@ -227,7 +248,7 @@ export interface Remaining {
 export function remaining(all: Entry[], owner: Owner, limits: Budgets, now: Date): Remaining[] {
   const day = now.toISOString().slice(0, 10);
   return BUDGET_LEVELS.flatMap((level) => {
-    const mine = all.filter((e) => belongs(e, owner, level, day));
+    const mine = within(all, owner, level, day);
     return (Object.entries(limits[level] ?? {}) as Array<[BudgetKey, number | null]>).flatMap(([key, limit]) => {
       if (limit === null || limit === undefined) return [];
       const used = key === "concurrent" ? 0 : sum(mine.filter((e) => e.state === "settled"), key);

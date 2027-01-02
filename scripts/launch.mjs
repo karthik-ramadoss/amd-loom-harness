@@ -15,7 +15,7 @@ import { laneArgs, laneCfg, laneConflicts, laneSettings } from "../lib/laneisola
 import { readConfigRaw } from "../lib/config.ts";
 import { AGENT_CLIS } from "../lib/host/agentscfg.ts";
 import { workspaceTag } from "../lib/lockroot.ts";
-import { laneRouting, newAgentRouting, paneArgs, routedAgents, routedPiArgs, routingFlag, runtimeRouting } from "../lib/routing/lane.ts";
+import { carried, laneRouting, newAgentRouting, paneArgs, routedAgents, routedPiArgs, routingFlag, runtimeRouting } from "../lib/routing/lane.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -387,7 +387,7 @@ export function plan(opts, env, cwd, { exists = fs.existsSync, home = os.homedir
   const skills = path.join(ROOT, "skills");
   if (exists(skills)) args.push("--skill", skills);
   // Without a role the lane keeps its own model, and its companions still run under the preset.
-  const runEnv = { LOOM_DISTRO_ROOT: ROOT, ...(routed ? routed.env : opts.routing?.preset ? { LOOM_ROUTING: JSON.stringify(runtimeRouting(opts.routing, env)) } : {}) };
+  const runEnv = { LOOM_DISTRO_ROOT: ROOT, ...(routed ? routed.env : carried(runtimeRouting(opts.routing, env, workspace), { dir: workspace, preset: rawCfg?.routing?.preset, flags: opts.routing })) };
   if (opts.excludeTools) runEnv.LOOM_EXCLUDE_TOOLS = opts.excludeTools;
   if (opts.agent) runEnv.LOOM_DISTRO_AGENT = opts.agent;
   if (Object.keys(opts.companions ?? {}).length) runEnv.LOOM_DISTRO_COMPANIONS = JSON.stringify(opts.companions);
@@ -959,7 +959,7 @@ async function loadLib() {
 }
 
 /** How this session was started, so `loom-pi resume` can start it again (model and lasting flags only). */
-function recordLaunch(lib, workspace, argv, opts) {
+function recordLaunch(lib, p, argv, opts) {
   const pick = (flag) => {
     const i = opts.piArgs.indexOf(flag);
     return i >= 0 ? opts.piArgs[i + 1] : undefined;
@@ -971,9 +971,9 @@ function recordLaunch(lib, workspace, argv, opts) {
     if (["--agent", "--companion", "--cli"].includes(pre[i])) keep.push(pre[i], pre[++i]);
     else if (["--isolated", "--copy-models"].includes(pre[i])) keep.push(pre[i]);
   }
-  const cfg = lib.loadConfig(workspace);
+  const cfg = lib.loadConfig(p.cwd);
   lib.updateState(cfg.stateDir, (s) => {
-    s.launch = { dir: workspace, launcherArgs: keep, model: pick("--model"), thinking: pick("--thinking") };
+    s.launch = { dir: p.cwd, launcherArgs: keep, ...(p.env.LOOM_ROUTING ? { routing: p.env.LOOM_ROUTING } : {}), model: pick("--model"), thinking: pick("--thinking") };
   });
 }
 
@@ -998,7 +998,8 @@ async function doPauseResume(opts, cwd) {
   const l = readState(cfg.stateDir).launch;
   if (!l) return void console.log("No recorded launch: start the session yourself (loom-pi <workspace> -- --continue ...).");
   const args = [path.join(ROOT, "scripts", "launch.mjs"), l.dir, ...l.launcherArgs, "--", ...(l.model ? ["--model", l.model] : []), ...(l.thinking ? ["--thinking", l.thinking] : []), "--continue"];
-  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", ...args], { cwd: l.dir, stdio: "inherit" });
+  // Under the routing it was started with, not that of the shell it is resumed from.
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", ...args], { cwd: l.dir, stdio: "inherit", env: { ...process.env, LOOM_ROUTING: l.routing, LOOM_ROUTING_RUN: undefined } });
   child.on("exit", (code) => process.exit(code ?? 0));
 }
 
@@ -1120,7 +1121,7 @@ async function doHeadless(opts, cwd) {
   if (!taskArg) throw new Error("headless needs a task: loom-pi headless \"optimize decode\" or @task.md");
   const task = taskArg.startsWith("@") ? fs.readFileSync(path.resolve(cwd, taskArg.slice(1)), "utf-8") : taskArg;
   // One task in pi's JSON mode, whatever CLI the workspace's lane runs on.
-  const { routeStart } = await laneStart(opts, cwd);
+  const { routeStart, routeEnd } = await laneStart(opts, cwd);
   const p = plan({ ...opts, cli: "pi" }, process.env, cwd);
   const cfg = lib.loadConfig(p.cwd);
   routeStart(p, { LOOM_DISTRO_HEADLESS: "1" });
@@ -1152,6 +1153,7 @@ async function doHeadless(opts, cwd) {
       if (e.type === "tool_execution_start") console.error(`  ${e.toolName}: ${String(e.args?.command ?? e.args?.path ?? e.args?.lever ?? "").split("\n")[0].slice(0, 110)}`);
     },
   });
+  await routeEnd(p, { LOOM_DISTRO_HEADLESS: "1" });
   ledger.append({ kind: "task", label: "headless", verdict: r.status, text: String(r.result?.summary ?? "").slice(0, 400), metrics: { sessions: r.sessions, tool_calls: r.toolCalls, output_tokens: r.outputTokens, seconds: Math.round(r.seconds) } });
   console.log(JSON.stringify(r));
   process.exitCode = r.status === "ok" ? 0 : r.status === "failed" || r.status === "stopped" ? 1 : 3;
@@ -1215,7 +1217,7 @@ async function laneStart(opts, cwd) {
   const L = await import("../lib/routing/lanerun.ts");
   const { RUN_ENV, slotRouting } = await import("../lib/routing/slots.ts");
   const dir = findWorkspace(opts.dir ? path.resolve(cwd, opts.dir) : cwd);
-  const env = { ...process.env, LOOM_ROUTING: JSON.stringify(runtimeRouting(opts.routing, process.env)) };
+  const env = { ...process.env, LOOM_ROUTING: JSON.stringify(runtimeRouting(opts.routing, process.env, dir)) };
   L.syncLane(loadConfig(dir), { env });
   return {
     routeStart: (p, more = {}) => {
@@ -1230,10 +1232,15 @@ async function laneStart(opts, cwd) {
       const d = L.startLane(loadConfig(p.cwd), { role: p.route.role, model: p.route.model, coverage: p.route.coverage, ...(opts.overrideBudget ? { override: {} } : {}) }, io);
       if (d) p.env[RUN_ENV] = d.id;
     },
+    // A start that failed, or a CLI that ended before its first request, holds no budget.
+    routeEnd: async (p, more = {}) => {
+      const io = { env: { ...process.env, ...p.env, ...more } };
+      if (p.route) await L.abandonLane(loadConfig(p.cwd), p.env[RUN_ENV], p.cli, io).catch((e) => console.error(`loom-pi: the lane's budget: ${e.message}`));
+    },
   };
 }
 
-async function runOn(p) {
+async function runOn(p, ended) {
   const { loadConfig } = await import("../lib/config.ts");
   const { emitEvent } = await import("../lib/events.ts");
   const { defaultRunner } = await import("../lib/exec.ts");
@@ -1244,7 +1251,9 @@ async function runOn(p) {
   const git = new Git(defaultRunner, cfg.workspace, cfg.source);
   // agy's plugin is generated in the lane's folder: never part of a snapshot or a commit.
   if (p.cli === "agy" && (await git.isRepo().catch(() => false))) await git.excludeLocally(`.agents/plugins/${PLUGIN}`);
-  process.exit(await runHosted(await hostedFor(p), { root: ROOT, workspace: p.cwd, stateDir: cfg.stateDir, cli: p.cli, env: { ...process.env, ...p.env }, onCrash: (why) => emitEvent(cfg, "incident", why) }));
+  const code = await runHosted(await hostedFor(p), { root: ROOT, workspace: p.cwd, stateDir: cfg.stateDir, cli: p.cli, env: { ...process.env, ...p.env }, onCrash: (why) => emitEvent(cfg, "incident", why) });
+  await ended(p);
+  process.exit(code);
 }
 
 export async function main(argv) {
@@ -2102,7 +2111,7 @@ export async function main(argv) {
     }
     return;
   }
-  const { routeStart } = opts.dryRun ? {} : await laneStart(opts, cwd);
+  const { routeStart, routeEnd } = opts.dryRun ? {} : await laneStart(opts, cwd);
   const p = plan(opts, process.env, cwd);
   for (const n of p.notes) console.error(`loom-pi: ${n}`);
   if (opts.dryRun && p.cli !== "pi") {
@@ -2125,16 +2134,21 @@ export async function main(argv) {
     if (opts.copyModels && !fs.existsSync(mf) && fs.existsSync(src)) fs.copyFileSync(src, mf);
   }
   routeStart(p);
-  applyState(await loadLib(), p.cwd, p.state);
-  recordLaunch(await loadLib(), p.cwd, argv, opts);
-  if (p.env.TMPDIR) fs.mkdirSync(p.env.TMPDIR, { recursive: true });
-  if (p.cli !== "pi") return runOn(p);
-  const agentDir = p.env.PI_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
-  await ensureCompactionOwner(p.cwd, agentDir);
-  const laneLoaded = (await loadLib()).loadConfig(p.cwd);
-  ensureLaneIsolation(p.cwd, agentDir, laneLoaded.lane, { stateDir: laneLoaded.stateDir });
+  try {
+    applyState(await loadLib(), p.cwd, p.state);
+    recordLaunch(await loadLib(), p, argv, opts);
+    if (p.env.TMPDIR) fs.mkdirSync(p.env.TMPDIR, { recursive: true });
+    if (p.cli !== "pi") return await runOn(p, routeEnd);
+    const agentDir = p.env.PI_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
+    await ensureCompactionOwner(p.cwd, agentDir);
+    const laneLoaded = (await loadLib()).loadConfig(p.cwd);
+    ensureLaneIsolation(p.cwd, agentDir, laneLoaded.lane, { stateDir: laneLoaded.stateDir });
+  } catch (e) {
+    await routeEnd(p);
+    throw e;
+  }
   const child = spawn(p.cmd, p.args, { cwd: p.cwd, env: { ...process.env, ...p.env }, stdio: "inherit" });
-  child.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
+  child.on("exit", (code, signal) => void routeEnd(p).finally(() => process.exit(code ?? (signal ? 1 : 0))));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv[2] === "box-setup") {

@@ -319,7 +319,7 @@ export function simulate(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     const outcome = same ? outcomes.get(d.id) : undefined;
     out.push({ was: d, now, same, ...(outcome ? { outcome } : {}) });
     if (!r.ask) continue;
-    const e: Entry = { id: d.id, ts: d.ts, owner: r.ask.owner, model: r.ask.model, frontier: !!r.ask.frontier, discovery: !!r.ask.discovery, exploration: !!r.ask.exploration, reserved: r.ask.amounts, counts: r.ask.amounts, state: "running", unknown: [] };
+    const e: Entry = { id: d.id, ts: d.ts, owner: r.ask.owner, model: r.ask.model, frontier: !!r.ask.frontier, discovery: !!r.ask.discovery, exploration: !!r.ask.exploration, reserved: r.ask.amounts, counts: r.ask.amounts, days: { [d.ts.slice(0, 10)]: r.ask.amounts }, state: "running", unknown: [] };
     entries.push(e);
     const end = outcomes.get(d.id);
     if (!end) continue;
@@ -328,6 +328,7 @@ export function simulate(o: { ctx: RoutingContext; prices: (alias: string) => Pr
       done: () => {
         e.state = "settled";
         if (outcome) e.counts = { ...r.ask!.amounts, ...(typeof outcome.usd === "number" ? { usd: outcome.usd } : {}), ...(outcome.gpuMinutes !== undefined ? { gpuMinutes: outcome.gpuMinutes } : {}), ...(outcome.experiments !== undefined ? { experiments: outcome.experiments } : {}) };
+        e.days = { [end.ts.slice(0, 10)]: e.counts };
         if (outcome && now.model) observations.push({ model: now.model, role: now.role, usd: outcome.usd, coverage: now.coverage ?? "B", state: now.state, useful: outcome.result === "unknown" ? undefined : outcome.result === "useful" });
         if (now.action === "run" && cfg) feed(key, d.lane, d.request.family, [{ id: `run:${d.id}`, ts: end.ts, kind: "assignment-ended", by: "harness", model: now.model }], d.ts);
       },

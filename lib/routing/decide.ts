@@ -44,6 +44,8 @@ export interface Request {
   fixed?: boolean;
   /** A seat of a discovery round (lib/routing/rounds.ts): its panel names the model. */
   seat?: { round: string; model: string };
+  /** The operator's override of the budgets, and the run it was given to. Only the store says so, never who asks. */
+  override?: { run: string; reason?: string };
 }
 
 export interface Alternative {
@@ -103,6 +105,8 @@ export interface DecideDeps {
   observations: Observation[];
   entries: Entry[];
   prices: (alias: string) => PricedModel | undefined;
+  /** The deadline that has passed, when one has (run.ts pastDeadline). */
+  late?: string;
 }
 
 export const taskKey = (task: string): string => createHash("sha256").update(task.toLowerCase().replace(/[^a-z0-9@]+/g, " ").trim()).digest("hex").slice(0, 12);
@@ -125,6 +129,18 @@ export function budgetPolicy(ctx: RoutingContext): { limits: Budgets; notes: str
   return { limits, notes, policy: { ...(a ? { reserveFraction: a.frontier.reserveFraction, discoveryFraction: a.exploration.discoveryFraction, explorationFraction: a.exploration.budgetFraction } : {}), ...(cc?.perModel ? { perModel: cc.perModel } : {}), ...(cc?.workers !== undefined ? { workers: cc.workers } : {}) }, frontier };
 }
 
+/**
+ * The budgets a run is held to. Under the operator's override only what protects the machine and the providers stays: how
+ * many runs go at once. Its use is recorded and counts for every run without an override.
+ */
+export function budgetOf(ctx: RoutingContext, override: Request["override"]): ReturnType<typeof budgetPolicy> {
+  const bp = budgetPolicy(ctx);
+  if (!override) return bp;
+  const limits = Object.fromEntries(Object.entries(bp.limits).flatMap(([level, l]) => (typeof l?.concurrent === "number" ? [[level, { concurrent: l.concurrent }]] : []))) as Budgets;
+  const { perModel, workers } = bp.policy;
+  return { ...bp, limits, notes: [`the operator overrides the budgets for ${override.run}${override.reason ? ` (${override.reason})` : ""}: no spending limit holds this run, and its use is still counted`], policy: { ...(perModel ? { perModel } : {}), ...(workers !== undefined ? { workers } : {}) } };
+}
+
 /** The chain of assignments that led to one, nearest first. */
 function ancestors(past: Decision[], id: string | undefined): Decision[] {
   const by = new Map(past.map((d) => [d.id, d]));
@@ -139,7 +155,10 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   const pref = a && d.ctx.adaptive ? a.preferences[d.ctx.adaptive.preference] : undefined;
   const role = q.role ?? d.ctx.roles.slots[q.slot ?? ""] ?? "?";
   const cat = d.ctx.roles.roles[role];
-  const bp = budgetPolicy(d.ctx);
+  const bp = budgetOf(d.ctx, q.override);
+  // A lane that rests only on its budget works on for an overridden run, in the state it rested from.
+  const rest = q.override && d.scope?.rest?.reason === "budget" ? d.scope.rest : undefined;
+  const s = rest ? { ...d.scope!, state: rest.from, specialists: rest.resume?.specialists ?? 0 } : d.scope;
   const owner: Owner = { assignment: q.id, lane: q.lane, ...(q.family ? { hypothesis: `${q.lane}/${q.family}` } : q.approach ? { hypothesis: `${q.lane}/${q.approach}` } : {}), ...(q.campaign ? { campaign: q.campaign } : {}), ...(q.project ? { project: q.project } : {}) };
   const base: Decision = {
     id: q.id,
@@ -156,11 +175,11 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     task: q.task.slice(0, 300),
     taskKey: taskKey(q.task),
     ...(q.approach ? { approach: q.approach } : {}),
-    ...(d.scope ? { state: d.scope.state } : {}),
+    ...(s ? { state: s.state } : {}),
     preset: (d.ctx.adaptive?.preset ?? d.ctx.preset).name,
     ...(d.ctx.adaptive ? { preference: d.ctx.adaptive.preference } : {}),
     alternatives: [],
-    remaining: remaining(d.entries, owner, bp.limits, new Date(q.ts)),
+    remaining: remaining(d.entries, owner, budgetPolicy(d.ctx).limits, new Date(q.ts)),
     config: d.ctx.hash,
     request: q,
   };
@@ -169,9 +188,10 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   if (!cat) return refuse(`no role ${role} in the catalog`);
 
   const why: string[] = [...bp.notes];
-  const s = d.scope;
   // 1. Nothing runs in a scope at rest: paused, blocked, exhausted or proven optimal.
   if (a && s && resting(s.state)) return refuse(`${s.state}${s.rest?.reason ? ` (${s.rest.reason})` : ""} since ${s.rest?.since}: ${s.rest?.condition}`);
+
+  if (d.late) return refuse(d.late);
 
   // 2. A tool that can answer comes before any model.
   if (a?.routing.deterministicFirst && q.kind && a.deterministic.kinds.includes(q.kind)) {

@@ -18,8 +18,8 @@ import { type Tokens, costOf } from "./economics.ts";
 import { nextSteps } from "./report.ts";
 import type { BudgetKey, Coverage } from "./schema.ts";
 import { type SlotIo, type SlotRouting, SlotRefused, slotRouting } from "./slots.ts";
-import { cancel, finish, laneState, preview, prices, route } from "./run.ts";
-import { readDecisionRows } from "./store.ts";
+import { cancel, finish, laneState, pastDeadline, preview, prices, route } from "./run.ts";
+import { type StoreRow, appendRow, overrideFor, readDecisionRows } from "./store.ts";
 
 /** What a lane session is: its CLI and that CLI's ids for it (a cleared or resumed session gets another). */
 export interface LaneSession {
@@ -27,7 +27,14 @@ export interface LaneSession {
   ids: string[];
 }
 
-const laneAsk = (s: SlotRouting, o: { role: string; coverage?: Coverage }) => ({ lane: s.lane, project: s.project, slot: "lane", role: o.role, ...(o.coverage ? { coverage: o.coverage } : {}), task: `lane session: ${o.role}`, fixed: true });
+/** `override`: the operator lets this session, and what it starts, go past the budgets. */
+export interface LaneStart {
+  role: string;
+  coverage?: Coverage;
+  override?: { reason?: string };
+}
+
+const laneAsk = (s: SlotRouting, o: LaneStart) => ({ lane: s.lane, project: s.project, slot: "lane", role: o.role, ...(o.coverage ? { coverage: o.coverage } : {}), task: `lane session: ${o.role}`, fixed: true });
 
 /** Bring a lane's state up to date before its route is resolved from it. */
 export function syncLane(cfg: LoomConfig, io: SlotIo = {}): void {
@@ -36,17 +43,18 @@ export function syncLane(cfg: LoomConfig, io: SlotIo = {}): void {
 }
 
 /** Why a lane may not start now, or undefined: asked before a pane is opened for it. Nothing is held. */
-export function laneRefusal(cfg: LoomConfig, o: { role: string; coverage?: Coverage }, io: SlotIo = {}): string | undefined {
+export function laneRefusal(cfg: LoomConfig, o: LaneStart, io: SlotIo = {}): string | undefined {
   const s = slotRouting(cfg, io);
-  const d = s && preview(s.d, laneAsk(s, o));
+  const d = s && preview(s.d, { ...laneAsk(s, o), ...(o.override ? { override: { run: "preview", ...o.override } } : {}) });
   return d && d.action !== "run" ? d.reasons.join("; ") : undefined;
 }
 
 /** Decide a lane's start and hold its budget. Throws SlotRefused; undefined when the workspace is not routed. */
-export function startLane(cfg: LoomConfig, o: { role: string; model: string; coverage?: Coverage }, io: SlotIo = {}): Decision | undefined {
+export function startLane(cfg: LoomConfig, o: LaneStart & { model: string }, io: SlotIo = {}): Decision | undefined {
   const s = slotRouting(cfg, io);
   if (!s) return undefined;
-  const d = route(s.d, laneAsk(s, o));
+  const id = o.override ? giveOverride(cfg, { reason: o.override.reason }, io) : undefined;
+  const d = route(s.d, { ...laneAsk(s, o), ...(id ? { id, override: { run: id, ...o.override } } : {}) });
   if (d.action !== "run") throw new SlotRefused(d);
   if (d.model !== o.model) {
     cancel(s.d, d, `the launcher had chosen ${o.model}`);
@@ -54,6 +62,20 @@ export function startLane(cfg: LoomConfig, o: { role: string; model: string; cov
   }
   return d;
 }
+
+/**
+ * The operator's override: given to a run that is going on (`id`), or to one about to start, whose id it returns. It
+ * lasts as long as that run.
+ */
+export function giveOverride(cfg: Pick<LoomConfig, "stateDir">, o: { id?: string; reason?: string; off?: boolean }, io: SlotIo = {}): string {
+  const now = io.now?.() ?? new Date();
+  const id = o.id ?? io.newId?.() ?? `r${now.getTime().toString(36)}-${process.pid.toString(36)}`;
+  appendRow(cfg.stateDir, { type: "override", id, ts: now.toISOString(), by: "user", ...(o.reason ? { reason: o.reason } : {}), ...(o.off ? { off: true } : {}) });
+  return id;
+}
+
+/** A lane's session: its last start. */
+export const lastLaneRun = (rows: StoreRow[]): Decision | undefined => rows.findLast((r) => r.type === "decision" && r.slot === "lane" && r.action === "run") as Decision | undefined;
 
 /** What the session used since its decision: a resumed session's earlier requests belong to an earlier one. */
 async function laneUse(cfg: LoomConfig, d: Decision, ses: LaneSession | undefined, now: Date, io: SlotIo): Promise<{ requests?: Tokens[]; wallMinutes: number; experiments: number; gpuMinutes: number }> {
@@ -102,6 +124,8 @@ export async function chargeLane(cfg: LoomConfig, o: { id?: string; session?: La
   const ts = now.toISOString();
   const dir = io.budgetDir ?? routingDir(io.env, io.home);
   const d = o.id ? decisionOf(cfg, o.id) : undefined;
+  const rows = readDecisionRows(cfg.stateDir);
+  const held = d?.action === "run" && !overrideFor(rows, d.id);
   let spent: string | undefined;
   if (d?.action === "run") {
     const use = await laneUse(cfg, d, o.session, now, io);
@@ -117,9 +141,10 @@ export async function chargeLane(cfg: LoomConfig, o: { id?: string; session?: La
       settle(dir, d.id, ts, amounts, { ...(amounts.usd === undefined ? { unknown: ["usd"] as BudgetKey[] } : {}), running: true });
     }
     const r = spentOf(s, d, now, dir);
-    if (r) spent = `${r.level} ${r.key}: ${Number((r.used + r.reserved).toFixed(2))} of ${r.limit} used`;
+    if (r && held) spent = `${r.level} ${r.key}: ${Number((r.used + r.reserved).toFixed(2))} of ${r.limit} used`;
   }
   let step = laneState(s.d, s.lane);
+  if (held) spent ??= pastDeadline(s.d.ctx, { scope: step?.scope, past: rows.flatMap((r) => (r.type === "decision" ? [r as Decision] : [])), lane: s.lane, ts });
   if (spent && step && !resting(step.scope.state)) step = laneState(s.d, s.lane, undefined, [{ id: `paused:${d!.id}:${ts}`, ts, kind: "paused", by: "harness", cause: `budget: ${spent}`, text: `budget: ${spent}` }]);
   return { ...(spent ? { spent } : {}), transitions: step?.transitions ?? [], next: step ? nextSteps(step.scope, false, openOpportunities(readCampaign(cfg.stateDir)).length) : [] };
 }

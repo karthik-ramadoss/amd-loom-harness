@@ -35,7 +35,20 @@ export interface Outcome {
   refs?: string[];
 }
 
-export type StoreRow = ({ type: "decision" } & import("./decide.ts").Decision) | Outcome | ({ type: "transition"; scope: string; config?: string } & Transition);
+/**
+ * The operator lets one run, and the runs it starts, go past the budgets (docs/routing.md "Overriding a budget"). `id`:
+ * the lane session's decision, or a name of its own for a lane without one. `off`: taken back.
+ */
+export interface Override {
+  type: "override";
+  id: string;
+  ts: string;
+  by: "user";
+  reason?: string;
+  off?: boolean;
+}
+
+export type StoreRow = ({ type: "decision" } & import("./decide.ts").Decision) | Outcome | Override | ({ type: "transition"; scope: string; config?: string } & Transition);
 
 const read = <T>(file: string): T[] => {
   let text = "";
@@ -60,6 +73,15 @@ const append = (file: string, row: unknown) => {
 
 export const readDecisionRows = (stateDir: string): StoreRow[] => read(path.join(storeDir(stateDir), "decisions.jsonl"));
 export const appendRow = (stateDir: string, row: StoreRow): void => append(path.join(storeDir(stateDir), "decisions.jsonl"), row);
+
+/** The override a run has: its own, or the one of the run that started it. */
+export function overrideFor(rows: StoreRow[], id: string | undefined): Override | undefined {
+  if (!id) return undefined;
+  const from = rows.findLast((r) => r.type === "decision" && r.id === id) as { request?: { override?: { run: string } } } | undefined;
+  const run = from?.request?.override?.run ?? id;
+  const o = rows.findLast((r) => r.type === "override" && r.id === run) as Override | undefined;
+  return o && !o.off ? o : undefined;
+}
 
 /** `created`: when its scope was, before which the harness's records do not concern it. */
 export type StoredEvidence = Evidence & { scope: string; created: string };

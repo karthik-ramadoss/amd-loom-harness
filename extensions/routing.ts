@@ -67,7 +67,7 @@ export default function (pi: ExtensionAPI) {
       const c = await chargeLane(cfg, { id: process.env[RUN_ENV], session: sessionNow(), final }, { trace: getTrace() });
       if (!c || final) return;
       if (c.spent) {
-        await pauseRun(cfg, { run: defaultRunner, store: new JobStore(path.join(cfg.stateDir, "jobs")) }, { reason: `routing budget spent: ${c.spent}. Everything is kept; loom-pi resume goes on once the budget in loom-distro.json (routing.budgets) has room` });
+        await pauseRun(cfg, { run: defaultRunner, store: new JobStore(path.join(cfg.stateDir, "jobs")) }, { reason: `routing budget spent: ${c.spent}. Everything is kept; loom-pi resume goes on once the budget in loom-distro.json (routing.budgets) has room, or after the operator's loom-pi routing override` });
         return;
       }
       const t = transitionText(c);

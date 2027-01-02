@@ -7,6 +7,7 @@
 import * as path from "node:path";
 import type { AgentsCfg } from "../host/agentscfg.ts";
 import { scopeKey } from "./adaptive.ts";
+import { deadlineAt } from "./campaign.ts";
 import { type Probe, type Route, type RoutingContext, type RuntimeRouting, inState, parseRoleModel, resolveRoute, routingContext, runtimeFromEnv } from "./resolve.ts";
 import { type Backend, type BudgetKey, type Coverage, POLICY_STATES, PREFERENCES, type PolicyState, type Preference } from "./schema.ts";
 
@@ -95,11 +96,11 @@ export function newAgentRouting(o: Omit<Parameters<typeof laneRouting>[0], "pane
   return { env: carry(r.runtime), route: r.route, plain };
 }
 
-/** The state of a lane from its file, when it is one that runs something. */
+/** The state of a lane from its file; of one that rests, the state it rested from (whether it may start is decided elsewhere). */
 export function laneStateOf(o: { stateDir?: string; read: (f: string) => string }, lane: string): PolicyState | undefined {
   try {
-    const s = JSON.parse(o.read(path.join(o.stateDir!, "routing", "scopes", `${encodeURIComponent(scopeKey(lane))}.json`))).state;
-    return (POLICY_STATES as readonly string[]).includes(s) ? s : undefined;
+    const s = JSON.parse(o.read(path.join(o.stateDir!, "routing", "scopes", `${encodeURIComponent(scopeKey(lane))}.json`)));
+    return [s.state, s.rest?.from].find((x) => (POLICY_STATES as readonly string[]).includes(x));
   } catch {
     return undefined;
   }
@@ -140,7 +141,8 @@ export function routingFlag(a: string, val: () => string, r: RuntimeRouting): bo
     if (!["A", "B", "C"].includes(r.coverage)) throw new Error("--coverage is A, B or C");
   } else if (a === "--role-model") r.roles = { ...(r.roles ?? {}), ...parseRoleModel(val()) };
   else if (a === "--campaign") r.campaign = val();
-  else if (a === "--deadline") r.deadline = val();
+  // A duration counts from this command: a relaunch does not start it again.
+  else if (a === "--deadline") r.deadline = deadlineAt(val(), new Date().toISOString());
   else if (a === "--checkpoint") r.checkpoints = [...(r.checkpoints ?? []), val()];
   else if (a === "--target-improvement") {
     // A point on the way like any other: the work goes on past it.

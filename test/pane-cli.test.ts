@@ -213,6 +213,9 @@ test("pane new under a preset: a lane on its role's route, an overseer as a plai
   assert.notEqual(broke.code, 0);
   assert.match(broke.err, /poor is not started \(routing\): campaign usd: 0 used or reserved of 1, 2 asked for/);
   assert.equal(s.calls().length, before);
+  const rich = await at("new", "rich", s.ws, "--preset", "balanced", "--role", "kernel-implementation", "--api-budget-usd", "1", "--override-budget");
+  assert.equal(rich.code, 0, rich.err);
+  assert.match(s.calls().filter((c) => c[1] === "run").at(-1)[3], / '\S+q6-hc' --override-budget$/, "the lane's launcher gives its run the override");
   assert.match((await at("new", "x", s.ws, "--role", "records")).err, /--role records needs a preset/);
 
   // Relaunched: the lane without a CLI of its own in the command, the plain pane by its wrapper.

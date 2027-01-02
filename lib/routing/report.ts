@@ -14,7 +14,7 @@ import type { Decision } from "./decide.ts";
 import type { PricedModel } from "./economics.ts";
 import type { RoutingContext } from "./resolve.ts";
 import { controllerOf, decideIn } from "./run.ts";
-import { type Outcome, type StoreRow, type StoredEvidence, pastRuns, plain } from "./store.ts";
+import { overrideFor, type Outcome, type StoreRow, type StoredEvidence, pastRuns, plain } from "./store.ts";
 
 const usd = (x: number) => `$${x.toFixed(2)}`;
 const pct = (x: number) => `${x >= 0 ? "+" : ""}${(x * 100).toFixed(1)}%`;
@@ -36,6 +36,9 @@ export function formatStatus(ctx: RoutingContext, scopes: Scope[], rows: StoreRo
   if (!scopes.length && a) out.push("no lane has a state yet (the first decision or piece of evidence starts one in triage)");
   const ds = rows.filter((r) => r.type === "decision") as Array<{ type: "decision" } & Decision>;
   out.push(`decisions: ${ds.filter((d) => d.action === "run").length} runs, ${ds.filter((d) => d.action === "tool").length} by a tool, ${ds.filter((d) => d.action === "refuse").length} refused`);
+  const run = ds.findLast((d) => d.slot === "lane" && d.action === "run");
+  const over = overrideFor(rows, run?.id);
+  if (over) out.push(`budget  overridden by the operator for the lane's run ${over.id} since ${over.ts}${over.reason ? `: ${over.reason}` : ""} (loom-pi routing override --off takes it back)`);
   out.push(...(left.length ? left.map((r) => `budget  ${remainingText(r)}`) : ["budget  no limit set here"]));
   return out.join("\n");
 }
@@ -43,7 +46,7 @@ export function formatStatus(ctx: RoutingContext, scopes: Scope[], rows: StoreRo
 export function decisionLine(d: Decision, o?: Outcome): string {
   const what = d.action === "run" ? `${d.model}@${d.backend} ${d.effort}` : d.action === "tool" ? `tool ${d.tool}` : "refused";
   const cost = o ? (o.usd === null || o.usd === undefined ? "cost unknown" : `${usd(o.usd)} ${o.costKind ?? ""}`.trim()) : d.estimate?.usd !== undefined && d.estimate?.usd !== null && d.action === "run" ? `est. ${usd(d.estimate.usd)}` : "";
-  return `${d.ts}  ${d.id}  ${d.role}${d.state ? ` [${d.state}]` : ""}  ${what}${d.escalation ? `  escalated: ${d.escalation.reason}` : ""}${d.leverage ? `  leverage: ${d.leverage}` : ""}${o ? `  ${o.result}` : ""}${cost ? `  ${cost}` : ""}${d.shadow?.model && d.shadow.model !== d.model ? `  (shadow: ${d.shadow.model})` : ""}${d.action === "refuse" ? `: ${d.reasons[0]}` : ""}`;
+  return `${d.ts}  ${d.id}  ${d.role}${d.state ? ` [${d.state}]` : ""}  ${what}${d.escalation ? `  escalated: ${d.escalation.reason}` : ""}${d.leverage ? `  leverage: ${d.leverage}` : ""}${o ? `  ${o.result}` : ""}${cost ? `  ${cost}` : ""}${d.request?.override ? "  (budget overridden)" : ""}${d.shadow?.model && d.shadow.model !== d.model ? `  (shadow: ${d.shadow.model})` : ""}${d.action === "refuse" ? `: ${d.reasons[0]}` : ""}`;
 }
 
 /** Decisions, outcomes and state changes in order. */
@@ -52,6 +55,7 @@ export function formatHistory(rows: StoreRow[], limit = 50): string {
   const lines = rows.flatMap((r) => {
     if (r.type === "decision") return [decisionLine(r, outcome.get(r.id))];
     if (r.type === "transition") return [`${r.ts}  ${r.scope}: ${r.from} -> ${r.to} (${r.rule}: ${r.reason}) [${r.evidence.join(", ")}]`];
+    if (r.type === "override") return [`${r.ts}  ${r.id}: the operator ${r.off ? "takes the budget override back" : `overrides the budgets${r.reason ? `: ${r.reason}` : ""}`}`];
     return [];
   });
   return lines.slice(-limit).join("\n") || "no decisions yet";

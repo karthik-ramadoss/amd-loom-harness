@@ -5,7 +5,7 @@
 //   node --test test/routing-lane.test.ts
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -18,11 +18,11 @@ import { pending } from "../lib/inbox.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { readPause } from "../lib/pause.ts";
 import { entries, readRows } from "../lib/routing/budget.ts";
-import { newAgentRouting, paneArgs } from "../lib/routing/lane.ts";
-import { chargeLane, laneRefusal, startLane, transitionText } from "../lib/routing/lanerun.ts";
+import { newAgentRouting, paneArgs, routingFlag } from "../lib/routing/lane.ts";
+import { chargeLane, giveOverride, laneRefusal, lastLaneRun, startLane, transitionText } from "../lib/routing/lanerun.ts";
 import { type Trusted, recordReview, reviewRefusal, trustedChanges, verdictOf } from "../lib/routing/review.ts";
 import { laneState } from "../lib/routing/run.ts";
-import { type SlotIo, slotRouting } from "../lib/routing/slots.ts";
+import { type SlotIo, openSlot, slotRouting } from "../lib/routing/slots.ts";
 import { readDecisionRows } from "../lib/routing/store.ts";
 import { tmp } from "./helpers.ts";
 
@@ -122,6 +122,92 @@ test("a spent budget is said once to the lane's state and refuses the next start
   assert.equal(startLane(richer, LANE, w.io)!.state, "exploit");
 });
 
+test("the operator's override: one run and what it starts go past a spent budget, and their use still counts for the others", async () => {
+  const w = world({ preset: "balanced", budgets: { lane: { usd: 2 } } });
+  const ask = (run: string, slot: string, task: string) => openSlot(w.cfg, { slot: `companion:${slot}`, task }, { ...w.io, env: { ...w.io.env, LOOM_ROUTING_RUN: run } })!;
+  const review = (run: string) => ask(run, "reviewer", "is it right?");
+  const d = startLane(w.cfg, LANE, w.io)!;
+  w.session("mine", [[0.1, 2_500_000]]);
+  w.hours(1);
+  const charge = () => chargeLane(w.cfg, { id: d.id, session: { cli: "agy", ids: ["mine"] } }, w.io);
+  assert.match((await charge())!.spent!, /^lane usd: 2\.5 of 2 used$/);
+  assert.match(laneRefusal(w.cfg, LANE, w.io)!, /lane usd/);
+  assert.throws(() => review(d.id), /lane usd: 2\.5 used or reserved of 2, 6 asked for/);
+
+  // Given to the run that is going on: it is not paused again, and its reviewer starts.
+  assert.equal(lastLaneRun(w.rows())!.id, d.id);
+  giveOverride(w.cfg, { id: d.id, reason: "the release" }, w.io);
+  assert.equal((await charge())!.spent, undefined);
+  const r = review(d.id).decision;
+  assert.deepEqual([r.action, r.request.override], ["run", { run: d.id, reason: "the release" }]);
+  assert.ok(r.reasons.concat(r.budget?.notes ?? []).some((x) => /the operator overrides the budgets for l\d+ \(the release\)/.test(x)), JSON.stringify(r));
+  assert.equal(ask(r.id, "implementer", "apply the fix").decision.action, "run", "and what the reviewer starts");
+  assert.throws(() => ask(d.id, "reviewer", "is the proof right?"), /1 runs of opus at a time, the most allowed/, "what protects the provider stays");
+  assert.deepEqual(w.spent().map((e) => e[1]), [2.5, 6, 1], "all of it is counted");
+
+  // Another run has no part in it, and taken back it holds again.
+  assert.match(laneRefusal(w.cfg, LANE, w.io)!, /lane usd: 9\.5 used or reserved of 2/);
+  giveOverride(w.cfg, { id: d.id, off: true }, w.io);
+  assert.throws(() => review(d.id), /lane usd/);
+  assert.match((await charge())!.spent!, /^lane usd/);
+});
+
+test("a deadline holds under any preset: no start after it, and a running session pauses at it unless the operator overrides", async () => {
+  const w = world({ preset: "balanced", deadline: "90m" });
+  const d = startLane(w.cfg, LANE, w.io)!;
+  const charge = () => chargeLane(w.cfg, { id: d.id, session: { cli: "agy", ids: [] } }, w.io);
+  w.hours(1);
+  assert.equal((await charge())!.spent, undefined);
+  w.hours(1);
+  assert.equal((await charge())!.spent, "the deadline 2027-01-01T11:30:00.000Z has passed", "from the lane's first run");
+  assert.match(laneRefusal(w.cfg, LANE, w.io)!, /^the deadline 2027-01-01T11:30:00\.000Z has passed$/);
+  giveOverride(w.cfg, { id: d.id }, w.io);
+  assert.equal((await charge())!.spent, undefined);
+
+  const a = world({ preset: "adaptive", deadline: "90m" });
+  const s = slotRouting(a.cfg, a.io)!;
+  laneState(s.d, s.lane, undefined, [{ id: "scoped", ts: a.io.now!().toISOString(), kind: "scoped", by: "user", established: true, criteria: true, bounded: true }]);
+  const e = startLane(a.cfg, LANE, a.io)!;
+  a.hours(2);
+  assert.deepEqual((await chargeLane(a.cfg, { id: e.id, session: { cli: "agy", ids: [] } }, a.io))!.transitions.map((t) => [t.from, t.to]), [["exploit", "paused"]]);
+
+  // On the command line a duration counts from the command, so that a relaunch does not start it again.
+  const before = Date.now();
+  const r: { deadline?: string } = {};
+  assert.ok(routingFlag("--deadline", () => "8h", r));
+  const at = Date.parse(r.deadline!) - 8 * 3_600_000;
+  assert.ok(at >= before && at <= Date.now(), r.deadline);
+  assert.throws(() => routingFlag("--deadline", () => "soon", {}), /an ISO time, or a duration/);
+});
+
+test("an override at the start: past the money and the deadline, never past how many runs go at once", () => {
+  const w = world({ preset: "balanced", deadline: "2027-01-01T09:00:00Z", budgets: { lane: { usd: 0.5, concurrent: 1 } } });
+  const over = { ...LANE, override: { reason: "one more" } };
+  assert.match(laneRefusal(w.cfg, LANE, w.io)!, /the deadline .* has passed/);
+  assert.match(laneRefusal({ ...w.cfg, routing: { preset: "balanced", budgets: { lane: { usd: 0.5 } } } }, LANE, w.io)!, /lane usd/);
+  assert.equal(laneRefusal(w.cfg, over, w.io), undefined);
+  assert.deepEqual([w.rows(), w.spent()], [[], []], "the question leaves nothing behind");
+  const d = startLane(w.cfg, over, w.io)!;
+  assert.deepEqual([d.request.override, w.spent()], [{ run: d.id, reason: "one more" }, [["running", 1]]]);
+  assert.match(laneRefusal(w.cfg, over, w.io)!, /lane concurrent: 1 used or reserved of 1/);
+});
+
+test("an adaptive lane that rests on its budget works on under an override, in the state it rested from", async () => {
+  const w = world({ preset: "adaptive", budgets: { lane: { usd: 2 } } });
+  const s = slotRouting(w.cfg, w.io)!;
+  laneState(s.d, s.lane, undefined, [{ id: "scoped", ts: w.io.now!().toISOString(), kind: "scoped", by: "user", established: true, criteria: true, bounded: true }]);
+  const d = startLane(w.cfg, LANE, w.io)!;
+  w.session("mine", [[0.1, 2_500_000]]);
+  w.hours(1);
+  await chargeLane(w.cfg, { id: d.id, session: { cli: "agy", ids: ["mine"] } }, w.io);
+  assert.match(laneRefusal(w.cfg, LANE, w.io)!, /paused \(budget\)/);
+  const next = startLane(w.cfg, { ...LANE, override: {} }, w.io)!;
+  assert.deepEqual([next.state, next.model], ["exploit", "worker"]);
+  // The operator's own stop is not a budget: nothing overrides it.
+  laneState(s.d, s.lane, undefined, [{ id: "stop", ts: w.io.now!().toISOString(), kind: "paused", by: "user", cause: "stop" }]);
+  assert.match(laneRefusal(w.cfg, { ...LANE, override: {} }, w.io)!, /paused/);
+});
+
 test("a lane whose route moved while it started is not run on the old one, and holds nothing", () => {
   const w = world({ preset: "balanced" });
   assert.throws(() => startLane(w.cfg, { ...LANE, model: "astra" }, w.io), /changed while it was starting \(astra, now worker\)/);
@@ -157,6 +243,48 @@ test("loom-pi routing on another lane: --lane by name or folder, explain in the 
   assert.match(cli("decide", "--role", "kernel-implementation", "--task", "tile the kv read", "--lane", "kernels", "--dry-run"), /worker/);
   assert.deepEqual([w.rows().filter((r) => r.type === "decision"), w.spent()], [[], []]);
   assert.throws(() => cli("status", "--lane", "nobody"), /no such lane in the agent registry/);
+});
+
+test("loom-pi routing override: the operator's for the lane's last start, shown and taken back; an agent's shell is refused everywhere", () => {
+  const w = world({ preset: "balanced" });
+  const bin = path.join(w.base, "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  for (const b of ["agy-wrap", "claude", "codex"]) fs.writeFileSync(path.join(bin, b), "");
+  const run = (env: Record<string, string>, ...args: string[]) => {
+    const r = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(ROOT, "scripts", "launch.mjs"), ...args], { cwd: w.ws, encoding: "utf-8", env: { PATH: `${bin}:${process.env.PATH}`, HOME: w.base, XDG_CONFIG_HOME: w.xdg, LOOM_AGENTS_FILE: path.join(w.base, "agents.json"), LOOM_ROUTING_DIR: w.io.budgetDir!, ...env } });
+    return r.status === 0 ? r.stdout : `failed: ${r.stderr}`;
+  };
+  assert.match(run({}, "routing", "override"), /failed: .*no run under a preset yet: start one with --override-budget/);
+  const d = startLane(w.cfg, LANE, w.io)!;
+  assert.match(run({}, "routing", "override", "the", "release"), new RegExp(`^${d.id} \\(kernel-implementation on worker\\)`));
+  assert.match(run({}, "routing", "status"), new RegExp(`overridden by the operator for the lane's run ${d.id} .*: the release`));
+  const agent = { LOOM_DISTRO_ROOT: ROOT };
+  assert.match(run(agent, "routing", "override"), /failed: .*the operator's to override/);
+  assert.match(run(agent, "routing", "decide", "--role", "records", "--task", "t", "--override-budget"), /failed: .*an agent's own shell cannot lift its budget/);
+  assert.match(run(agent, "headless", "--override-budget", "do it"), /failed: .*an agent's own shell cannot lift its budget/);
+  assert.match(run(agent, "pane", "new", "x", w.ws, "--override-budget"), /failed: .*an agent's own shell cannot lift its budget/);
+  run({}, "routing", "override", "--off");
+  assert.doesNotMatch(run({}, "routing", "status"), /overridden/);
+  assert.equal(w.rows().filter((r) => r.type === "override").length, 2, "the refused ones left nothing");
+});
+
+test("--override-budget on a headless run: a lane without a role gives it to its companions; without a preset it is refused", () => {
+  const go = (routing: Record<string, unknown> | undefined) => {
+    const w = world(routing);
+    const envLog = path.join(w.base, "env");
+    const pi = path.join(w.base, "fake-pi");
+    fs.writeFileSync(pi, `#!/bin/sh\necho "$LOOM_ROUTING_RUN" > ${envLog}\nexec ${path.join(ROOT, "test", "fixtures", "fake-pi")} "$@"\n`, { mode: 0o755 });
+    const r = spawnSync(path.join(ROOT, "bin", "loom-pi"), ["headless", "do it", "--budget", "1h", "--override-budget"], { cwd: w.ws, encoding: "utf-8", timeout: 60_000, env: { PATH: process.env.PATH, HOME: w.base, XDG_CONFIG_HOME: w.xdg, LOOM_ROUTING_DIR: w.io.budgetDir!, LOOM_PI_BIN: pi, FAKE_PI_PLAN: JSON.stringify([{ tools: 1, text: 'LOOM_RESULT {"status":"ok","reason":"complete","summary":"done"}' }]), FAKE_PI_COUNTER: path.join(w.base, "n"), FAKE_PI_ARGS: path.join(w.base, "args.log") } });
+    return { w, r, run: fs.existsSync(envLog) ? fs.readFileSync(envLog, "utf-8").trim() : undefined };
+  };
+  const a = go({ preset: "balanced" });
+  assert.equal(a.r.status, 0, a.r.stderr);
+  const over = a.w.rows().filter((r) => r.type === "override");
+  assert.deepEqual(over.map((r) => [r.id, r.by]), [[a.run, "user"]]);
+  const b = go(undefined);
+  assert.notEqual(b.r.status, 0);
+  assert.match(b.r.stderr, /--override-budget needs a preset/);
+  assert.deepEqual([b.run, b.w.rows()], [undefined, []], "nothing was started");
 });
 
 /** The extension on a fake pi, in an environment of its own. */

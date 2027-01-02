@@ -9,12 +9,12 @@ import type { Trace } from "../trace.ts";
 import { type ControllerCfg, type Evidence, type Scope, type StepResult, controllerCfg, resting, step } from "./adaptive.ts";
 import { campaignEvidence, deadlineAt } from "./campaign.ts";
 import { type Amounts, type Ask, type Entry, check, entries, readRows, release, reserve, routingDir, settle } from "./budget.ts";
-import { type Decision, type Request, budgetPolicy, decide } from "./decide.ts";
+import { type Decision, type Request, budgetOf, budgetPolicy, decide } from "./decide.ts";
 import { type Cost, type PricedModel, type Tokens, costOf, estimateRun, pricingFor } from "./economics.ts";
 import type { Observation } from "./learn.ts";
 import type { RoutingContext } from "./resolve.ts";
 import type { BudgetKey } from "./schema.ts";
-import { type Outcome, type Result, type StoreRow, appendRow, pastRuns, readDecisionRows, readScope, sync } from "./store.ts";
+import { type Outcome, type Result, type StoreRow, appendRow, overrideFor, pastRuns, readDecisionRows, readScope, sync } from "./store.ts";
 
 export interface RunDeps {
   ctx: RoutingContext;
@@ -64,6 +64,12 @@ export interface Memory {
   entries: Entry[];
 }
 
+/** The deadline that has passed, in words. A duration counts from the start of the lane's scope, else from its first run. */
+export function pastDeadline(ctx: RoutingContext, o: { scope?: Scope; past: Decision[]; lane: string; ts: string }): string | undefined {
+  const due = deadlineAt(ctx.runtime.deadline ?? ctx.project.deadline, o.scope?.createdAt ?? o.past.find((p) => p.lane === o.lane)?.ts ?? o.ts);
+  return due && o.ts >= due ? `the deadline ${due} has passed` : undefined;
+}
+
 /**
  * The decision with what the budget does to the lane: a pure function, so that `route` and a replay cannot differ.
  * `evidence`: the pauses and resumptions it caused, already in the returned scope.
@@ -90,25 +96,30 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     evidence.push(e);
     scope = step(scope!, [e], cfg!).scope;
   };
-  const due = deadlineAt(o.ctx.runtime.deadline ?? o.ctx.project.deadline, scope?.createdAt ?? q.ts);
-  const late = due && q.ts >= due ? `the deadline ${due} has passed` : undefined;
+  const late = q.override ? undefined : pastDeadline(o.ctx, { scope, past: m.past, lane: q.lane, ts: q.ts });
   // A spent budget pauses the lane with everything it knows; it goes on by itself when there is room, and only then.
   if (scope?.state === "paused" && scope.rest?.reason === "budget" && !late && !fits()) say("resumed", "the budget has room again");
   if (late && scope && !resting(scope.state)) say("paused", `${BUDGET_PAUSE}${late}`);
-  const { decision, ask } = decide({ ctx: o.ctx, scope, past: m.past, observations: m.observations, entries: m.entries, prices: o.prices }, q);
-  if (decision.refusals?.length && scope && !resting(scope.state)) {
+  const { decision, ask } = decide({ ctx: o.ctx, scope, past: m.past, observations: m.observations, entries: m.entries, prices: o.prices, late }, q);
+  if (decision.refusals?.length && scope && !resting(scope.state) && !q.override) {
     const why = fits();
     if (why) say("paused", `${BUDGET_PAUSE}${why}`);
   }
   return { decision, ask, scope, evidence };
 }
 
+/** A run that an overridden one starts is overridden too. */
+function withOverride<T extends Pick<Request, "override" | "parent">>(rows: StoreRow[], req: T): T {
+  const o = req.override ? undefined : overrideFor(rows, req.parent);
+  return o ? { ...req, override: { run: o.id, ...(o.reason ? { reason: o.reason } : {}) } } : req;
+}
+
 /** What `route` would answer now: nothing is written and no budget is held. */
 export function preview(d: RunDeps, req: Omit<Request, "id" | "ts">): Decision {
   const now = d.now?.() ?? new Date();
   const campaign = req.campaign ?? d.ctx.runtime.campaign ?? d.ctx.project.campaign;
-  const q: Request = { ...req, ...(campaign ? { campaign } : {}), id: "preview", ts: now.toISOString() };
   const rows = readDecisionRows(d.stateDir);
+  const q: Request = { ...withOverride(rows, req), ...(campaign ? { campaign } : {}), id: "preview", ts: now.toISOString() };
   const cfg = controllerOf(d.ctx);
   const scope = cfg ? readScope(d.stateDir, q.lane, q.family, cfg, q.ts) : undefined;
   return decideIn({ ctx: d.ctx, prices: prices(d) }, { scope, past: rows.flatMap((r) => (r.type === "decision" ? [r as Decision] : [])), observations: observationsOf(rows), entries: entries(readRows(d.budgetDir ?? routingDir()), now) }, q).decision;
@@ -119,12 +130,12 @@ export function route(d: RunDeps, req: Omit<Request, "id" | "ts"> & { id?: strin
   const now = d.now?.() ?? new Date();
   const ts = now.toISOString();
   const campaign = req.campaign ?? d.ctx.runtime.campaign ?? d.ctx.project.campaign;
-  const q: Request = { ...req, ...(campaign ? { campaign } : {}), id: req.id ?? d.newId?.() ?? defaultId(now), ts };
   const dir = d.budgetDir ?? routingDir();
   const rows = readDecisionRows(d.stateDir);
+  const q: Request = { ...withOverride(rows, req), ...(campaign ? { campaign } : {}), id: req.id ?? d.newId?.() ?? defaultId(now), ts };
   const past = rows.flatMap((r) => (r.type === "decision" ? [r as Decision] : []));
   const observations = observationsOf(rows);
-  const bp = budgetPolicy(d.ctx);
+  const bp = budgetOf(d.ctx, q.override);
   const scope = laneState(d, q.lane, q.family)?.scope;
   const attempt = () => decideIn({ ctx: d.ctx, prices: prices(d) }, { scope, past, observations, entries: entries(readRows(dir), now) }, q);
   let r = attempt();

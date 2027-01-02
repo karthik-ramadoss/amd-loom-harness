@@ -227,6 +227,8 @@ options:
   --checkpoint TEXT, --target-improvement 5%
                               a point on the way ("+5% decode_tps", "ttft_ms<=300", "beat NAME"): recorded when reached;
                               no target ends the work
+  --override-budget           let this run, and the runs it starts, go past those limits (for you, not for agents; the use
+                              is still counted); for a lane already running: loom-pi routing override [REASON]
   --campaign NAME             the lanes that share those limits
   --coverage A|B|C            how much of this lane's work machine checks constrain (A fully, B partly, C open-ended)
   --agent remote|local        where the agent model runs (local shares GPU memory with the model under test)
@@ -272,6 +274,7 @@ export function parseArgs(argv) {
     const routing = out.routing ?? {};
     const routes = ROUTED_COMMANDS.includes(out.cmd);
     if (routes && routingFlag(a, val, routing)) out.routing = routing;
+    else if (routes && a === "--override-budget") out.overrideBudget = true;
     else if (a === "--agent") out.agent = val();
     else if (a === "--cli") out.cli = val();
     else if (a === "--companion") Object.assign(out.companions, parseCompanion(val()));
@@ -594,11 +597,11 @@ async function trustFor(kind, dir, cli) {
 const agySettingsFile = () => path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
 
 /** Start a recorded agent in herdr, name it, and record where it went. Returns whether it got its name. */
-async function launchAgent({ name, dir, kind, cli, bin, label, workspaceId, args, sessionId, env = {} }) {
+async function launchAgent({ name, dir, kind, cli, bin, flags, label, workspaceId, args, sessionId, env = {} }) {
   const hl = await import("../lib/herdrlaunch.ts");
   const agents = await import("../lib/agents.ts");
   await trustFor(kind, dir, cli);
-  const r = hl.startInHerdr({ name, dir, label, workspaceId, loomPi: path.join(ROOT, "bin", "loom-pi"), piArgs: args, kind, cli, bin, env });
+  const r = hl.startInHerdr({ name, dir, label, workspaceId, loomPi: path.join(ROOT, "bin", "loom-pi"), piArgs: args, kind, cli, bin, flags, env });
   const recorded = kind === "claude" ? args.filter((a, i) => !(a === "--session-id" || args[i - 1] === "--session-id")) : args;
   agents.recordAgent(agents.registryFile(), { name, kind, ...(cli ? { cli } : {}), ...(bin ? { bin } : {}), project: r.label, dir, args: recorded, env: { ...env, LOOM_MAIL_ROLE: name, LOOM_MAIL_PROJECT: r.label }, ...(sessionId ? { sessionId } : {}), pane: r.pane, seenAt: new Date().toISOString() });
   console.log(`${name}: started in herdr workspace ${r.label} (${r.workspace}${r.created ? ", created" : ""}), pane ${r.pane}${kind === "loom-pi" ? `, ${[...(cli ? [`on ${cli}`] : []), ...args].join(" ")}` : ""}${Object.keys(env).length ? `, ${Object.entries(env).map(([k, v]) => `${k}=${v}`).join(" ")}` : ""}`);
@@ -727,11 +730,13 @@ async function doPane(opts, cwd) {
   if (sub === "new") {
     // An agent in herdr, named: a tab NAME in the caller's herdr workspace, else --herdr-workspace LABEL, else (outside
     // herdr) the workspace directory's parent's name. Recorded in the agent registry for list, relaunch and restore.
+    refuseOwnOverride(opts);
     const hl = await import("../lib/herdrlaunch.ts");
     const { loadConfig } = await import("../lib/config.ts");
     const dir = findWorkspace(path.resolve(cwd, text[0] ?? "."));
     const cfgFile = path.join(dir, "loom-distro.json");
     const routed = o["--kind"] ? undefined : newAgentRouting({ root: ROOT, rawCfg: fs.existsSync(cfgFile) ? readConfigRaw(cfgFile) : undefined, flags: opts.routing, cli: opts.cli, stateDir: path.join(dir, ".loom-distro"), lane: workspaceTag(dir), env: process.env, home: os.homedir(), exists: fs.existsSync, read: (f) => fs.readFileSync(f, "utf-8") });
+    if (opts.overrideBudget && !routed) throw new Error(NO_BUDGET);
     const route = routed?.route;
     const kind = o["--kind"]?.[0] ?? (routed?.plain ? route.backend : "loom-pi");
     if (!["loom-pi", "claude", "agy", "codex"].includes(kind)) throw new Error("--kind is loom-pi (default), claude, agy or codex");
@@ -742,7 +747,7 @@ async function doPane(opts, cwd) {
     const cli = cfg && (route ? (route.backend === "pi" ? undefined : route.backend) : (opts.cli ?? (cfg.agents.cli === "pi" ? undefined : cfg.agents.cli)));
     if (route) {
       console.log(`${target}: ${route.role} on ${route.model} (${route.backend}, ${route.cliModel}, ${route.effort}), preset ${route.preset}${route.fallback ? `; FALLBACK ${route.fallback.from} -> ${route.fallback.to}: ${route.fallback.reason}` : ""}`);
-      const no = cfg && (await import("../lib/routing/lanerun.ts")).laneRefusal(cfg, { role: route.role, coverage: route.coverage }, { env: { ...process.env, ...routed.env } });
+      const no = cfg && (await import("../lib/routing/lanerun.ts")).laneRefusal(cfg, { role: route.role, coverage: route.coverage, ...(opts.overrideBudget ? { override: {} } : {}) }, { env: { ...process.env, ...routed.env } });
       if (no) throw new Error(`${target} is not started (routing): ${no}`);
       if (routed.plain) console.log(`${target}: a plain pane runs without the harness, so its use is not charged to a budget`);
     }
@@ -754,7 +759,7 @@ async function doPane(opts, cwd) {
     const bin = routed?.plain && path.basename(route.bin) !== kind ? route.bin : undefined;
     const label = o["--herdr-workspace"]?.[0];
     const workspaceId = label ? undefined : process.env.HERDR_WORKSPACE_ID;
-    if (!(await launchAgent({ name: target, dir, kind, cli, bin, label: label ?? path.basename(path.dirname(dir)), workspaceId, args, sessionId, env }))) process.exitCode = 1;
+    if (!(await launchAgent({ name: target, dir, kind, cli, bin, flags: opts.overrideBudget ? ["--override-budget"] : undefined, label: label ?? path.basename(path.dirname(dir)), workspaceId, args, sessionId, env }))) process.exitCode = 1;
     return;
   }
   if (sub === "list") {
@@ -1193,21 +1198,36 @@ async function hostedFor(p) {
   });
 }
 
+/** A budget is the operator's to override: not from a shell of an agent the harness runs. */
+function refuseOwnOverride(opts) {
+  if (opts.overrideBudget && process.env.LOOM_DISTRO_ROOT) throw new Error("--override-budget is the operator's: an agent's own shell cannot lift its budget");
+}
+
+const NO_BUDGET = "--override-budget needs a preset: without one no routing budget holds the run (--budget 3h is the lane's own time limit)";
+
 /**
  * A routed lane's start (lib/routing/lanerun.ts): its state brought up to date before the plan reads it, then its run
  * decided and its budget held. A refusal is the error that ends the launch; without a preset nothing happens.
  */
 async function laneStart(opts, cwd) {
+  refuseOwnOverride(opts);
   const { loadConfig } = await import("../lib/config.ts");
   const L = await import("../lib/routing/lanerun.ts");
-  const { RUN_ENV } = await import("../lib/routing/slots.ts");
+  const { RUN_ENV, slotRouting } = await import("../lib/routing/slots.ts");
   const dir = findWorkspace(opts.dir ? path.resolve(cwd, opts.dir) : cwd);
   const env = { ...process.env, LOOM_ROUTING: JSON.stringify(runtimeRouting(opts.routing, process.env)) };
   L.syncLane(loadConfig(dir), { env });
   return {
     routeStart: (p, more = {}) => {
-      if (!p.route) return;
-      const d = L.startLane(loadConfig(p.cwd), { role: p.route.role, model: p.route.model, coverage: p.route.coverage }, { env: { ...process.env, ...p.env, ...more } });
+      const io = { env: { ...process.env, ...p.env, ...more } };
+      if (!p.route) {
+        if (!opts.overrideBudget) return;
+        if (!slotRouting(loadConfig(p.cwd), io)) throw new Error(NO_BUDGET);
+        // A lane that keeps its own model still gives its companions the override.
+        p.env[RUN_ENV] = L.giveOverride(loadConfig(p.cwd), {}, io);
+        return;
+      }
+      const d = L.startLane(loadConfig(p.cwd), { role: p.route.role, model: p.route.model, coverage: p.route.coverage, ...(opts.overrideBudget ? { override: {} } : {}) }, io);
       if (d) p.env[RUN_ENV] = d.id;
     },
   };
@@ -1612,7 +1632,7 @@ export async function main(argv) {
       const [sub, ...rest] = opts.rest;
       if (sub === "demo") return void (await import("../lib/routing/demo.ts")).playDemos(rest, (s) => console.log(s));
       if (!C.COMMANDS.includes(sub)) return void console.log(C.USAGE);
-      process.exitCode = C.routingCommand(sub, { ...options(rest, C.VALUED, C.BARE), ...(opts.dryRun ? { "--dry-run": true } : {}) }, await routingIo(cwd, rawCfg, opts.routing));
+      process.exitCode = C.routingCommand(sub, { ...options(rest, C.VALUED, C.BARE), ...(opts.dryRun ? { "--dry-run": true } : {}), ...(opts.overrideBudget ? (refuseOwnOverride(opts), { "--override-budget": true }) : {}) }, await routingIo(cwd, rawCfg, opts.routing));
     }
     return;
   }

@@ -146,7 +146,7 @@ function hasRole(env: Record<string, string> | undefined): boolean {
  * `piArgs` as its arguments and names it itself (`herdr agent start --kind claude`), e.g. a project's overseer beside its
  * agents.
  */
-export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy" | "codex"; cli?: AgentCli; bin?: string; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
+export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy" | "codex"; cli?: AgentCli; bin?: string; flags?: string[]; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
   const herdr = o.herdr ?? herdrCli;
   // herdr's own rule for agent names (herdr --skill): lowercase, unique among live agents.
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(o.name)) throw new Error(`agent name must match [a-z][a-z0-9_-]{0,31} (herdr's rule): ${o.name}`);
@@ -178,7 +178,7 @@ export function startInHerdr(o: { name: string; dir: string; label: string; work
     herdr(["agent", "start", o.name, "--kind", o.kind, "--pane", pane, "--timeout", "120000", ...(o.piArgs?.length ? ["--", ...o.piArgs] : [])]);
     return { pane, workspace, label, created: !ws, named: true };
   }
-  const cmd = [sq(o.loomPi), sq(o.dir), ...(o.cli && !hasRole(o.env) ? ["--cli", o.cli] : []), ...(o.piArgs?.length ? ["--", ...o.piArgs.map(sq)] : [])].join(" ");
+  const cmd = [sq(o.loomPi), sq(o.dir), ...(o.flags ?? []), ...(o.cli && !hasRole(o.env) ? ["--cli", o.cli] : []), ...(o.piArgs?.length ? ["--", ...o.piArgs.map(sq)] : [])].join(" ");
   herdr(["pane", "run", pane, cmd]);
   return { pane, workspace, label, created: !ws, named: false };
 }

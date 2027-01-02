@@ -204,7 +204,8 @@ The objective is always the fastest correct implementation the hardware allows. 
 
 - **Checkpoints** (`--checkpoint "+5% decode_tps"`, `"ttft_ms<=300"`, `"beat NAME"`, `--target-improvement 5%`,
   `routing.checkpoints`, `loom-pi targets`): recorded when reached; none ends anything.
-- **Budgets** and a **deadline**: they pause the work, resumably.
+- **Budgets** and a **deadline** (`--deadline 8h`, from the command; or a time; or `routing.deadline`, from the lane's first
+  run): they pause the work, resumably.
 - **Rests**: paused, blocked, exhausted under the current assumptions, proven optimal. None of them means "target reached".
 
 `loom-pi routing review` is the progress report. It answers one question: what prevents this implementation from being
@@ -244,6 +245,30 @@ nothing.)
   keeps its reservation.
 - Under adaptive, 20% of each budget is kept for frontier work and 15% for discovery and bounds, so that steady small gains
   do not starve them. Neither is a target to spend.
+
+### Overriding a budget
+
+You can let one run go past its budgets:
+
+```bash
+loom-pi --preset balanced --role kernel-implementation --override-budget   # from its start; also headless and pane new
+loom-pi routing override "finish the release"                              # the lane's current run (--lane NAME: another)
+loom-pi routing override --off                                             # its budgets hold again
+```
+
+It applies to that run and to what it starts (companions, handoffs, discovery rounds), until the run ends. The next start
+of the lane is held to its budgets again, a relaunch included.
+
+- Lifted: every spending limit at every level, the reserves, and the deadline.
+- Kept: how many runs go at once (`concurrent`, and the policy's limits by model and for workers), the approvals, the GPU
+  lock, verification, and review.
+- The use is still recorded, and counts against the limits of every run without an override.
+- A lane that the harness paused for its budget goes on with `loom-pi resume` after the override. Under adaptive it works
+  in the state it was in before the pause. A lane you stopped yourself stays stopped.
+- It is yours to give. From the shell of an agent that the harness runs it is refused; an agent out of budget checkpoints
+  and waits. `routing history` and `routing status` show each override with its reason.
+
+The harness's own `--budget 3h` is separate: it is the time a lane plans with, and nothing here changes it.
 
 ## Costs
 

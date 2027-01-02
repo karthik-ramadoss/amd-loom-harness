@@ -13,6 +13,7 @@ import { entries, readRows, remaining, routingDir } from "./budget.ts";
 import { appendCampaign, openOpportunities, readCampaign } from "./campaign.ts";
 import { type Decision, budgetPolicy } from "./decide.ts";
 import { type Group, GROUPS, formatDecision, formatEconomics, formatGroups, formatHistory, formatReview, formatSimulation, formatStatus, groupStats, nextSteps, simulate } from "./report.ts";
+import { giveOverride, lastLaneRun } from "./lanerun.ts";
 import type { RoutingContext } from "./resolve.ts";
 import { formatRound, readRounds } from "./rounds.ts";
 import { type RunDeps, cancel, finish, laneState, preview, prices, route } from "./run.ts";
@@ -35,7 +36,7 @@ export interface CommandIo {
   other?: (o: { preset?: string; preference?: string }) => RoutingContext;
 }
 
-export const COMMANDS = ["status", "review", "next", "history", "show", "simulate", "decide", "outcome", "cancel", "evidence", "handback", "pause", "resume", "bound", "revise", "reference", "opportunity", "close", "rounds"] as const;
+export const COMMANDS = ["status", "review", "next", "history", "show", "simulate", "decide", "outcome", "cancel", "evidence", "handback", "pause", "resume", "bound", "revise", "reference", "opportunity", "close", "rounds", "override"] as const;
 
 export const USAGE = `usage: loom-pi routing status | review | next [--family F] [--json]
        loom-pi routing history [--limit N] | show ID | simulate [--preference P] [--preset NAME] [--json]
@@ -45,6 +46,7 @@ export const USAGE = `usage: loom-pi routing status | review | next [--family F]
        loom-pi routing evidence --kind KIND --ref R... [--level 0-4] [--approach A] [--cause C] [--model M] [--to S] [TEXT]
        loom-pi routing handback [--resolved T] --artifact REF [--bounded T] [--criteria T] [--tool KIND] [--model M]
        loom-pi routing pause REASON | resume [REASON]
+       loom-pi routing override [REASON] | override --off    let the lane's current run go past its budgets (yours, not an agent's)
        loom-pi routing bound ID --metric M --at VALUE --basis B --ceiling C --assume TEXT... --ref R... [--region R --name N]
        loom-pi routing revise BOUND_ID --assume TEXT --ref R... WHY
        loom-pi routing reference NAME METRIC=VALUE... --ref R
@@ -146,6 +148,7 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
         ...(one(o, "--leverage") ? { leverage: one(o, "--leverage") } : {}),
         ...(one(o, "--escalate") !== undefined ? { escalate: { reason: one(o, "--escalate")!, refs: o["--ref"] ?? [] } } : {}),
         ...(one(o, "--parent") ? { parent: one(o, "--parent") } : {}),
+        ...(o["--override-budget"] ? { override: { run: "this decision" } } : {}),
         ...(one(o, "--author") ? { author: one(o, "--author") } : {}),
         ...(Object.values(needs).some((v) => v !== undefined) ? { needs: Object.fromEntries(Object.entries(needs).filter(([, v]) => v !== undefined)) } : {}),
       });
@@ -194,6 +197,14 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
       if (sub === "resume") return give({ kind: "resumed", text: text || "resumed by the operator" });
       if (!text) throw new Error("usage: loom-pi routing pause REASON");
       return give({ kind: "paused", cause: text, text });
+    case "override": {
+      if (by === "agent") throw new Error("a budget is the operator's to override; an agent hands off what it has, or asks");
+      const run = lastLaneRun(rows());
+      if (!run) throw new Error("this lane has no run under a preset yet: start one with --override-budget");
+      giveOverride({ stateDir: io.stateDir }, { id: run.id, reason: text || undefined, off: !!o["--off"] }, { now: io.now });
+      io.out(o["--off"] ? `${run.id}: its budgets hold again` : `${run.id} (${run.role} on ${run.model}) and what it starts go past their budgets until it ends; the use is still counted. If the harness paused the lane for its budget: loom-pi resume`);
+      return 0;
+    }
     case "bound": {
       const s = io.ctx.project.subject;
       const at = num(o, "--at");
@@ -269,7 +280,7 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
 }
 
 export const VALUED = ["--family", "--limit", "--sim-preference", "--sim-preset", "--slot", "--level", "--task", "--kind", "--approach", "--changed", "--leverage", "--escalate", "--ref", "--parent", "--author", "--gpu-min", "--experiments", "--wall-min", "--result", "--what", "--cause", "--model", "--to", "--predicted", "--measured", "--sigma", "--resolved", "--artifact", "--bounded", "--criteria", "--tool", "--metric", "--at", "--basis", "--ceiling", "--assume", "--region", "--name", "--workload", "--hardware", "--semantics", "--why"];
-export const BARE = ["--json", "--dry-run", "--established", "--has-criteria", "--is-bounded", "--open-ended", "--beyond-known", "--plan"];
+export const BARE = ["--json", "--off", "--dry-run", "--established", "--has-criteria", "--is-bounded", "--open-ended", "--beyond-known", "--plan"];
 
 /** `loom-pi stats --group-by G` and `--economics`, over one lane or several. */
 export function statsCommand(o: { by?: string; economics?: boolean; json?: boolean }, io: CommandIo & { stateDirs?: string[] }): number {

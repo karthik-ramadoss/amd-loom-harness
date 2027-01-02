@@ -1,0 +1,98 @@
+{
+  "name": "balanced",
+  "version": 1,
+  "description": "Every workload counts the same.",
+  "workloads": {
+    "read_short": {
+      "what": "how fast a prompt of up to 32K is read",
+      "metric": "prefill_tps",
+      "prompt": [
+        4096,
+        16384,
+        32768
+      ],
+      "streams": 1,
+      "cache": "cold"
+    },
+    "read_long": {
+      "what": "how fast a long document or code base is read",
+      "metric": "prefill_tps",
+      "prompt": [
+        65536,
+        131072,
+        262144
+      ],
+      "streams": 1,
+      "cache": "cold"
+    },
+    "write_short": {
+      "what": "how fast one answer is written in a short conversation",
+      "metric": "decode_tps",
+      "context": [
+        4096,
+        32768
+      ],
+      "streams": 1
+    },
+    "write_long": {
+      "what": "how fast one answer is written deep in a long context",
+      "metric": "decode_tps",
+      "context": [
+        131072,
+        262144
+      ],
+      "streams": 1
+    },
+    "first_word": {
+      "what": "how long until the first word of an answer to a new prompt",
+      "metric": "ttft_ms",
+      "prompt": [
+        4096
+      ],
+      "streams": 1,
+      "cache": "cold"
+    },
+    "next_turn": {
+      "what": "how long until the first word of the next answer in a conversation that is cached",
+      "metric": "ttft_ms",
+      "context": [
+        32768,
+        131072
+      ],
+      "streams": 1,
+      "cache": "warm"
+    },
+    "four_chats": {
+      "what": "what four conversations at the same time get together",
+      "metric": "total_tps",
+      "context": [
+        4096
+      ],
+      "streams": 4
+    }
+  },
+  "phases": [
+    {
+      "name": "all",
+      "workloads": [
+        "read_short",
+        "read_long",
+        "write_short",
+        "write_long",
+        "first_word",
+        "next_turn",
+        "four_chats"
+      ],
+      "by": "weights",
+      "weights": {
+        "read_short": 1,
+        "read_long": 1,
+        "write_short": 1,
+        "write_long": 1,
+        "first_word": 1,
+        "next_turn": 1,
+        "four_chats": 1
+      }
+    }
+  ]
+}

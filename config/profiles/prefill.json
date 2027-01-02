@@ -1,0 +1,33 @@
+{
+  "name": "prefill",
+  "version": 1,
+  "extends": "balanced",
+  "description": "Reading first: short prompts, then long ones.",
+  "phases": [
+    {
+      "name": "short",
+      "workloads": [
+        "read_short"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "long",
+      "workloads": [
+        "read_long"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "rest",
+      "workloads": [
+        "write_short",
+        "write_long",
+        "first_word",
+        "next_turn",
+        "four_chats"
+      ],
+      "by": "limit"
+    }
+  ]
+}

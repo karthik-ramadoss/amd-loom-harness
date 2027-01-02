@@ -80,6 +80,7 @@ Each workspace has a `loom-distro.json`; start from `config/loom-distro.example.
   refuses a workspace without one.
 - `agents`: the CLI the lane runs on when it is not pi (`claude` or `agy`), with its model (`docs/agents.md`).
 - `routing`: an execution preset for the lane and every model the harness runs, with its budgets (`docs/routing.md`).
+- `intent`: what the project is to be made fast for, and which of its numbers each workload is (`docs/profiles.md`).
 - `boxes`: the lab machines a lane may use, with their GPUs (`devices`).
 - `extends`: a lane's file can take its project's settings (`"extends": "../loom-distro.json"`) and override only
   what differs.
@@ -92,6 +93,7 @@ them all.
 - `docs/getting-started.md`: start a project's agents, open them, watch them, talk to them
 - `docs/supervision.md`: how lanes are kept working, and when the overseer is woken
 - `docs/agents.md`: lanes on Claude Code and agy instead of pi
+- `docs/profiles.md`: profiles: which workloads matter, in which order, and what may not get slower for them
 - `docs/routing.md`: execution presets: which model does what, adaptive routing, budgets, discovery rounds
 - `docs/kernel.md`: what a kernel compiles to, what changed, and who has to act when it does not
 - `docs/improve.md`: the harness's list of what it lacks, and how a change of it is built, compared and accepted

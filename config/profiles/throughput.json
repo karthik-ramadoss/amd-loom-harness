@@ -1,0 +1,38 @@
+{
+  "name": "throughput",
+  "version": 1,
+  "extends": "balanced",
+  "description": "A server with many users: what all requests get together.",
+  "workloads": {
+    "many_chats": {
+      "what": "what sixteen conversations at the same time get together",
+      "metric": "total_tps",
+      "context": [
+        4096
+      ],
+      "streams": 16
+    }
+  },
+  "phases": [
+    {
+      "name": "together",
+      "workloads": [
+        "many_chats",
+        "four_chats"
+      ],
+      "by": "order"
+    },
+    {
+      "name": "rest",
+      "workloads": [
+        "read_short",
+        "read_long",
+        "write_short",
+        "write_long",
+        "first_word",
+        "next_turn"
+      ],
+      "by": "limit"
+    }
+  ]
+}

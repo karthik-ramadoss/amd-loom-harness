@@ -211,6 +211,9 @@ usage:
                               search GitHub for work on this device and the champion's hot kernels, check what
                               it finds, and add leads (scout.model in loom-distro.json reads; safe while a run goes)
   loom-pi wait-ready URL [--pid PID] [--timeout S] [--log FILE]   wait for loom-serve (0 ready, 3 failed, 4 gone, 5 timeout)
+  loom-pi profiles [list | show [NAME] [--json] | validate [NAME...]]
+                              what is to be made fast (docs/profiles.md): workloads, the order they matter in, what may not
+                              get slower; show says which of them this project can measure (intent.measure)
   loom-pi presets list | show NAME | validate [NAME...] | schema [--write]
                               execution presets (docs/routing.md): which model, on which CLI, at which effort, does each
                               role; validate checks every preset against the registry and roles, and says what cannot
@@ -273,7 +276,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing", "improve", "kernel"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "profiles", "routing", "improve", "kernel"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1684,6 +1687,14 @@ export async function main(argv) {
       return void console.log(`recorded ${id}: publishing ${commit} with recipe ${recipe} is approved; run the release again (loom-pi submit release ${recipe} --commit ${commit})`);
     }
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
+  }
+  if (opts.cmd === "profiles") {
+    const { loadConfig } = await import("../lib/config.ts");
+    const { profilesCmd } = await import("../lib/intent.ts");
+    const o = options(opts.rest, [], ["--json"]);
+    const ws = findWorkspace(cwd);
+    process.exitCode = profilesCmd(o._, { root: ROOT, cfg: fs.existsSync(path.join(ws, "loom-distro.json")) ? loadConfig(ws) : undefined, json: !!o["--json"], out: (s) => console.log(s) });
+    return;
   }
   if (opts.cmd === "presets" || opts.cmd === "routing") {
     // Execution presets and routes (lib/routing/, docs/routing.md): read-only, nothing is started.

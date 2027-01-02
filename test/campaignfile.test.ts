@@ -4,11 +4,14 @@
 //   node --test test/campaignfile.test.ts
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { type CampaignIo, campaignCmd, campaignFile, intentBrief, intentConstraint, intentLines, intentOf, lanesOf, mayLose, until } from "../lib/campaignfile.ts";
+import { recordAgent } from "../lib/agents.ts";
 import { resolveConfig } from "../lib/config.ts";
+import { pending } from "../lib/inbox.ts";
 import { tmp } from "./helpers.ts";
 
 const ROOT = path.join(import.meta.dirname, "..");
@@ -128,6 +131,24 @@ test("a change is told to the lanes that share the file; what was so at an earli
   assert.deepEqual(lanesOf(a.cfg, [...Object.keys(cfgs), "/gone"], load), [a.cfg.stateDir, b.cfg.stateDir]);
   assert.doesNotMatch(intentBrief(a.cfg, at(1, 30), a.load)!, /First until/);
   assert.match(intentBrief(a.cfg, at(2, 30).toISOString(), a.load)!, /First until/);
+});
+
+test("loom-pi campaign: every registered lane that names the same file gets the change in its inbox, no other", () => {
+  const dir = tmp("project-");
+  const registry = path.join(dir, "agents.json");
+  for (const [name, raw] of Object.entries({ a: { intent: { file: "../campaign.jsonl" } }, b: { intent: { file: "../campaign.jsonl" } }, other: {} })) {
+    fs.mkdirSync(path.join(dir, name));
+    fs.writeFileSync(path.join(dir, name, "loom-distro.json"), JSON.stringify({ workspace: ".", ...raw }));
+    recordAgent(registry, { name, kind: "loom-pi", project: "p", dir: path.join(dir, name) } as any);
+  }
+  const run = (...a: string[]) => spawnSync(process.execPath, [path.join(ROOT, "scripts", "launch.mjs"), "campaign", ...a], { cwd: path.join(dir, "a"), encoding: "utf-8", env: { ...process.env, LOOM_AGENTS_FILE: registry, LOOM_MAIL_ROLE: "proj-overseer", LOOM_DISTRO_ROOT: "" } });
+  const r = run("set", "prefill", "--say", "prefill first");
+  assert.equal(r.status, 0, r.stderr);
+  const got = Object.fromEntries(["a", "b", "other"].map((n) => [n, pending(path.join(dir, n, ".loom-distro"))]));
+  assert.deepEqual([got.a.length, got.b.length, got.other.length], [1, 1, 0]);
+  assert.deepEqual([got.b[0].from, got.b[0].when], ["proj-overseer", "wake"]);
+  assert.match(got.b[0].text, /^What matters has changed\. [\s\S]*in the user's words: "prefill first"/);
+  assert.match(run("set", "coding").stderr, /needs their words/);
 });
 
 test("a damaged line is said, and a project's lanes can share one file", () => {

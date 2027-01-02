@@ -698,9 +698,10 @@ export interface LoomConfig {
   routing: Record<string, unknown>;
   /**
    * What this project is to be made fast for (docs/profiles.md): a profile by name, and which of the project's own numbers
-   * each of its workloads is (lib/intent.ts Measure, by point: "read_short@4096").
+   * each of its workloads is (lib/intent.ts Measure, by point: "read_short@4096"). `file`: the campaign file
+   * (lib/campaignfile.ts) when the lanes of a project share one; default STATE/campaign.jsonl.
    */
-  intent: { profile?: string; measure?: Record<string, { by: string; metric: string }> };
+  intent: { profile?: string; file?: string; measure?: Record<string, { by: string; metric: string }> };
     /** Names of the device as people write them ("gfx1151", "Strix Halo"): repository and PR search terms. */
     deviceTerms: string[];
     /** Repositories whose pull requests are searched. */
@@ -1223,7 +1224,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
     piModel: String(raw.piModel ?? ""),
     thinking: String(raw.thinking ?? ""),
     routing: isPlainObject(raw.routing) ? raw.routing : {},
-    intent: isPlainObject(raw.intent) ? raw.intent : {},
+    intent: isPlainObject(raw.intent) ? { ...raw.intent, ...(raw.intent.file ? { file: ex(raw.intent.file as string, stateDir) } : {}) } : {},
     source: Array.isArray(raw.source) ? raw.source.map(String) : ["."],
     protect: Array.isArray(raw.protect) ? raw.protect.map(String) : [],
     hidden: Array.isArray(raw.hidden) ? raw.hidden.map((p: unknown) => path.resolve(String(p))) : [],

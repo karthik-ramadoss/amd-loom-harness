@@ -93,7 +93,7 @@ them all.
 - `docs/getting-started.md`: start a project's agents, open them, watch them, talk to them
 - `docs/supervision.md`: how lanes are kept working, and when the overseer is woken
 - `docs/agents.md`: lanes on Claude Code and agy instead of pi
-- `docs/profiles.md`: profiles: which workloads matter, in which order, and what may not get slower for them
+- `docs/profiles.md`: profiles and the campaign file: which workloads matter, in which order, what may not get slower for them, and what the user put first for a time
 - `docs/routing.md`: execution presets: which model does what, adaptive routing, budgets, discovery rounds
 - `docs/kernel.md`: what a kernel compiles to, what changed, and who has to act when it does not
 - `docs/improve.md`: the harness's list of what it lacks, and how a change of it is built, compared and accepted

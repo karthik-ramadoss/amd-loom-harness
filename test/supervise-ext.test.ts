@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { mock, test } from "node:test";
 import supervise from "../extensions/supervise.ts";
+import { steer } from "../lib/campaignfile.ts";
 import { emitEvent, readEvents } from "../lib/events.ts";
 import { addRule, post, wakeDue } from "../lib/inbox.ts";
 import { resolveConfig } from "../lib/config.ts";
@@ -684,6 +685,36 @@ test("standing rules are their own prompt section in every run, a restarted sess
   const b = opts();
   await h.fire("before_agent_start", { systemPrompt: "BASE", ...b });
   assert.deepEqual(b.systemPromptOptions, a.systemPromptOptions, "the same sections every run: pi patches nothing, the prompt cache holds");
+});
+
+test("what the project is to be made fast for: with the first turn, after a compaction and when it changed; it wakes nobody", async () => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const h = harness({ intent: { profile: "prefill" } });
+    const told = () => h.sent.filter((s) => s.type === "loom-intent").map((s) => [s.as, s.content.split(":")[0]]);
+    await h.fire("session_start", { reason: "startup" });
+    assert.deepEqual(told(), [["nextTurn", "What this project is to be made fast for"]]);
+    await tick();
+    assert.equal(told().length, 1, "said once");
+    steer(h.cfg, { ts: new Date().toISOString(), by: "user", type: "focus", workloads: ["four_chats"], until: new Date(Date.now() + 3_600_000).toISOString() });
+    await tick();
+    assert.deepEqual(told()[1], ["nextTurn", "What matters has changed. What this project is to be made fast for"], "idle: with its next turn");
+    h.ctx.idle = false;
+    steer(h.cfg, { ts: new Date().toISOString(), by: "user", type: "resume" });
+    await tick();
+    assert.equal(told()[2][0], "steer", "in the middle of a run: now");
+    await h.fire("session_compact", {});
+    assert.equal(told().length, 4);
+    await h.fire("session_start", { reason: "reload" });
+    await tick();
+    assert.equal(told().length, 4, "a reload keeps the conversation, which has it");
+    const none = harness();
+    await none.fire("session_start", { reason: "startup" });
+    await tick();
+    assert.equal(none.sent.length, 0, "no profile: nothing is said");
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("a rule added mid-conversation reaches the prompt only at the next compaction (it went out as a message); a reload does not fold it, a new session does", async () => {

@@ -14,7 +14,7 @@ loom-pi profiles show coding         phases, workloads, what is protected, and w
 loom-pi profiles validate [NAME...]  check the files
 ```
 
-**State:** profiles can be written, checked and shown. Nothing chooses work by them yet.
+**State:** a project can have a profile, and every agent is told it. The work list does not rank by it yet.
 
 ## A profile
 
@@ -56,3 +56,24 @@ In `loom-distro.json`:
 
 `by` is `perf`, `focus:NAME` (`commands.perfFocus`) or `guard:NAME` (`measure.guards`). A workload without lengths, or with one, can be named as a whole. What has no entry, or names a command
 the project does not have, is shown as *not measurable here*, with the reason. A similar number never takes its place.
+
+## The campaign file
+
+What the user wants of this project *now*. It holds the profile as it was when chosen, so editing or removing the profile's file changes nothing here.
+
+```
+loom-pi campaign                                        what is wanted now, and the order it gives
+loom-pi campaign set coding                             choose a profile; it starts at its first phase
+loom-pi campaign phase files                            go to a phase, or back to one
+loom-pi campaign steer --focus four_chats --for 3h      first for a time; --protect read_long watches one meanwhile
+loom-pi campaign resume-profile                         end that sooner
+```
+
+- **Where:** `STATE/campaign.jsonl`, one line per change, nothing rewritten. Lanes of one project share a file when their configuration names it: `"intent": { "profile": "coding", "file": "../campaign.jsonl" }`.
+  Without a choice on file, `intent.profile` counts. Neighbouring folders are never guessed to be the same project.
+- **Who:** only the user, at a terminal. An overseer that passes it on adds `--say "the user's words"`, which are kept and shown with it. A lane reads it and cannot change it.
+- **Expiry** needs no process: the file is read when it is needed, and what has ended does not count. A phase never changes by itself.
+- **Agents** get it in at most twelve lines: with the first turn of a conversation, after every compaction (hosted lanes too), in the packet of a companion, and again when it changed. It rides on a
+  turn that comes anyway, so it wakes nobody, and it is no part of the system prompt, so a change costs no cache.
+- A line that cannot be read is counted and said, since a wish may be lost in it.
+- A focus can protect what the profile lets go, and never lets go what the profile protects. No line has a field for money, models, permissions or checks.

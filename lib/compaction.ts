@@ -307,6 +307,8 @@ export interface SummaryInput {
   rules?: string;
   /** Rules the user added during the run (loom-pi tell --rule). */
   standingRules?: string[];
+  /** What the project is to be made fast for (lib/campaignfile.ts intentBrief). */
+  intent?: string;
   /** The work queue, formatted (lib/workqueue.ts). */
   queue?: string[];
   ledger: Ledger;
@@ -362,6 +364,7 @@ export function buildSummary(i: SummaryInput): string {
   sections.push({ title: "Directives (what you were told, verbatim, oldest first; the newest counts; follow them)", lines: dir, priority: 9, keep: 3 });
 
   if (i.standingRules?.length) sections.push({ title: "Standing rules the user added during the run (follow them)", lines: i.standingRules.map((r) => `- ${trim(r, 800)}`), priority: 10, keep: i.standingRules.length });
+  if (i.intent) sections.push({ title: "What this is for", lines: [i.intent], priority: 10, keep: 1 });
   if (i.queue?.length) sections.push({ title: "Work queue (the user's order; loom_queue to start, finish or stop items)", lines: i.queue, priority: 10, keep: i.queue.length });
   if (i.rules) sections.push({ title: "Harness rules", lines: [trim(i.rules, 2500)], priority: 8, keep: 1 });
 

@@ -20,6 +20,7 @@ import { HARNESS_ROOT, type LoomConfig, fillTemplate, loadConfig } from "../lib/
 import { defaultRunner } from "../lib/exec.ts";
 import { type LoomEvent, emitEvent, eventCursor, formatEvent, readEvents } from "../lib/events.ts";
 import { withFeature } from "../lib/features.ts";
+import { intentBrief } from "../lib/campaignfile.ts";
 import { formatMessage, post, standingRules, take, wakeDue } from "../lib/inbox.ts";
 import { trackJobsRunning, workerJobs } from "../lib/tracks.ts";
 import { endBlock, formatBlock, readBlock, recordBlock, writeBlock } from "../lib/block.ts";
@@ -347,6 +348,7 @@ export default function (piBase: ExtensionAPI) {
     if (!holdsWork(cfg.stateDir)) ensureRunners(cfg, store, queued(cfg.stateDir).map((i) => i.input));
     for (const m of take(cfg.stateDir, ["now"])) send("loom-inbox", formatMessage(m), "steer");
     for (const m of take(cfg.stateDir, ["next"])) send("loom-inbox", formatMessage(m), "followUp");
+    tellIntent();
     // A block on a box's halt (loom_block on halt): look once a minute; when the HALT is gone, wake the agent.
     const blocked = readBlock(cfg.stateDir);
     if (blocked?.on === "halt" && blocked.box && !haltCheckInFlight && Date.now() - lastHaltCheck >= 60_000) {
@@ -501,6 +503,19 @@ export default function (piBase: ExtensionAPI) {
     }
   };
 
+  // What the project is to be made fast for (lib/campaignfile.ts): with the first turn of a conversation and after each
+  // compaction, and again when it changed. It rides on a turn that comes anyway: nothing is woken for it.
+  let toldIntent: string | undefined;
+  const tellIntent = (fresh = false) => {
+    const text = intentBrief(cfg, new Date());
+    if (fresh) toldIntent = undefined;
+    if (!text || text === toldIntent) return;
+    const content = toldIntent === undefined ? text : `What matters has changed. ${text}`;
+    toldIntent = text;
+    pi.sendMessage({ customType: "loom-intent", content, display: true }, { deliverAs: ctxRef?.isIdle?.() === false ? "steer" : "nextTurn" });
+  };
+  pi.on("session_compact", () => tellIntent(true));
+
   pi.on("session_start", (e: any, ctx: any) => {
     cfg = loadConfig(ctx.cwd);
     // A new or resumed conversation starts with a cold cache: fold every standing rule into the prompt. A reload keeps
@@ -515,6 +530,9 @@ export default function (piBase: ExtensionAPI) {
     // 22:32 on 2026-11-25 overwrote it, so status and runnerStale named code the agent never ran).
     if (ctx?.mode !== "print") recordLoaded(cfg.stateDir, "session");
     ctxRef = ctx;
+    // A reload keeps the conversation, which has it already.
+    if (e?.reason === "reload") toldIntent = intentBrief(cfg, new Date());
+    else if (ctx?.mode !== "print") tellIntent(true);
     cursor = eventCursor(cfg.stateDir);
     knownLeads = new Set(leadStates(cfg.stateDir).keys());
     askedUser = false;

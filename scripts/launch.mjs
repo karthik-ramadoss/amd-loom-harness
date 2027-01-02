@@ -214,6 +214,11 @@ usage:
   loom-pi profiles [list | show [NAME] [--json] | validate [NAME...]]
                               what is to be made fast (docs/profiles.md): workloads, the order they matter in, what may not
                               get slower; show says which of them this project can measure (intent.measure)
+  loom-pi campaign [status] [--json] | set PROFILE | phase NAME | resume-profile
+                   | steer --focus WORKLOAD[,...] --for 3h [--protect WORKLOAD[,...]]   (each change: [--say "WORDS"])
+                              what the user wants of this project now, kept across compactions and restarts and told to
+                              every run; steer puts workloads first for a time. Only the user changes it; an overseer
+                              that passes it on gives their words (docs/profiles.md)
   loom-pi presets list | show NAME | validate [NAME...] | schema [--write]
                               execution presets (docs/routing.md): which model, on which CLI, at which effort, does each
                               role; validate checks every preset against the registry and roles, and says what cannot
@@ -276,7 +281,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "profiles", "routing", "improve", "kernel"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "profiles", "campaign", "routing", "improve", "kernel"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -1687,6 +1692,14 @@ export async function main(argv) {
       return void console.log(`recorded ${id}: publishing ${commit} with recipe ${recipe} is approved; run the release again (loom-pi submit release ${recipe} --commit ${commit})`);
     }
     throw new Error("usage: loom-pi submit status | list | calibrate [RECIPE] [--pairs N] | release [RECIPE] [--commit C] | approve-release RECIPE COMMIT [--by NAME]");
+  }
+  if (opts.cmd === "campaign") {
+    const { loadConfig } = await import("../lib/config.ts");
+    const { campaignCmd } = await import("../lib/campaignfile.ts");
+    const { atTerminal, senderOf } = await import("../lib/inbox.ts");
+    const o = options(opts.rest, ["--focus", "--protect", "--for", "--say"], ["--json"]);
+    process.exitCode = campaignCmd(o, { cfg: loadConfig(findWorkspace(cwd)), env: process.env, now: () => new Date(), person: atTerminal(), sender: senderOf(atTerminal()), out: (s) => console.log(s) });
+    return;
   }
   if (opts.cmd === "profiles") {
     const { loadConfig } = await import("../lib/config.ts");

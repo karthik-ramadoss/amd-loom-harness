@@ -29,6 +29,7 @@ import { redact } from "./trace.ts";
 import { OVERSEER_ROLE } from "./overseer.ts";
 import { RANKER_ROLE } from "./ranker.ts";
 import { PLANNER_ROLE } from "./research.ts";
+import { intentBrief } from "./campaignfile.ts";
 import { standingRules } from "./inbox.ts";
 import { formatQueue, items } from "./workqueue.ts";
 import { readWorkspaceMemory } from "./workspacemem.ts";
@@ -353,6 +354,7 @@ export function statePacket(cfg: LoomConfig, ledger: Ledger, now = Date.now()): 
   return buildSummary({
     userMessages: [],
     standingRules: standingRules(cfg.stateDir),
+    intent: intentBrief(cfg, new Date(now)),
     queue: formatQueue(items(cfg.stateDir)),
     ledger,
     champion: state.champion ? { label: state.champion.label, metrics: state.champion.metrics } : undefined,

@@ -42,7 +42,8 @@ export const EVIDENCE_KINDS = [
   "resumed",
   "blocked", // a dependency, model or quota is missing
   "unblocked",
-  "reopened", // by the harness: the champion, SDK, device or a bound that a rest stood on changed (`level`: up to which)
+  "reopened", // by the harness: the champion or a bound that a rest stood on changed (`level`: up to which)
+  "environment", // by the harness: the SDK and machine the lane works with; another than before reopens what rests on them
   "assignment-ended", // a routed run finished
 ] as const;
 export type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
@@ -125,6 +126,8 @@ export interface Scope {
   /** Evidence since the state was entered: what its rules are judged on. */
   open: Evidence[];
   seen: string[];
+  /** The SDK and machine it was last worked on with. */
+  world?: string;
   history: Transition[];
   /** How often each trigger (rule and cause) has moved the scope up: the same one again and again is a circle. */
   triggers: Record<string, number>;
@@ -168,6 +171,8 @@ export function evidenceError(e: Evidence): string | undefined {
   if (e.kind === "failure" && (!e.approach || !e.cause)) return "failure: needs its approach and cause";
   if ((e.kind === "blocked" || e.kind === "paused") && !e.cause) return `${e.kind}: needs its cause, ${e.kind === "blocked" ? "what is missing" : "why"}`;
   if (e.kind === "saturated" && (e.level === undefined || !LEVELS[e.level])) return `saturated: needs its level, 0 to ${LEVELS.length - 1} (${LEVELS.join(", ")})`;
+  if (e.kind === "environment" && e.by !== "harness") return "environment: the harness reads it from the machine";
+  if (e.kind === "blocked" && e.by === "agent" && !e.until) return "blocked: needs --until, what would end it; the harness looks again on its own clock";
   if (e.kind === "optimal" && e.by !== "harness") return "optimal: computed from proven bounds (loom-pi routing bound), not asserted";
   if (e.kind === "paused" && e.by === "agent") return "paused: by the operator or a budget; an agent without ideas records a saturated level, and the search goes to another";
   if (e.kind === "discrepancy" && (e.predicted === undefined || e.measured === undefined)) return "discrepancy: needs predicted and measured";
@@ -286,7 +291,7 @@ function fired(s: Scope, c: ControllerCfg): Fired | undefined {
   }
   if (s.state === "discover") return on(s.open.find((e) => e.kind === "finding"), "validate", "finding", "an actionable finding");
   if (s.state === "validate") {
-    if (last("review-unavailable")) return on(last("review-unavailable"), "exploit", "review-unavailable", "no independent model is left to review it: the finding waits on record");
+    if (last("review-unavailable")) return on(last("review-unavailable"), "exploit", "review-unavailable", "the finding waits on record, not admitted");
     const o = last("objection");
     const a = last("admitted");
     // The later word counts: an objection answered by a new review, or an admission withdrawn.
@@ -347,6 +352,11 @@ export function step(scope: Scope, evidence: Evidence[], c: ControllerCfg): Step
     if (e.kind === "failure" && !s.failed.some((x) => x.approach === e.approach && x.cause === e.cause)) s.failed.push({ approach: e.approach!, cause: e.cause!, evidence: e.id });
     if (e.kind === "checkpoint") s.checkpoints.push({ ts: e.ts, text: e.text ?? e.id, evidence: e.id });
     if (e.kind === "saturated") s.saturated[e.level!] = e.id;
+    if (e.kind === "environment") {
+      const was = s.world;
+      s.world = e.text;
+      if (was === undefined || was === e.text || !resting(s.state)) continue;
+    }
     if (e.kind === "kept") {
       // Progress: the limits that guard against going round in circles start again, and the levels below are worth
       // searching again on the new champion.
@@ -361,7 +371,7 @@ export function step(scope: Scope, evidence: Evidence[], c: ControllerCfg): Step
       if (e.began && e.began !== s.state) continue;
       s.assignments++;
       if (e.model && c.frontier.includes(e.model)) s.specialists++;
-    } else if (e.kind !== "checkpoint" && (e.kind !== "reopened" || resting(s.state))) s.open.push(e);
+    } else if (e.kind !== "checkpoint" && ((e.kind !== "reopened" && e.kind !== "environment") || resting(s.state))) s.open.push(e);
     out.held = [];
     s = advance(s, e, c, out);
   }
@@ -434,12 +444,12 @@ function advance(s: Scope, e: Evidence, c: ControllerCfg, out: StepResult): Scop
       s.rest = { ...s.rest!, from: rest.from, ...(rest.resume ? { resume: rest.resume } : {}) };
       return s;
     }
-    const say = (to: AdaptiveState, rule: string, reason: string) => go({ to, rule, reason: e.text ?? reason, evidence: [e.id] });
-    if (e.kind === "reopened" && e.by === "harness") {
+    const say = (to: AdaptiveState, rule: string, reason: string) => go({ to, rule, reason: e.kind === "environment" ? `another SDK or machine: ${e.text}` : (e.text ?? reason), evidence: [e.id] });
+    if (e.by === "harness" && (e.kind === "reopened" || e.kind === "environment")) {
       // The ground changed, not the evidence: what was used up on the old one is open again, and a pause for money or by
       // the operator is no claim about the search.
       if (!waits && s.state !== "blocked") return s;
-      for (const l of [0, 1, 2, 3, 4] as Level[]) if (l <= (e.level ?? 1)) delete s.saturated[l];
+      for (const l of [0, 1, 2, 3, 4] as Level[]) if (l <= (e.kind === "environment" ? 4 : (e.level ?? 1))) delete s.saturated[l];
       say(s.state === "blocked" ? back : "investigate", s.state === "blocked" ? "resumed" : "new-ground", "what it rested on has changed");
     } else if (e.kind === "reopened" && (e.by === "user" || s.rest?.reason !== "operator")) say("triage", "reopened", "reopened");
     else if ((e.kind === "resumed" || e.kind === "unblocked") && (e.by === "user" || (!waits && s.rest?.reason !== "operator"))) say(back, "resumed", "what it waited for is there");

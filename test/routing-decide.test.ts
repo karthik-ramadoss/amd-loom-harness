@@ -111,6 +111,38 @@ test("a review is never the author's, and runs under the validate policy from a 
   assert.equal(other.model, "astra");
 });
 
+test("the model whose finding waits does not review it; when nobody else can, the lane goes on and the finding stays unadmitted", () => {
+  const l = lane();
+  l.ev("scoped", { openEnded: true });
+  l.ev("finding", { model: "opus", text: "a 9% mechanism" });
+  const r = l.ask({ role: "scientific-review" });
+  assert.deepEqual([r.state, r.model], ["validate", "astra"]);
+
+  const only = (o: Parameters<typeof lane>[0]) => {
+    const x = lane(o);
+    x.ev("scoped", { openEnded: true });
+    x.ev("finding", { model: "opus", text: "a 9% mechanism" });
+    return [x, x.ask({ role: "scientific-review" })] as const;
+  };
+  const noModel = { models: { ...OVERLAY.models, astra: { ...OVERLAY.models.astra, available: false, reason: "no quota" } } };
+  const [x, no] = only({ overlay: noModel });
+  assert.deepEqual([no.action, no.unreviewed], ["refuse", "no model that did not write it can run"]);
+  assert.match(no.reasons.join("; "), /nothing is admitted.*the operator can review it/);
+  const s = readScopes(x.d.stateDir)[0];
+  assert.deepEqual([s.state, s.history.at(-1)!.rule], ["exploit", "review-unavailable"]);
+  assert.equal(readEvidence(x.d.stateDir).some((e) => e.kind === "admitted"), false);
+  assert.equal(x.ask().action, "run", "and there is work it can do");
+
+  const [y, poor] = only({ budgets: { campaign: { usd: 7 } } });
+  assert.equal(poor.unreviewed, "the budget holds no review");
+  assert.equal(readScopes(y.d.stateDir)[0].state, "exploit");
+  // A reviewer that is only busy is waited for.
+  const [z, first] = only({});
+  assert.equal(first.action, "run");
+  const busy = z.ask({ role: "scientific-review" });
+  assert.deepEqual([busy.action, busy.unreviewed, readScopes(z.d.stateDir)[0].state], ["refuse", undefined, "validate"]);
+});
+
 test("a frontier model gets two runs in a state, then hands back", () => {
   const l = lane();
   l.ev("scoped", { openEnded: true });

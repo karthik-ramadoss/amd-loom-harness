@@ -2,15 +2,17 @@
  * What a lane knows about how fast its program can get (docs/routing.md "The campaign"), in STATE/routing/campaign.jsonl:
  * bounds, references, opportunities by level, and closed regions with their evidence. The best verified numbers are
  * the champion's (STATE/state.json). A checkpoint reached is evidence that moves nothing; a measurement faster than a
- * bound allows is a discrepancy; a gap closed by a proven bound is optimality for the bound's own scope and no more.
+ * bound allows is a discrepancy; a gap closed by a bound whose proof was checked is optimality for the bound's own scope
+ * and no more. A lane that rests is open again when what it rested on changes.
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Ledger, type LedgerEntry } from "../ledger.ts";
 import { type HarnessState, progressMetrics, readState } from "../state.ts";
-import { type Evidence, LEVELS, type Level } from "./adaptive.ts";
-import { type Bound, type Gap, type Measured, type Subject, fromMs, gap, mismatch, toMs } from "./bounds.ts";
+import { type Evidence, LEVELS, type Level, type Scope } from "./adaptive.ts";
+import { type Bound, CEILINGS, type Gap, type Measured, type Subject, fromMs, gap, mismatch, toMs } from "./bounds.ts";
+import { proofStale } from "./proof.ts";
 import type { RoutingContext } from "./resolve.ts";
 
 export interface Opportunity {
@@ -57,7 +59,10 @@ export function appendCampaign(stateDir: string, row: CampaignRow): void {
   fs.appendFileSync(file(stateDir), `${JSON.stringify(row)}\n`);
 }
 
-/** The bounds as they stand: a revised one names the assumption that failed, and then applies to nothing. */
+/**
+ * The bounds as they stand: a revised one names the assumption that failed, and then applies to nothing; a proven one
+ * whose proof was made from files that have changed is a claim until it is proved again.
+ */
 export function boundsOf(rows: CampaignRow[]): Bound[] {
   const by = new Map<string, Bound>();
   for (const r of rows) {
@@ -65,7 +70,10 @@ export function boundsOf(rows: CampaignRow[]): Bound[] {
     const old = r.type === "bound-revised" ? by.get(r.id) : undefined;
     if (r.type === "bound-revised" && old) by.set(r.id, { ...old, assumptions: [...old.assumptions.filter((a) => a.text !== r.assumption), { text: r.assumption ?? r.why, holds: false, ref: r.refs[0] }] });
   }
-  return [...by.values()];
+  return [...by.values()].map((b) => {
+    const why = b.basis === "proven" && b.proof ? proofStale(b.proof) : undefined;
+    return why ? { ...b, unproven: why } : b;
+  });
 }
 
 export function openOpportunities(rows: CampaignRow[]): Opportunity[] {
@@ -146,6 +154,29 @@ export function campaignEvidence(stateDir: string, ctx: RoutingContext, now: str
   }
   // Optimal only when every measured metric of the program is as close to a proven bound as it can be measured.
   if (best.length && gaps.length === best.length && gaps.every((x) => x.g.state === "closed")) out.push({ id: `optimal:${label}:${gaps.map((x) => x.g.bound.id).join("+")}`, ts: now, kind: "optimal", by: "harness", refs: [`trial:${label}`, ...gaps.map((x) => `bound:${x.g.bound.id}`)], text: `${ctx.project.subject!.name} on ${ctx.project.subject!.hardware}, ${ctx.project.subject!.workload}, ${ctx.project.subject!.semantics}: within measurement uncertainty of the proven bound` });
+  return out;
+}
+
+/**
+ * What changed under a lane that rests, so that it is not at rest on ground that is gone: another champion, a bound
+ * taken back, a proof that no longer closes the gap, and the time to look again at what it was blocked on. `own`: what
+ * campaignEvidence says now.
+ */
+export function changedGround(stateDir: string, s: Scope, own: Evidence[], now: string): Evidence[] {
+  const r = s.rest;
+  if (!r) return [];
+  const e = (o: Pick<Evidence, "id" | "kind" | "text"> & Partial<Evidence>): Evidence => ({ ts: now, by: "harness", ...o });
+  if (s.state === "blocked") return r.recheckAt && now >= r.recheckAt ? [e({ id: `recheck:${r.since}`, kind: "unblocked", text: `time to look again: ${r.until ?? r.condition}` })] : [];
+  const c = readState(stateDir).champion;
+  const out: Evidence[] = [];
+  if (c?.ts && c.ts > r.since) out.push(e({ id: `champion:${c.hash}`, kind: "reopened", level: 1, refs: [`trial:${c.label}`], text: `another champion, ${c.label}: what was used up on the one before is worth another look` }));
+  const rows = readCampaign(stateDir);
+  for (const x of rows) {
+    if (x.type !== "bound-revised" || x.ts <= r.since) continue;
+    const b = rows.find((y) => y.type === "bound" && y.id === x.id) as Bound | undefined;
+    out.push(e({ id: `revised:${x.id}:${x.ts}`, kind: "reopened", level: Math.min(4, Math.max(0, CEILINGS.indexOf(b?.ceiling ?? "fundamental"))) as Level, refs: [`bound:${x.id}`, ...x.refs], text: `the bound ${x.id} no longer holds: ${x.why}` }));
+  }
+  if (s.state === "optimal" && !out.length && !own.some((x) => x.kind === "optimal")) out.push(e({ id: `unproven:${r.since}`, kind: "reopened", level: 4, text: "no checked proof closes the gap any more" }));
   return out;
 }
 

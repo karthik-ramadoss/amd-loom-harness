@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import type { Trace } from "../trace.ts";
 import { type ControllerCfg, type Evidence, type Scope, type StepResult, controllerCfg, resting, step } from "./adaptive.ts";
-import { campaignEvidence, deadlineAt } from "./campaign.ts";
+import { campaignEvidence, changedGround, deadlineAt } from "./campaign.ts";
 import { type Amounts, type Ask, type Entry, check, entries, readRows, release, reserve, routingDir, settle } from "./budget.ts";
 import { type Decision, type Request, budgetOf, budgetPolicy, decide } from "./decide.ts";
 import { type Cost, type PricedModel, type Tokens, costOf, estimateRun, pricingFor } from "./economics.ts";
@@ -26,6 +26,8 @@ export interface RunDeps {
   now?: () => Date;
   newId?: () => string;
   ledgerFile?: string;
+  /** The SDK and machine this lane works with, in one line. */
+  world?: string;
 }
 
 let n = 0;
@@ -53,6 +55,9 @@ export function laneState(d: RunDeps, lane: string, family?: string, extra?: Evi
   const now = (d.now?.() ?? new Date()).toISOString();
   // The whole program's checkpoints and bounds are the lane's, not one family's.
   const own = family ? [] : campaignEvidence(d.stateDir, d.ctx, now, d.ledgerFile);
+  const scope = readScope(d.stateDir, lane, family, cfg, now);
+  if (d.world && scope.world !== d.world) own.push({ id: `environment:${now}`, ts: now, kind: "environment", by: "harness", text: d.world });
+  own.push(...changedGround(d.stateDir, scope, own, now));
   return sync(d.stateDir, { lane, family, cfg, now, extra: [...own, ...(extra ?? [])], config: d.ctx.hash, ledgerFile: d.ledgerFile });
 }
 
@@ -91,7 +96,7 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     }
     return first;
   };
-  const say = (kind: "paused" | "resumed", text: string): void => {
+  const say = (kind: "paused" | "resumed" | "review-unavailable", text: string): void => {
     const e: Evidence = { id: `${kind}:${q.id}`, ts: q.ts, kind, by: "harness", cause: text, text };
     evidence.push(e);
     scope = step(scope!, [e], cfg!).scope;
@@ -105,6 +110,8 @@ export function decideIn(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     const why = fits();
     if (why) say("paused", `${BUDGET_PAUSE}${why}`);
   }
+  // VALIDATE waits for a review: one that cannot take place is no reason to do nothing. The finding stays unadmitted.
+  if (decision.unreviewed && scope?.state === "validate") say("review-unavailable", decision.unreviewed);
   return { decision, ask, scope, evidence };
 }
 

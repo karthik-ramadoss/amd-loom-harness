@@ -559,7 +559,8 @@ async function routingIo(cwd, rawCfg, flags) {
   // A model's own shell has LOOM_DISTRO_ROOT from the launcher: what it says needs refs, and it cannot pause the lane.
   const by = process.env.LOOM_DISTRO_ROOT ? "agent" : "user";
   const { Trace } = await import("../lib/trace.ts");
-  return { ctx: at(), stateDir: cfg.stateDir, lane: workspaceTag(cfg.workspace), project: path.basename(path.dirname(cfg.workspace)), trace: new Trace(cfg.traceDir, { session: "routing" }), by, out: (s) => console.log(s), other: (o) => at(Object.fromEntries(Object.entries(o).filter(([, v]) => v))) };
+  const { worldOf } = await import("../lib/routing/slots.ts");
+  return { ctx: at(), stateDir: cfg.stateDir, world: worldOf(cfg), lane: workspaceTag(cfg.workspace), project: path.basename(path.dirname(cfg.workspace)), trace: new Trace(cfg.traceDir, { session: "routing" }), by, out: (s) => console.log(s), other: (o) => at(Object.fromEntries(Object.entries(o).filter(([, v]) => v))) };
 }
 
 /** Pull `--flag VALUE` and bare `--flag` options out of the rest arguments. */

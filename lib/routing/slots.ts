@@ -8,6 +8,8 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { deviceKey } from "../calibrate.ts";
+import { sdkVersion } from "../conditions.ts";
 import { HARNESS_ROOT, type LoomConfig } from "../config.ts";
 import { priceTable } from "../cost.ts";
 import type { Runner } from "../exec.ts";
@@ -59,6 +61,7 @@ export interface SlotIo {
   now?: () => Date;
   newId?: () => string;
   roots?: SessionRoots;
+  world?: string;
 }
 
 export interface SlotRouting {
@@ -68,6 +71,9 @@ export interface SlotRouting {
   /** The lane session's own decision: what its companions' runs belong to. */
   parent?: string;
 }
+
+/** What a lane's conclusions were reached with; another SDK or machine opens them again. */
+export const worldOf = (cfg: Pick<LoomConfig, "venv">): string => deviceKey(sdkVersion(cfg.venv));
 
 /** $LOOM_ROUTING_RUN: the decision a lane session runs under (scripts/launch.mjs). */
 export const RUN_ENV = "LOOM_ROUTING_RUN";
@@ -80,7 +86,7 @@ export function slotRouting(cfg: LoomConfig, io: SlotIo = {}): SlotRouting | und
   const ctx = routingContext({ root: HARNESS_ROOT, project: cfg.routing, runtime, env, home: io.home, probe: io.probe });
   if (!ctx) return undefined;
   return {
-    d: { ctx, stateDir: cfg.stateDir, budgetDir: io.budgetDir, piPrices: io.piPrices ?? priceTable(), trace: io.trace, now: io.now, newId: io.newId },
+    d: { ctx, stateDir: cfg.stateDir, budgetDir: io.budgetDir, piPrices: io.piPrices ?? priceTable(), trace: io.trace, now: io.now, newId: io.newId, world: io.world ?? worldOf(cfg) },
     lane: workspaceTag(cfg.workspace),
     project: path.basename(path.dirname(path.resolve(cfg.workspace))),
     ...(env[RUN_ENV] ? { parent: env[RUN_ENV] } : {}),
@@ -139,7 +145,7 @@ export function slotModel(cfg: LoomConfig, slot: string, io: SlotIo = {}, as?: s
   const review = s.d.ctx.roles.roles[role].review;
   const state = review && scope?.state !== "discover" ? "validate" : scope && policyState(scope);
   try {
-    return modelOf(resolveRoute(state ? inState(s.d.ctx, state) : s.d.ctx, { role, slot, exclude: review ? authors(cfg, s) : [] }));
+    return modelOf(resolveRoute(state ? inState(s.d.ctx, state) : s.d.ctx, { role, slot, exclude: review ? [...authors(cfg, s), ...(scope?.state === "validate" && scope.author ? [scope.author] : [])] : [] }));
   } catch (e) {
     if (e instanceof RouteError) return undefined; // the decision itself says it, when the slot runs
     throw e;

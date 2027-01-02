@@ -20,7 +20,7 @@ import { readPause, writePause } from "../lib/pause.ts";
 import { entries, readRows } from "../lib/routing/budget.ts";
 import { laneRouting, newAgentRouting, paneArgs, routingFlag } from "../lib/routing/lane.ts";
 import { abandonLane, chargeLane, endDead, giveOverride, laneRefusal, lastLaneRun, startLane, transitionText } from "../lib/routing/lanerun.ts";
-import { type Trusted, recordReview, reviewRefusal, trustedChanges, verdictOf } from "../lib/routing/review.ts";
+import { admitFiles, type Trusted, recordReview, reviewRefusal, trustedChanges, verdictOf } from "../lib/routing/review.ts";
 import { budgetPolicy } from "../lib/routing/decide.ts";
 import { laneState } from "../lib/routing/run.ts";
 import { type SlotIo, openSlot, slotRouting } from "../lib/routing/slots.ts";
@@ -406,6 +406,14 @@ test("loom-pi routing override: the operator's for the lane's last start, shown 
   assert.match(run(agent, "routing", "decide", "--role", "records", "--task", "t", "--override-budget"), /failed: .*an agent's own shell cannot lift its budget/);
   assert.match(run(agent, "headless", "--override-budget", "do it"), /failed: .*an agent's own shell cannot lift its budget/);
   assert.match(run(agent, "pane", "new", "x", w.ws, "--override-budget"), /failed: .*an agent's own shell cannot lift its budget/);
+  assert.match(run(agent, "routing", "admit", "gates/tol.json", "it is fine"), /failed: .*admit is the operator's own review/);
+  // What an agent closes needs something that exists behind it; the operator's word does not.
+  const close = (env: Record<string, string>, ref: string) => run(env, "routing", "close", "--level", "0", "--assume", "this layout", "--ref", ref, "tile sizes: all measured");
+  assert.match(close(agent, "trial:nothing"), /failed: .*no such record or file: trial:nothing/);
+  assert.match(close(agent, d.id), /^c1: /);
+  fs.writeFileSync(path.join(w.ws, "sweep.csv"), "");
+  assert.match(close(agent, "sweep.csv:12"), /^c2: /);
+  assert.match(close({}, "my notes"), /^c3: /);
   run({}, "routing", "override", "--off");
   assert.doesNotMatch(run({}, "routing", "status"), /overridden/);
   assert.equal(w.rows().filter((r) => r.type === "override").length, 2, "the refused ones left nothing");
@@ -575,6 +583,12 @@ test("a trusted file that changed is not measured until another model admitted e
   fs.writeFileSync(answer, "The bound allows it.\n**VERDICT: admit**");
   assert.equal(await why(), undefined);
   put("gates/tol.json", "1e-2");
+  assert.match((await why())!, /changed since its review/);
+  // With no model left to ask, the operator's own review of these bytes counts, and only of these.
+  assert.throws(() => admitFiles(w.cfg, ["kernel.loom"], "it is fine", new Date(0)), /kernel\.loom is not a trusted file here/);
+  assert.deepEqual(admitFiles(w.cfg, ["gates/tol.json"], "checked by hand against the reference", new Date(0)).map((x) => x.kind), ["tolerance-weakening"]);
+  assert.equal(await why(), undefined);
+  put("gates/tol.json", "1e-1");
   assert.match((await why())!, /changed since its review/);
   // The extension holds the trial, and only the trial.
   await session(w, { PATH: `${path.join(w.base, "bin")}:${process.env.PATH}` }, async (h) => {

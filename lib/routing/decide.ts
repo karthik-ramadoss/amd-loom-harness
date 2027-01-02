@@ -91,6 +91,8 @@ export interface Decision {
   shadow?: Pick<Recommendation, "model" | "basis">;
   remaining: Remaining[];
   refusals?: Refusal[];
+  /** A review that cannot take place, and why: what waits for it is not admitted, and the lane does not wait. */
+  unreviewed?: string;
   config: string;
   route?: Route;
   /** What was asked, so that a replay can ask it again. */
@@ -148,6 +150,8 @@ function ancestors(past: Decision[], id: string | undefined): Decision[] {
   for (let d = id ? by.get(id) : undefined; d && !out.includes(d); d = d.parent ? by.get(d.parent) : undefined) out.push(d);
   return out;
 }
+
+const NO_REVIEWER = "without an independent review nothing is admitted: what waits for it stays on record, and the operator can review it (loom-pi routing admit)";
 
 /** The decision, and what to reserve for it. Nothing is written: see `route` in lib/routing/run.ts. */
 export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: Ask; limits: Budgets; policy: Policy } {
@@ -241,13 +245,14 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   }
 
   // 7. The route. The author of the work never reviews it.
-  const exclude = cat.review && q.author ? [q.author].flat() : [];
+  // Nor does the model whose finding waits for this review.
+  const exclude = cat.review ? [...new Set([...[q.author ?? []].flat(), ...(s?.state === "validate" && s.author ? [s.author] : [])])] : [];
   let route: Route;
   const routed = (lv: number) => resolveRoute(ctx, { role, slot: q.slot, coverage: a && !a.routing.verificationAware ? undefined : q.coverage, level: lv, exclude });
   try {
     route = routed(level);
   } catch (e) {
-    return done({ action: "refuse", reasons: e instanceof RouteError ? e.reasons : [(e as Error).message], policy: ctx.preset.name });
+    return done({ action: "refuse", reasons: [...(e instanceof RouteError ? e.reasons : [(e as Error).message]), ...(cat.review ? [NO_REVIEWER] : [])], ...(cat.review ? { unreviewed: "no model that did not write it can run" } : {}), policy: ctx.preset.name });
   }
   why.push(`${d.ctx.adaptive ? `${st} runs under ${ctx.preset.name}: ` : ""}${route.role} is ${route.model}'s${route.level ? ` at escalation level ${route.level}` : ""}`, ...route.notes);
 
@@ -332,6 +337,8 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     ...(shadow ? { shadow: { ...(shadow.model ? { model: shadow.model } : {}), basis: shadow.basis } } : {}),
     route,
   };
-  if (no.length) return done({ ...out, action: "refuse", reasons: [...no.map((r) => r.why), ...why], refusals: no });
+  // Runs that are going on end; a budget that holds no review does not grow by waiting.
+  const unpaid = !!cat.review && no.some((r) => r.key !== "concurrent");
+  if (no.length) return done({ ...out, action: "refuse", reasons: [...no.map((r) => r.why), ...why, ...(unpaid ? [NO_REVIEWER] : [])], refusals: no, ...(unpaid ? { unreviewed: "the budget holds no review" } : {}) });
   return done({ ...out, action: "run", reasons: why }, ask);
 }

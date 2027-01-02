@@ -6,8 +6,8 @@
 
 import { Ledger } from "../ledger.ts";
 import { progressMetrics, readState } from "../state.ts";
-import { type Evidence, LEVELS, type Scope, direction, newScope, resting, step, unsearched } from "./adaptive.ts";
-import { CEILING_QUESTIONS, type ProbeResult, gap, mismatch, near, probe } from "./bounds.ts";
+import { type Evidence, LEVELS, type Level, type Scope, direction, newScope, resting, step, unsearched } from "./adaptive.ts";
+import { type Bound, CEILING_QUESTIONS, type ProbeResult, basisText, gap, isProven, mismatch, near, probe } from "./bounds.ts";
 import { type BudgetRow, type Entry, type Remaining, entries, reservation } from "./budget.ts";
 import { bestMeasured, boundsOf, checkpointTexts, levelName, metricText, openOpportunities, readCampaign, referencesOf } from "./campaign.ts";
 import type { Decision } from "./decide.ts";
@@ -214,24 +214,37 @@ export function formatReview(ctx: RoutingContext, stateDir: string, scope: Scope
     if (g) out.push(`  ${x.subject.metric}: ${metricText(x.subject.metric, g.tBest)} now, at most ${metricText(x.subject.metric, g.tLower)} by the proven bound ${g.bound.id}: ${g.state === "closed" ? "no room left that could be measured" : g.state === "contradicted" ? "FASTER THAN THE BOUND, an assumption is wrong" : `up to ${pct(g.maxGain)}${g.range ? ` (${pct(g.range[0])} to ${pct(g.range[1])})` : ", uncertainty not recorded"}`}`);
     else out.push(`  ${x.subject.metric}: no proven bound applies, so how far it can still go is not known: bound research`);
     const ceilings = near(x, bounds);
-    for (const c of ceilings) out.push(`  near ${c.bound.id} (${c.bound.ceiling}, ${c.bound.basis}, ${pct(c.room)} room): it takes as fixed: ${c.bound.assumptions.map((a) => a.text).join("; ")}${c.next ? `. Next: the ${c.next} level` : ""}`);
+    for (const c of ceilings) out.push(`  near ${c.bound.id} (${c.bound.ceiling}, ${basisText(c.bound)}, ${pct(c.room)} room): it takes as fixed: ${c.bound.assumptions.map((a) => a.text).join("; ")}${c.next ? `. Next: the ${c.next} level` : ""}`);
     if (ceilings.length) out.push(...CEILING_QUESTIONS.map((q) => `    ${q}`));
     const p = probe(x, bounds);
     if (applies.length) out.push(`  what each step would take: ${stepText(p)}`);
   }
-  for (const b of applies) out.push(`  ${b.id}: ${b.ceiling}, ${b.basis}, ${b.subject.metric} ${metricText(b.subject.metric, b.ms)}; assumes ${b.assumptions.map((a) => a.text).join("; ")} [${b.refs.join(", ")}]`);
+  for (const b of applies) out.push(`  ${b.id}: ${b.ceiling}, ${basisText(b)}, ${b.subject.metric} ${metricText(b.subject.metric, b.ms)}; assumes ${b.assumptions.map((a) => a.text).join("; ")} [${b.refs.join(", ")}]`);
   const revised = bounds.filter((b) => b.assumptions.some((a) => !a.holds));
   if (revised.length) out.push(`  no longer hold: ${revised.map((b) => `${b.id} (${b.assumptions.find((a) => !a.holds)!.text})`).join("; ")}`);
   out.push("", "Open opportunities");
   const ops = openOpportunities(rows);
   for (const o of ops) out.push(`  ${levelName(o.level)}: ${o.text}${o.why ? ` (waits: ${o.why})` : ""} [${o.id}]`);
   if (!ops.length) out.push("  none recorded (loom-pi routing opportunity --level L TEXT)");
+  out.push("", "How far what is known reaches", ...reachText(scope, bounds, rows.filter((r) => r.type === "region-closed").length).map((x) => `  ${x}`));
   const shut = rows.filter((r) => r.type === "region-closed");
   out.push("", "Closed regions", ...(shut.length ? shut.map((r) => `  ${levelName(r.level)}: ${r.region}: ${r.why}, under ${r.assumptions.join("; ")} [${r.refs.join(", ")}]`) : ["  none"]));
   out.push("", "Next");
   out.push(...nextSteps(scope, best.length > 0 && best.some((x) => !gap(x, bounds)), ops.length).map((x) => `  ${x}`));
   if (left.length) out.push("", "Left", ...left.map((r) => `  ${remainingText(r)}`));
   return out.join("\n");
+}
+
+/** What is proven, what trials used up and what nobody has looked at: three different things, each by its own name. */
+function reachText(s: Scope | undefined, bounds: Bound[], closed: number): string[] {
+  const proofs = bounds.filter((b) => isProven(b) && b.assumptions.every((a) => a.holds));
+  const used = LEVELS.flatMap((name, l) => (s?.saturated[l as Level] ? [`${name} (${s.saturated[l as Level]})`] : []));
+  const free = s ? unsearched(s) : [...LEVELS];
+  return [
+    `proven, each for its own scope: ${proofs.map((b) => `${b.id}: ${b.subject.region} ${b.subject.name}, alone at most ${metricText(b.subject.metric, b.ms)} ${b.subject.metric}`).join("; ") || "nothing"}`,
+    `used up by trials, not proven: ${used.join(", ") || "no level"}${closed ? `; ${closed} closed regions, below` : ""}`,
+    `not known: ${free.length ? free.join(", ") : "what the assumptions behind all levels leave out"}`,
+  ];
 }
 
 /** Probes with the same ceilings in their way in one phrase. */
@@ -250,9 +263,9 @@ export function nextSteps(s: Scope | undefined, unbounded: boolean, opportunitie
   const out: string[] = [];
   if (!s) out.push("no state yet: triage the lane (what is established, its acceptance criteria, what is bounded)");
   else if (s.state === "paused") out.push(`paused (${s.rest?.reason}): ${s.rest?.condition}. ${s.rest?.reason === "budget" ? "A larger budget resumes it where it was" : s.rest?.reason === "operator" ? "loom-pi routing resume goes on" : "New evidence or loom-pi routing resume goes on"}`);
-  else if (s.state === "blocked") out.push(`blocked: ${s.rest?.condition}; check again at ${s.rest?.recheckAt}`);
-  else if (s.state === "exhausted") out.push(`exhausted under its current assumptions: question them (${opportunities} opportunities on record), or strengthen the bounds`);
-  else if (s.state === "optimal") out.push("proven optimal in its scope: only a changed assumption, workload or contract opens more");
+  else if (s.state === "blocked") out.push(`blocked: ${s.rest?.condition}${s.rest?.until ? `, until ${s.rest.until}` : ""}; looked at again from ${s.rest?.recheckAt}`);
+  else if (s.state === "exhausted") out.push(`used up by trials under its current assumptions, which proves nothing: question them (${opportunities} opportunities on record), or derive the bounds. Another champion, SDK, machine or a bound taken back opens it again`);
+  else if (s.state === "optimal") out.push("proven optimal in its scope, by a checked proof: a changed champion, recording, assumption, workload or contract opens it again");
   else {
     const free = unsearched(s);
     if (s.state === "triage") out.push("triage: what is established, its acceptance criteria, what is bounded, or that it is open-ended");

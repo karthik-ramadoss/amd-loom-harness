@@ -1,12 +1,15 @@
 /**
  * How far an implementation may still be from the best there can be (docs/routing.md "Bounds"). For one workload on
  * one machine under one numerical contract: T_lower <= T_optimal <= T_best. T_best is the best verified measurement;
- * T_lower the strongest lower bound that applies. Only proven bounds give a gap; a hardware specification, a measured
+ * T_lower the strongest lower bound that applies. Only bounds whose proof was checked (lib/routing/proof.ts) give a gap; a
+ * bound that only says it is proven, a hardware specification, a measured
  * ceiling, an extrapolation, a forecast and a rule of thumb are shown by their name and prove nothing. Bounds of
  * regions are never added up: regions overlap.
  *
  * Percentages here are probes: what would have to change to get that far, never when to stop.
  */
+
+import type { Proof } from "./proof.ts";
 
 /** Ceilings from the most specific to the most general. Nearing one is a reason to look at the next. */
 export const CEILINGS = ["implementation", "kernel-family", "dataflow", "architecture", "algorithm", "fundamental"] as const;
@@ -48,7 +51,16 @@ export interface Bound {
   ms: number;
   assumptions: Assumption[];
   refs: string[];
+  /** basis "proven": what was checked. Without it the bound is a claim. */
+  proof?: Proof;
+  /** Why its proof no longer stands for it. */
+  unproven?: string;
 }
+
+/** Whether a bound may say what is impossible. */
+export const isProven = (b: Bound): boolean => b.basis === "proven" && !!b.proof && !b.unproven;
+/** Its basis in words; a claim of a proof is called that. */
+export const basisText = (b: Bound): string => (b.basis !== "proven" || isProven(b) ? b.basis : `claimed proven, ${b.unproven ?? "no proof was checked"}`);
 
 export interface Measured {
   subject: Subject;
@@ -81,12 +93,12 @@ export function boundErrors(b: Partial<Bound>): string[] {
   if (!(BASES as readonly string[]).includes(b.basis ?? "")) out.push(`basis: one of ${BASES.join(", ")}`);
   if (!(b.ms! > 0)) out.push("its time must be above zero");
   if (!b.assumptions?.length) out.push("assumptions: missing (every ceiling rests on some: name what is taken as fixed)");
-  if (b.basis === "proven" && !b.refs?.length) out.push("refs: a proven bound names its proof");
+  if (b.basis === "proven" && !b.proof) out.push("basis proven: needs a proof the checker accepted (--graph, --recording, --part, --target); what is derived by hand or by a model is an extrapolation");
   return out;
 }
 
 /** The bound that leaves the least room, of those that apply. */
-export const strongest = (bounds: Bound[], s: Subject, basis: (b: Basis) => boolean = () => true): Bound | undefined => bounds.filter((b) => basis(b.basis) && !mismatch(b, s)).sort((a, b) => b.ms - a.ms)[0];
+export const strongest = (bounds: Bound[], s: Subject, which: (b: Bound) => boolean = () => true): Bound | undefined => bounds.filter((b) => which(b) && !mismatch(b, s)).sort((a, b) => b.ms - a.ms)[0];
 
 export interface Gap {
   bound: Bound;
@@ -103,7 +115,7 @@ export interface Gap {
 
 /** The gap to the strongest proven bound. Undefined: no proven bound applies, and nothing can be said of optimality. */
 export function gap(best: Measured, bounds: Bound[], sigmas = 2): Gap | undefined {
-  const b = strongest(bounds, best.subject, (x) => x === "proven");
+  const b = strongest(bounds, best.subject, isProven);
   if (!b) return undefined;
   const absolute = best.ms - b.ms;
   const u = best.sigma;
@@ -128,9 +140,9 @@ export function probe(best: Measured, bounds: Bound[], pcts: readonly number[] =
   const mine = bounds.filter((b) => !mismatch(b, best.subject));
   const at = (label: string, ms: number): ProbeResult => {
     const over = mine.filter((b) => b.ms > ms + 1e-12).sort((a, b) => CEILINGS.indexOf(a.ceiling) - CEILINGS.indexOf(b.ceiling));
-    return { label, ms, verdict: over.some((b) => b.basis === "proven") ? "excluded" : over.length ? "revise" : "allowed", blockers: over.map((b) => ({ id: b.id, ceiling: b.ceiling, basis: b.basis, assumptions: b.assumptions.map((a) => a.text) })) };
+    return { label, ms, verdict: over.some(isProven) ? "excluded" : over.length ? "revise" : "allowed", blockers: over.map((b) => ({ id: b.id, ceiling: b.ceiling, basis: b.basis, assumptions: b.assumptions.map((a) => a.text) })) };
   };
-  const proven = strongest(bounds, best.subject, (b) => b === "proven");
+  const proven = strongest(bounds, best.subject, isProven);
   return [...pcts.map((p) => at(`+${p}%`, best.ms / (1 + p / 100))), ...(proven && proven.ms < best.ms ? [at("the proven bound", proven.ms)] : [])];
 }
 

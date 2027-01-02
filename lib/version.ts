@@ -10,6 +10,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { HARNESS_ROOT } from "./config.ts";
+import { stampHarness } from "./ledger.ts";
 import { type HarnessState, updateState } from "./state.ts";
 
 const CODE = ["lib", "extensions", "scripts", "prompts", "templates"];
@@ -58,8 +59,9 @@ export function dirtyRefusal(root = HARNESS_ROOT, env: NodeJS.ProcessEnv = proce
 /** This process's version: the code on disk when it loaded. */
 export const LOADED_VERSION = diskVersion();
 
-/** Record that a process in `role` ("session", "runner", "runner-rig2") runs this code. */
+/** Record that a process in `role` ("session", "runner", "runner-rig2") runs this code; what it records from now on says so. */
 export function recordLoaded(stateDir: string, role: string, version = LOADED_VERSION, now = new Date(), pid = process.pid): void {
+  stampHarness(version);
   updateState(stateDir, (s) => {
     s.loaded = { ...(s.loaded ?? {}), [role]: { version, at: now.toISOString(), pid } };
   });

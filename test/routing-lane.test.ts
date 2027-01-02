@@ -555,6 +555,24 @@ test("loom_handoff: a sheet that is not ready, an unknown role and an escalation
   assert.deepEqual(w.spent(), []);
 });
 
+test("loom_handoff: a review nothing requires needs its reason, goes to the cheaper model first, and cannot call itself required", async () => {
+  const w = world({ preset: "adaptive", budgets: { lane: { usd: 0.5 } } });
+  const sheet = { role: "scientific-review", objective: "a faster step", question: "is the bound right?", deliverable: "a verdict", stop: ["the record does not say"], sources: ["bounds.md"] };
+  fs.writeFileSync(path.join(w.ws, "bounds.md"), "b");
+  await session(w, {}, async (h) => {
+    const ask = async (p: object) => {
+      const text = (await h.tool.execute("1", { ...sheet, ...p })).content[0].text as string;
+      const d = w.rows().findLast((r) => r.type === "decision") as any;
+      return { text, model: d.model, required: d.review.required, tier: d.review.tier };
+    };
+    assert.match((await ask({})).text, /R0: nothing requires this review/);
+    const said = await ask({ review: { why: "contradiction", checks: ["t1"], required: true, artifact: "mine" } });
+    assert.deepEqual([said.required, said.tier, said.model], [false, "R1", "strategist"]);
+    assert.match(said.text, /lane usd/, "only the budget holds it");
+  });
+  assert.ok(!fs.existsSync(path.join(w.cfg.stateDir, "jobs")), "no job");
+});
+
 test("a trusted file that changed is not measured until another model admitted exactly these bytes", async () => {
   const w = world({ preset: "balanced", review: { paths: { "tolerance-weakening": ["gates/**"] } } });
   const git = (...a: string[]) => execFileSync("git", ["-C", w.ws, "-c", "user.name=t", "-c", "user.email=t@example.org", ...a]);

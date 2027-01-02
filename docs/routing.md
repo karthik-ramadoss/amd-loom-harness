@@ -128,6 +128,36 @@ The kinds are verification-assumptions, correctness-meaning, trusted-boundary, a
 hardware-model and inconclusive-to-rejection. `loom_try` and `loom_submit` wait until a review of exactly these bytes ends
 with `VERDICT: admit`; any later edit asks again. A submitted commit is judged by what it holds, not by the work tree.
 
+### Reviews nobody requires
+
+A candidate that passes its checks goes on without another model. Under a preset with `review.optional` (adaptive has it)
+a review that nothing requires is asked only where a wrong conclusion would cost much later, and the one who asks names the
+reason and the checks that passed (`loom_handoff`, `review: {why, checks}`):
+
+| tier | when | who |
+|---|---|---|
+| R0 | everything: tests, proofs, compile reports, the measurement's own checks | no model |
+| R1 | a new mechanism, an unexplained contradiction, a change of numerical assumptions or of a hardware model | the cheaper policy's reviewer, or the next when that one wrote it |
+| R2 | a gain far beyond the forecast, a new specification, "this cannot work", closing a substantial opportunity, a change of the harness | the validate policy's reviewer |
+| R3 | an objection that is itself in doubt (`answers: REVIEW`) | a third model |
+
+Its limits are in the preset: `budgetFraction` (5%) of each budget of money, tokens or time that is set, as a ceiling inside it; `perDay` (4) per lane,
+which also holds without a budget; `reviewers` (1) for the same bytes, after which the first answer is used; `criticRounds`
+(1). When one is reached, the work goes on without the review. Reviews that something requires (trusted files, a finding in
+VALIDATE, a lane the operator started as a reviewer) are decided as before and know none of these limits. Who asks cannot
+say that a review is required: the changed files and the lane's state do.
+
+The reviewer asked as a companion has no place for a reason: it counts against the same limits and keeps
+its usual model. One whose run failed is not repeated for the same bytes: nothing required it.
+
+The reviewer may answer that there is no supported objection. An objection has a kind: a contradiction or a counterexample
+that comes with a check speaks against the work; a concern becomes a test; missing evidence and open questions are
+recorded. An agent cannot move the lane with an objection (`loom-pi routing evidence --kind objection`) that cites an
+optional review without such evidence. Two models that agree prove nothing: the check decides.
+
+`loom-pi stats --economics` shows what required and other reviews cost, their share, and the cost of each that found
+something. What a review finds twice belongs in a test: `loom_improve`.
+
 ## Adaptive
 
 A deterministic controller (lib/routing/adaptive.ts) keeps a state for each lane, and for a hypothesis family within it
@@ -157,8 +187,9 @@ Which static preset each state runs under depends on the *preference* (`--prefer
 - **Down at once, up with care.** A move to a cheaper state is never held. A move up needs runs finished in between, at
   most eight a day and two for one cause. An escalation that comes back for the same cause pauses the lane instead of
   going round.
-- **Tools first.** A question of a kind a harness tool answers (a proof check, an admission, a duplicate check, a
-  benchmark) is decided as that tool, tier 0, and no model runs.
+- **Tools first.** A question of a kind that a command answers (a proof check, an admission, a duplicate check, a
+  benchmark, what a kernel compiles to) is decided as that command, tier 0, and no model runs: `config/capabilities.json`
+  says which, with what it needs, costs and does not do, and the answer names it. A kind without a command goes to a model.
 - **High-leverage work** (a performance bound, a campaign's definition, alternatives on a plateau) runs under the discover
   policy at once without moving the lane, except under economy.
 - **No threshold ends the work.** A checkpoint that is reached, a reference that is beaten, a kernel near its roofline, a

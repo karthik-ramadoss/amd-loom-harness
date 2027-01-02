@@ -13,6 +13,7 @@ import type { Git } from "../git.ts";
 import { globToRegExp } from "../protect.ts";
 import { readState } from "../state.ts";
 import type { ProjectRouting, ReviewKind } from "./schema.ts";
+import { fileOf, notHeld } from "./selective.ts";
 import { storeDir } from "./store.ts";
 
 export interface Trusted {
@@ -29,6 +30,8 @@ interface ReviewRow {
   /** Where its answer is written. */
   answer: string;
   files: Trusted[];
+  /** Nothing required it (lib/routing/selective.ts). */
+  optional?: boolean;
 }
 
 const file = (stateDir: string) => path.join(storeDir(stateDir), "reviews.jsonl");
@@ -66,6 +69,20 @@ export async function trustedChanges(cfg: LoomConfig, git: Git, commit?: string)
   });
 }
 
+const readReviews = (stateDir: string): ReviewRow[] => {
+  try {
+    return fs.readFileSync(file(stateDir), "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return []; // no review yet
+  }
+};
+
+/** Why an objection may not move the lane: it cites a review that nothing required, and that has no evidence for it. */
+export function unsupportedObjection(stateDir: string, refs: string[]): string | undefined {
+  const r = readReviews(stateDir).findLast((x) => x.optional && refs.map(fileOf).some((n) => n === x.decision || (n.length > 3 && x.answer.endsWith(n))));
+  return r && fs.existsSync(r.answer) ? notHeld(fs.readFileSync(r.answer, "utf-8")) : undefined;
+}
+
 /** A review was started on these files as they are now. */
 export function recordReview(stateDir: string, r: ReviewRow): void {
   fs.mkdirSync(storeDir(stateDir), { recursive: true });
@@ -98,12 +115,7 @@ export function admitFiles(cfg: Pick<LoomConfig, "stateDir" | "workspace" | "rou
 
 /** Why a change to trusted files may not go on, or undefined when each was admitted as it is. */
 export function reviewRefusal(stateDir: string, changed: Trusted[]): string | undefined {
-  let rows: ReviewRow[] = [];
-  try {
-    rows = fs.readFileSync(file(stateDir), "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  } catch {
-    // no review yet
-  }
+  const rows = readReviews(stateDir);
   const state = (t: Trusted): string | undefined => {
     const r = rows.findLast((x) => x.files.some((f) => f.file === t.file && f.sha256 === t.sha256));
     if (!r) return rows.some((x) => x.files.some((f) => f.file === t.file)) ? "changed since its review" : "not reviewed";

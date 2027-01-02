@@ -106,6 +106,10 @@ usage:
                               techniques, proposals, findings, the parts with room, missing measurements. take: claim
                               it against the lanes beside this one and print what to do. say: accepted, queued,
                               requires-verification, rejected, superseded or deferred, and why
+  loom-pi improve [status] | opportunities [ID] [--all] [--json] | add KIND TITLE --text TEXT … | develop ID | evaluate ID | compare DIR DIR | review ID admit|object --by WHO --ref FILE | accept|reject|reopen ID WHY | history [ID]
+                              what the harness itself lacks, and the way from there to a tested change: a candidate in a
+                              worktree of its own, compared with the trusted tree, reviewed by somebody else; only a
+                              person accepts one, and nothing is merged by itself (docs/improve.md)
   loom-pi row [add FILE | list | move NAME POSITION | drop NAME | pause [REASON] | resume | run [--once]]
                               ordered row of reviewed jobs; nothing starts unless row run is invoked
   loom-pi events [--wait] [--from N] [--type T]... [--timeout MIN] [--json]
@@ -186,6 +190,11 @@ usage:
               | replay freeze know|assign|plan ... --out FILE
                               offline deterministic replay cases for know_find, discover_assign, and discover_plan;
                               refuses incomplete snapshots and checks byte-identical repeats
+  loom-pi kernel FILE.loom[@KERNEL]|REPORT.json … --target gfx1201 [--vs FILE[@KERNEL]] [--kernel NAME]...
+              [--library FILE]... [--flag --sanitizer=access]... [--keep DIR] [--json]
+                              registers, occupancy and its limit, spills, instruction counts and waits of each kernel,
+                              compiled offline or read from a report, with the change against another version; what
+                              does not compile, as diagnostics with who has to act (docs/kernel.md)
   loom-pi compare BASE CAND [CAND...] [--starts 6] [--budget-s S] [--focus F] [--out FILE] [--allow-words-differ] [--json]
               | compare judge FILE [--allow-words-differ] [--json]
                               the standard comparison of package folders (a base and one to three candidates) in one
@@ -263,7 +272,7 @@ export function parseArgs(argv) {
     args.length = dd;
   }
   const first = args[0];
-  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing"].includes(first)) {
+  if (["init", "doctor", "trace", "stats", "headless", "leads", "scout", "tell", "queue", "work", "events", "release", "reload", "bless", "status", "targets", "pause", "resume", "rank", "unregister", "approve", "decline", "numeric", "orchestrate", "decide", "lint", "gpu", "devlab", "research", "pane", "digest", "options", "overseer", "lease", "submit", "discover", "thread", "forecasts", "decisions", "row", "compare", "know", "replay", "presets", "routing", "improve", "kernel"].includes(first)) {
     out.cmd = first;
     args.shift();
   }
@@ -943,6 +952,15 @@ async function doWork(opts, cwd) {
   console.log(formatWork(list, { all: !!o["--all"] }));
 }
 
+async function doImprove(opts) {
+  const { improveDir, readPolicy } = await import("../lib/improve.ts");
+  const { improve } = await import("../lib/improvecli.ts");
+  const o = options(opts.rest, ["--text", "--area", "--cause", "--proposal", "--validate", "--benefit", "--effort", "--project", "--session", "--ref", "--file", "--base", "--by", "--evaluator"], ["--all", "--json"]);
+  // An agent's shell has the launcher's variable or its client's own, and no terminal.
+  const person = !!process.stdin.isTTY && !!process.stdout.isTTY && !process.env.LOOM_DISTRO_ROOT && !process.env.CLAUDECODE;
+  improve(o, { root: ROOT, dir: improveDir(), policy: readPolicy(), env: process.env, now: () => new Date(), person, print: (s) => console.log(s) });
+}
+
 async function doRow(opts, cwd) {
   const { loadConfig } = await import("../lib/config.ts");
   const row = await import("../lib/row.ts");
@@ -1317,6 +1335,7 @@ export async function main(argv) {
   if (opts.cmd === "queue") return doQueue(opts, cwd);
   if (opts.cmd === "work") return doWork(opts, cwd);
   if (opts.cmd === "row") return doRow(opts, cwd);
+  if (opts.cmd === "improve") return doImprove(opts);
   if (opts.cmd === "events") return doEvents(opts, cwd);
   if (opts.cmd === "release") return doRelease(opts, cwd);
   if (opts.cmd === "pause" || opts.cmd === "resume") return doPauseResume(opts, cwd);
@@ -1858,6 +1877,16 @@ export async function main(argv) {
       return void console.log(JSON.stringify(d, null, 2));
     }
     throw new Error("usage: loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson ...");
+  }
+  if (opts.cmd === "kernel") {
+    const K = await import("../lib/kernelreport.ts");
+    const o = options(opts.rest, ["--target", "--vs", "--kernel", "--library", "--flag", "--keep"], ["--json"]);
+    if (!o._.length) throw new Error("usage: loom-pi kernel FILE.loom[@KERNEL]|REPORT.json … --target gfx1201 [--vs FILE[@KERNEL]] [--kernel NAME]... [--library FILE]... [--flag --sanitizer=access]... [--keep DIR] [--json]");
+    const at = (x) => path.resolve(cwd, x);
+    const r = await K.kernelReport({ inputs: o._.map(at), vs: o["--vs"]?.map(at), targets: o["--target"]?.flatMap((t) => t.split(",")), kernels: o["--kernel"], libraries: o["--library"]?.map(at), flags: o["--flag"], keep: o["--keep"] && at(o["--keep"].at(-1)) });
+    console.log(o["--json"] ? JSON.stringify(r, null, 2) : K.formatKernels(r, !!o["--vs"]));
+    process.exitCode = r.rows.every((x) => x.numbers) ? 0 : 1;
+    return;
   }
   if (opts.cmd === "compare") {
     const C = await import("../lib/compare.ts");

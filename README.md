@@ -93,6 +93,8 @@ them all.
 - `docs/supervision.md`: how lanes are kept working, and when the overseer is woken
 - `docs/agents.md`: lanes on Claude Code and agy instead of pi
 - `docs/routing.md`: execution presets: which model does what, adaptive routing, budgets, discovery rounds
+- `docs/kernel.md`: what a kernel compiles to, what changed, and who has to act when it does not
+- `docs/improve.md`: the harness's list of what it lacks, and how a change of it is built, compared and accepted
 - `docs/terminal-mux.md`: herdr and the `loom-pi pane` commands
 - `docs/architecture.md`: how the pieces fit, and every config switch
 - `DESIGN.md`: the design and the evidence behind it

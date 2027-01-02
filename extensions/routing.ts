@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { capabilities } from "../lib/capabilities.ts";
 import { type Companion, prepareRun, resolveCompanions, saveBrief } from "../lib/companion.ts";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
 import { defaultRunner } from "../lib/exec.ts";
@@ -25,6 +26,7 @@ import { type LaneSession, chargeLane, seenNow, transitionText } from "../lib/ro
 import { VERDICT_LINE, recordReview, reviewRefusal, trustedChanges } from "../lib/routing/review.ts";
 import { openRound, startRound } from "../lib/routing/rounds.ts";
 import { COVERAGE } from "../lib/routing/schema.ts";
+import { OBJECTION_LINES, REVIEW_WHY, artifactOf } from "../lib/routing/selective.ts";
 import { RUN_ENV, SlotRefused, slotRouting } from "../lib/routing/slots.ts";
 import { getTrace, traceEmit } from "../lib/shared.ts";
 
@@ -156,21 +158,37 @@ export default function (pi: ExtensionAPI) {
       measurements: list("Numbers with their uncertainty"),
       failureClass: Type.Optional(Type.String()),
       remaining: list("What is still open"),
+      kind: Type.Optional(Type.String({ description: `What kind of work it is, when a command may answer it: ${[...new Set(capabilities().flatMap((c) => c.kinds))].join(", ")}. You are then told the command, and no model runs` })),
       approach: Type.Optional(Type.String({ description: "The hypothesis family it is about; one that already failed needs `changed`" })),
       changed: Type.Optional(Type.String({ description: "What is materially different from the failed attempts" })),
       coverage: Type.Optional(Type.String({ description: "A: trusted verification covers the work; B: partly; C: not (default: the role's)" })),
       leverage: Type.Optional(Type.String({ description: "Why a strong model is worth it at once, e.g. performance-bound" })),
+      review: Type.Optional(
+        Type.Object(
+          {
+            why: Type.String({ description: Object.entries(REVIEW_WHY).map(([k, v]) => `${k}: ${v.means}`).join("; ") }),
+            checks: Type.Array(Type.String(), { description: "What was checked without a model and passed: trials, tests, reports, proofs" }),
+            answers: Type.Optional(Type.String({ description: "The decision id of the review whose objection is to be examined" })),
+          },
+          { description: "For a review role when nothing requires the review. A routine candidate that passes its checks needs none; the same bytes are reviewed once" },
+        ),
+      ),
       escalate: Type.Optional(Type.Object({ reason: Type.String(), refs: Type.Array(Type.String(), { description: "The records behind it" }) })),
     }),
     async execute(_id, p: any) {
       if (!cfg) return text("no execution preset is selected here", { status: "refused" });
-      const { role, approach, changed, coverage, leverage, escalate, ...sheet } = p;
+      const { role, kind, approach, changed, coverage, leverage, escalate, review: why, ...sheet } = p;
       const s = slotRouting(cfg)!;
       const r = s.d.ctx.roles.roles[role];
       if (!r) return text(`no role ${role}; roles: ${Object.keys(s.d.ctx.roles.roles).join(", ")}`, { status: "refused" });
       if (r.kind === "pane") return text(`${role} is a pane's role: ask the overseer by mail`, { status: "refused" });
       if (coverage && !(COVERAGE as readonly string[]).includes(coverage)) return text(`coverage is ${COVERAGE.join(", ")}`, { status: "refused" });
-      if (r.review && sheet.deliverable) sheet.deliverable = `${sheet.deliverable}. ${VERDICT_LINE}`;
+      // Whether something requires it is what the files say, not who asks.
+      const trusted = r.review ? (await trustedChanges(cfg, new Git(defaultRunner, cfg.workspace))).filter((t) => sheet.sources?.some((x: string) => x.includes(t.file))) : [];
+      const artifact = r.review ? artifactOf(cfg.workspace, sheet.sources ?? []) : undefined;
+      const review = r.review ? { ...(why ? { why: why.why, checks: why.checks, ...(why.answers ? { answers: why.answers } : {}) } : {}), ...(trusted.length ? { required: true } : {}), ...(artifact ? { artifact } : {}) } : undefined;
+      const limited = (s.d.ctx.adaptive?.preset ?? s.d.ctx.preset).review?.optional && !trusted.length;
+      if (r.review && sheet.deliverable) sheet.deliverable = `${sheet.deliverable}. ${limited ? `${OBJECTION_LINES} ` : ""}${VERDICT_LINE}`;
       const bad = handoffErrors(sheet as Partial<Handoff>);
       if (bad.length) return text(`the sheet is not ready:\n- ${bad.join("\n- ")}`, { status: "refused" });
       // The routing decides this run, so a command of the workspace's own in the runner's place is not it.
@@ -179,7 +197,7 @@ export default function (pi: ExtensionAPI) {
       const base: Companion = resolveCompanions(own?.kind === "command" ? { ...cfg, companions: others } : cfg)[runner];
       let prep;
       try {
-        prep = await prepareRun(defaultRunner, cfg, base, { name: base.name, question: formatHandoff(sheet as Handoff) }, { ask: { role, ...(approach ? { approach } : {}), ...(changed ? { changed } : {}), ...(coverage ? { coverage } : {}), ...(leverage ? { leverage } : {}), ...(escalate ? { escalate } : {}) } }, { trace: getTrace() });
+        prep = await prepareRun(defaultRunner, cfg, base, { name: base.name, question: formatHandoff(sheet as Handoff) }, { ask: { role, ...(kind ? { kind } : {}), ...(approach ? { approach } : {}), ...(changed ? { changed } : {}), ...(coverage ? { coverage } : {}), ...(leverage ? { leverage } : {}), ...(escalate ? { escalate } : {}), ...(review ? { review } : {}) } }, { trace: getTrace() });
       } catch (e) {
         if (e instanceof SlotRefused) return text(e.message, { status: "refused", decision: e.decision.id });
         throw e;
@@ -192,10 +210,7 @@ export default function (pi: ExtensionAPI) {
       fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id, companion: c }));
       const job = `companion-${role.slice(0, 20)}-${prep.id.slice(0, 6)}`;
       new JobStore(path.join(cfg.stateDir, "jobs")).start({ name: job, cmd: `node --disable-warning=ExperimentalWarning "${HARNESS_ROOT}/scripts/companion-run.mjs" "${req}"`, cwd: cfg.workspace });
-      if (r.review) {
-        const files = (await trustedChanges(cfg, new Git(defaultRunner, cfg.workspace))).filter((t) => sheet.sources?.some((x: string) => x.includes(t.file)));
-        if (files.length) recordReview(cfg.stateDir, { ts: new Date().toISOString(), decision: d.id, model: d.model!, answer: prep.file, files });
-      }
+      if (r.review) recordReview(cfg.stateDir, { ts: new Date().toISOString(), decision: d.id, model: d.model!, answer: prep.file, files: trusted, ...(d.review?.tier ? { optional: true } : {}) });
       new Ledger(cfg.ledgerPath).append({ kind: "consult", label: `${role}:${c.model}`, text: String(p.question).slice(0, 300), evidence: prep.file, run: d.id, verdict: "started" });
       return text(`${d.id}: ${d.role} on ${d.model} (${d.backend}, ${d.effort}${d.level ? `, escalation level ${d.level}` : ""}) is working on it in the background (job ${job}): ${d.reasons.join("; ")}. Its answer arrives as a message and is saved to ${prep.file}; do not poll.`, { job, decision: d.id, id: prep.id });
     },

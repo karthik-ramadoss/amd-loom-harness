@@ -2880,6 +2880,54 @@
             "by": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9-]{0,47}$"
+            },
+            "optional": {
+              "type": "object",
+              "required": [
+                "strategy",
+                "budgetFraction",
+                "perDay",
+                "reviewers",
+                "criticRounds"
+              ],
+              "properties": {
+                "strategy": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "const": "selective"
+                    },
+                    {
+                      "type": "string",
+                      "const": "none"
+                    }
+                  ],
+                  "description": "selective: a review that nothing requires is asked for a named reason, after the checks without a model. none: never."
+                },
+                "budgetFraction": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "description": "The most such reviews may use of each budget that is set: a ceiling, not an allowance."
+                },
+                "perDay": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The most such reviews per lane and day, with or without a budget."
+                },
+                "reviewers": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Reviews of the same bytes."
+                },
+                "criticRounds": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Examinations of an objection by another model."
+                }
+              },
+              "additionalProperties": false,
+              "description": "Reviews that nothing requires (docs/routing.md). Absent: they are not limited here."
             }
           },
           "additionalProperties": false

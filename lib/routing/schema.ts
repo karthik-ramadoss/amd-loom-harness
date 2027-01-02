@@ -284,7 +284,27 @@ export const PresetSchema = Type.Object(
     escalation: Type.Optional(Type.Object({ maxDepth: Type.Optional(Count), maxPerTask: Type.Optional(Count), auto: Type.Optional(Type.Boolean()), triggers: Type.Optional(Type.Array(TriggerSchema)) }, { additionalProperties: false })),
     budgets: Type.Optional(BudgetsSchema),
     fallback: Type.Optional(Type.Object({ backend: Type.Optional(lit(["never", "declared"] as const)), model: Type.Optional(lit(["never", "declared"] as const)), maxTier: Type.Optional(lit(TIERS)) }, { additionalProperties: false })),
-    review: Type.Optional(Type.Object({ required: Type.Optional(Type.Array(lit(REVIEW_KINDS))), by: Type.Optional(Slug) }, { additionalProperties: false })),
+    review: Type.Optional(
+      Type.Object(
+        {
+          required: Type.Optional(Type.Array(lit(REVIEW_KINDS))),
+          by: Type.Optional(Slug),
+          optional: Type.Optional(
+            Type.Object(
+              {
+                strategy: lit(["selective", "none"] as const, "selective: a review that nothing requires is asked for a named reason, after the checks without a model. none: never."),
+                budgetFraction: Type.Number({ minimum: 0, maximum: 1, description: "The most such reviews may use of each budget that is set: a ceiling, not an allowance." }),
+                perDay: Type.Integer({ minimum: 0, description: "The most such reviews per lane and day, with or without a budget." }),
+                reviewers: Type.Integer({ minimum: 1, description: "Reviews of the same bytes." }),
+                criticRounds: Type.Integer({ minimum: 0, description: "Examinations of an objection by another model." }),
+              },
+              { additionalProperties: false, description: "Reviews that nothing requires (docs/routing.md). Absent: they are not limited here." },
+            ),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+    ),
     discovery: Type.Optional(Type.Object({ panel: Type.Array(PanelistSchema, { minItems: 1 }) }, { additionalProperties: false })),
   },
   { additionalProperties: false },

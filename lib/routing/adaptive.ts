@@ -33,6 +33,7 @@ export const EVIDENCE_KINDS = [
   "round-empty", // a discovery round produced nothing actionable
   "admitted", // review passed: admission requirements met, a plan exists
   "objection", // review found an unresolved assumption, contradiction or weakness
+  "review-unavailable", // no model that did not work on it is left to review a finding: it waits, the lane goes on
   "checkpoint", // a target, reference or share of a roofline was reached: recorded, never an end
   "saturated", // one level of the search is used up, with support
   "exhausted", // the scope is used up under its current assumptions: every level, with what stays open recorded
@@ -41,7 +42,7 @@ export const EVIDENCE_KINDS = [
   "resumed",
   "blocked", // a dependency, model or quota is missing
   "unblocked",
-  "reopened",
+  "reopened", // by the harness: the champion, SDK, device or a bound that a rest stood on changed (`level`: up to which)
   "assignment-ended", // a routed run finished
 ] as const;
 export type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
@@ -73,6 +74,10 @@ export interface Evidence {
   level?: Level;
   /** objection: where the work goes back to. */
   to?: "investigate" | "discover";
+  /** assignment-ended: the state the run was decided in. One that ends after the lane moved on counts for neither. */
+  began?: AdaptiveState;
+  /** blocked: what would lift it, when that is more than a look after blockedRecheckMinutes. */
+  until?: string;
   plan?: boolean;
   /** finding: the author's model. admitted, objection: the reviewer's. assignment-ended: the model that ran. */
   model?: string;
@@ -107,9 +112,11 @@ export interface Scope {
   state: AdaptiveState;
   createdAt: string;
   since: string;
-  /** Runs finished in this state, and how many of them were a frontier model's. */
+  /** Runs finished in this state, and how many of them were a frontier model's since one was handed back. */
   assignments: number;
   specialists: number;
+  /** Trials and lever conclusions in this state: the lane's own work counts as work (absent in older files). */
+  trials?: number;
   /** DISCOVER rounds since the last accepted improvement: a campaign has no number of rounds after which it is over. */
   discoverRounds: number;
   /** Levels whose search is used up, by the evidence for it. An accepted change at a higher level opens the lower ones. */
@@ -123,10 +130,11 @@ export interface Scope {
   triggers: Record<string, number>;
   /** Approaches that failed, with their causes: never assigned again as they were. */
   failed: Array<{ approach: string; cause: string; evidence: string }>;
-  /** In VALIDATE: the model that wrote the finding under review. */
+  /** In VALIDATE: the finding under review, and the model that wrote it. */
+  reviewing?: string;
   author?: string;
   /** Why nothing runs (paused, blocked, exhausted, optimal). `resume`: what the state had gathered, put back when it goes on. */
-  rest?: { condition: string; from: AdaptiveState; since: string; reason?: RestReason; recheckAt?: string; resume?: Pick<Scope, "open" | "assignments" | "specialists" | "author"> };
+  rest?: { condition: string; from: AdaptiveState; since: string; reason?: RestReason; recheckAt?: string; until?: string; resume?: Pick<Scope, "open" | "assignments" | "specialists" | "trials" | "author"> };
 }
 
 export interface ControllerCfg {
@@ -230,6 +238,21 @@ function fired(s: Scope, c: ControllerCfg): Fired | undefined {
     if (to !== s.state) return on(sat, to, "level-saturated", `${LEVELS[sat.level!]} is used up; next ${n === undefined ? "the bounds and assumptions" : LEVELS[n]}`);
   }
 
+  // What a stronger model or a review found is heard in every working state: it was paid for, and the lane may have
+  // moved on while it ran. VALIDATE is already the answer to a finding.
+  if (s.state === "triage" || s.state === "exploit" || s.state === "investigate") {
+    const o = last("objection");
+    if (o && s.state !== "investigate") return on(o, o.to ?? "investigate", "objection", "a review found an unresolved weakness");
+    const f = s.open.find((e) => e.kind === "finding");
+    if (f) return on(f, "validate", "finding", "an actionable finding");
+    if (s.state === "exploit") {
+      const a = last("assumption-revision") ?? last("unexplained-bottleneck");
+      if (a) return on(a, "investigate", a.kind, a.kind === "assumption-revision" ? "an important assumption must be revised" : "a large bottleneck is unexplained");
+      const m = last("new-mechanism-needed");
+      if (m) return on(m, "discover", "new-mechanism-needed", "what remains needs a new mechanism");
+    }
+  }
+
   if (s.state === "triage") {
     const facts = s.open.filter((e) => e.kind === "scoped");
     const fact = (k: "established" | "criteria" | "bounded" | "openEnded" | "beyondKnown") => facts.findLast((e) => e[k] !== undefined)?.[k];
@@ -261,8 +284,9 @@ function fired(s: Scope, c: ControllerCfg): Fired | undefined {
       on(last("unexplained-bottleneck"), "discover", "unexplained-bottleneck", "a large bottleneck stays unexplained after investigation")
     );
   }
-  if (s.state === "discover") return on(last("finding"), "validate", "finding", "an actionable finding");
+  if (s.state === "discover") return on(s.open.find((e) => e.kind === "finding"), "validate", "finding", "an actionable finding");
   if (s.state === "validate") {
+    if (last("review-unavailable")) return on(last("review-unavailable"), "exploit", "review-unavailable", "no independent model is left to review it: the finding waits on record");
     const o = last("objection");
     const a = last("admitted");
     // The later word counts: an objection answered by a new review, or an admission withdrawn.
@@ -276,7 +300,7 @@ function fired(s: Scope, c: ControllerCfg): Fired | undefined {
 function saturating(s: Scope, c: ControllerCfg): Fired | undefined {
   const tried = triedSinceKept(s.open);
   if (tried.length < c.saturationAttempts) return undefined;
-  return { to: "investigate", rule: "diminishing-returns", reason: `${tried.length} distinct approaches since the last accepted one: reassess where to search`, evidence: s.open.filter((e) => e.kind === "failure").slice(-c.saturationAttempts).map((e) => e.id) };
+  return { to: "investigate", rule: "diminishing-returns", reason: `${tried.length} distinct approaches since the last accepted one: reassess where to search`, evidence: s.open.filter((e) => e.kind === "failure").slice(-c.saturationAttempts).map((e) => e.id), cause: [...tried].sort().join("+") };
 }
 
 export interface StepResult {
@@ -293,8 +317,10 @@ function heldBy(s: Scope, f: Fired, ts: string, c: ControllerCfg): string | unde
   const today = s.history.filter((t) => t.up && t.ts.slice(0, 10) === day).length;
   if (today >= c.maxTransitionsPerDay) return `${today} escalations today, the most allowed`;
   // A review's objection does not wait: nothing else is left to run in VALIDATE.
+  // Nor does what another model found or objected: it is new, not the same signal swinging back.
   const prev = s.history.at(-1);
-  if (f.rule !== "objection" && prev?.from === f.to && s.assignments < c.minAssignmentsBeforeReturn) return `back to ${f.to} only after ${c.minAssignmentsBeforeReturn} runs in ${s.state} (${s.assignments} so far)`;
+  const done = s.assignments + (s.trials ?? 0);
+  if (f.rule !== "objection" && f.rule !== "finding" && prev?.from === f.to && done < c.minAssignmentsBeforeReturn) return `back to ${f.to} only after ${c.minAssignmentsBeforeReturn} runs or trials in ${s.state} (${done} so far)`;
   return undefined;
 }
 
@@ -328,10 +354,14 @@ export function step(scope: Scope, evidence: Evidence[], c: ControllerCfg): Step
       s.triggers = {};
       for (const l of [0, 1, 2, 3, 4] as Level[]) if (l < (e.level ?? 1)) delete s.saturated[l];
     }
+    if (e.kind === "failure" || e.kind === "kept") s.trials = (s.trials ?? 0) + 1;
+    // A result handed back closes the account of the frontier runs behind it.
+    if (e.kind === "finding" || e.kind === "understood" || e.kind === "objection") s.specialists = 0;
     if (e.kind === "assignment-ended") {
+      if (e.began && e.began !== s.state) continue;
       s.assignments++;
       if (e.model && c.frontier.includes(e.model)) s.specialists++;
-    } else if (e.kind !== "checkpoint") s.open.push(e);
+    } else if (e.kind !== "checkpoint" && (e.kind !== "reopened" || resting(s.state))) s.open.push(e);
     out.held = [];
     s = advance(s, e, c, out);
   }
@@ -340,14 +370,29 @@ export function step(scope: Scope, evidence: Evidence[], c: ControllerCfg): Step
 }
 
 /** Records that reopen what rested for want of a justified action, or under assumptions that may have changed. */
-const NEWS = new Set<EvidenceKind>(["discrepancy", "spec-suspect", "mechanism-mismatch", "composition-regression", "assumption-revision", "unexplained-bottleneck", "objection", "finding", "understood", "kept"]);
+const NEWS = new Set<EvidenceKind>(["discrepancy", "spec-suspect", "mechanism-mismatch", "composition-regression", "assumption-revision", "new-mechanism-needed", "unexplained-bottleneck", "objection", "finding", "understood", "kept"]);
+
+/** What stays to be answered when the state changes: it is taken up by the next state's rules, not dropped. */
+const UNANSWERED = new Set<EvidenceKind>(["finding", "objection", "assumption-revision", "new-mechanism-needed"]);
+
+/**
+ * What an escalation is about, so that the same one coming back is a circle and another is not: the cause or approach
+ * named, the level used up, else what was said.
+ */
+const subjectOf = (f: Fired, s: Scope): string | undefined => {
+  if (f.cause) return f.cause;
+  const e = s.open.find((x) => x.id === f.evidence[0]);
+  return e?.approach ?? (e?.level !== undefined ? LEVELS[e.level] : e?.text?.toLowerCase().replace(/[^a-z0-9@]+/g, " ").trim().slice(0, 80)) ?? undefined;
+};
+const triggerKey = (f: Fired, s: Scope) => [f.rule, subjectOf(f, s)].filter(Boolean).join(" | ");
 
 function advance(s: Scope, e: Evidence, c: ControllerCfg, out: StepResult): Scope {
   const go = (f: Fired): void => {
+    const [from, carried, reviewed] = [s.state, s.open, s.reviewing];
     const up = isUp(s.state, f.to);
     const t: Transition = { ts: e.ts, from: s.state, to: f.to, rule: f.rule, reason: f.reason, evidence: f.evidence, up };
     if (up) {
-      const k = [f.rule, f.cause].filter(Boolean).join(" | ");
+      const k = triggerKey(f, s);
       s.triggers[k] = (s.triggers[k] ?? 0) + 1;
     }
     if (f.to === "discover") s.discoverRounds++;
@@ -359,18 +404,23 @@ function advance(s: Scope, e: Evidence, c: ControllerCfg, out: StepResult): Scop
         from: s.state,
         since: e.ts,
         ...(f.rest ? { reason: f.rest } : {}),
-        ...(f.to === "blocked" ? { recheckAt: new Date(Date.parse(e.ts) + c.blockedRecheckMinutes * 60_000).toISOString() } : {}),
-        ...(keeps ? { resume: { open: s.open.filter((x) => x.kind !== "blocked" && x.kind !== "paused"), assignments: s.assignments, specialists: s.specialists, author: s.author } } : {}),
+        ...(f.to === "blocked" ? { recheckAt: new Date(Date.parse(e.ts) + c.blockedRecheckMinutes * 60_000).toISOString(), ...(e.until ? { until: e.until } : {}) } : {}),
+        ...(keeps ? { resume: { open: s.open.filter((x) => x.kind !== "blocked" && x.kind !== "paused"), assignments: s.assignments, specialists: s.specialists, trials: s.trials, author: s.author } } : {}),
       };
     } else delete s.rest;
-    s.author = f.to === "validate" ? s.open.findLast((x) => x.kind === "finding")?.model : undefined;
+    s.author = f.to === "validate" ? s.open.find((x) => x.id === f.evidence[0])?.model : undefined;
     s.history.push(t);
     out.transitions.push(t);
     s.state = f.to;
     s.since = e.ts;
     s.assignments = resume?.assignments ?? 0;
     s.specialists = resume?.specialists ?? 0;
-    s.open = resume?.open ?? [];
+    s.trials = resume?.trials ?? 0;
+    // Judged: what moved the scope, and the finding a review has just answered or that waits for one.
+    const judged = new Set([...(f.rule === "new-evidence" && e.kind === "finding" ? [] : f.evidence), ...(from === "validate" && reviewed ? [reviewed] : [])]);
+    s.open = resume?.open ?? carried.filter((x) => UNANSWERED.has(x.kind) && !judged.has(x.id));
+    if (f.to === "validate" && f.rule !== "resumed") s.reviewing = f.evidence[0];
+    else if (f.to !== "validate" && !resting(f.to)) delete s.reviewing;
     if (resume?.author) s.author = resume.author;
     if (!s.author) delete s.author;
   };
@@ -385,10 +435,19 @@ function advance(s: Scope, e: Evidence, c: ControllerCfg, out: StepResult): Scop
       return s;
     }
     const say = (to: AdaptiveState, rule: string, reason: string) => go({ to, rule, reason: e.text ?? reason, evidence: [e.id] });
-    if (e.kind === "reopened") say("triage", "reopened", "reopened");
+    if (e.kind === "reopened" && e.by === "harness") {
+      // The ground changed, not the evidence: what was used up on the old one is open again, and a pause for money or by
+      // the operator is no claim about the search.
+      if (!waits && s.state !== "blocked") return s;
+      for (const l of [0, 1, 2, 3, 4] as Level[]) if (l <= (e.level ?? 1)) delete s.saturated[l];
+      say(s.state === "blocked" ? back : "investigate", s.state === "blocked" ? "resumed" : "new-ground", "what it rested on has changed");
+    } else if (e.kind === "reopened" && (e.by === "user" || s.rest?.reason !== "operator")) say("triage", "reopened", "reopened");
     else if ((e.kind === "resumed" || e.kind === "unblocked") && (e.by === "user" || (!waits && s.rest?.reason !== "operator"))) say(back, "resumed", "what it waited for is there");
     // What rested on the records so far is open again as soon as a record says something new.
-    else if (waits && e.refs?.length && NEWS.has(e.kind)) say("investigate", "new-evidence", `new evidence: ${e.kind}`);
+    else if (waits && e.refs?.length && NEWS.has(e.kind)) {
+      say("investigate", "new-evidence", `new evidence: ${e.kind}`);
+      if (s.open.length) return advance(s, e, c, out);
+    }
     return s;
   }
   if (s.state === "discover" && e.kind === "round-empty") {
@@ -401,7 +460,7 @@ function advance(s: Scope, e: Evidence, c: ControllerCfg, out: StepResult): Scop
   if (e.kind === "exhausted" && f?.rule !== "exhausted") out.held.push({ to: "exhausted", rule: "exhausted", why: `not searched yet: ${unsearched(s).join(", ")}; record each as saturated with its evidence, or search it` });
   if (!f) return s;
   if (isUp(s.state, f.to)) {
-    const k = [f.rule, f.cause].filter(Boolean).join(" | ");
+    const k = triggerKey(f, s);
     if ((s.triggers[k] ?? 0) >= c.maxSameTrigger) {
       go({ to: "paused", rule: "circle", reason: `${f.rule} came up again after ${s.triggers[k]} escalations for it without an accepted improvement (${f.reason}); another needs new evidence`, evidence: f.evidence, rest: "no-justified-action" });
       return s;
@@ -423,7 +482,8 @@ function advance(s: Scope, e: Evidence, c: ControllerCfg, out: StepResult): Scop
     }
   }
   go(f);
-  return s;
+  // What was carried over is judged by the new state's rules at once.
+  return s.open.length && !resting(s.state) ? advance(s, e, c, out) : s;
 }
 
 /** The policy state work in this scope runs under, or undefined while it rests. */
@@ -462,6 +522,8 @@ export function handbackEvidence(state: AdaptiveState, h: Handback, o: { id: str
   if (!h.artifact) return undefined;
   const base = { id: o.id, ts: o.ts, by: "agent" as const, refs: [h.artifact], text: h.resolved ?? h.bounded, model: o.model };
   if (state === "discover") return { ...base, kind: "finding" };
-  if (state === "investigate" && h.resolved && h.bounded && h.criteria) return { ...base, kind: "understood", bounded: true, criteria: true };
+  if (h.resolved && h.bounded && h.criteria) return { ...base, kind: "understood", bounded: true, criteria: true };
+  // A stronger model was asked from EXPLOIT or TRIAGE and settled something that isn't bounded work yet: it is reviewed.
+  if (h.resolved && state !== "investigate") return { ...base, kind: "finding" };
   return undefined;
 }

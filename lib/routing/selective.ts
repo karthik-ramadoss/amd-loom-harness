@@ -53,8 +53,6 @@ export interface PastReview {
   ts: string;
   model?: string;
   review: ReviewAsk & { tier?: ReviewTier };
-  /** It ended without an answer. */
-  failed?: boolean;
 }
 
 /** The tier a review nobody requires gets, or why it is not asked. `past`: the lane's reviews that were started. */
@@ -66,12 +64,12 @@ export function optionalReview(p: OptionalReviews, q: ReviewAsk, past: PastRevie
   if (o.named && !q.checks?.length) return { refuse: "R0: run what can be checked without a model first, and name what passed (review.checks)" };
   if (o.named && !q.artifact) return { refuse: "R0: name what is to be reviewed (sources): the same bytes are reviewed once" };
   const extra = past.filter((x) => !x.review.required);
-  const same = q.artifact ? extra.filter((x) => x.review.artifact === q.artifact && !x.failed) : [];
+  const same = q.artifact ? extra.filter((x) => x.review.artifact === q.artifact) : [];
   if (q.answers) {
     const first = same.find((x) => x.id === q.answers);
     if (!first) return { refuse: `${q.answers} is no review of these bytes` };
     if (same.filter((x) => x.review.answers).length >= p.criticRounds) return { refuse: `the objection was examined ${p.criticRounds === 1 ? "once" : `${p.criticRounds} times`} already: settle it with an experiment or a proof, or record it as unresolved` };
-  } else if (same.filter((x) => !x.review.answers).length >= p.reviewers) return { refuse: `the same bytes were reviewed already: use the answer of ${same.map((x) => x.id).join(", ")} (loom-pi routing show ${same[0].id})` };
+  } else if (same.filter((x) => !x.review.answers).length >= p.reviewers) return { refuse: `the same bytes were asked about already: use the answer of ${same.map((x) => x.id).join(", ")} (loom-pi routing show ${same[0].id}). If it gave none, ${goesOn}` };
   const today = extra.filter((x) => x.ts.slice(0, 10) === now.slice(0, 10)).length;
   if (today >= p.perDay) return { refuse: `${today} reviews that nothing required today, the most allowed: ${goesOn}` };
   if (q.answers) return { tier: "R3", why: `R3: examines the objection of ${q.answers}` };
@@ -79,7 +77,7 @@ export function optionalReview(p: OptionalReviews, q: ReviewAsk, past: PastRevie
 }
 
 /** The place in a file that a reference names, and the spaces around it. */
-export const fileOf = (ref: string): string => ref.trim().replace(/(?::\d+(?:[-:]\d+)*|#.*)$/, "");
+export const fileOf = (ref: string): string => ref.trim().replace(/(?::\d+(?:[-:]\d+)*|#L\d+(?:-L?\d+)?)$/, "");
 
 /** The identity of what a review reads: the bytes of the files its sources name; without one, what the sources say. */
 export function artifactOf(workspace: string, sources: string[]): string | undefined {

@@ -148,7 +148,7 @@ VALIDATE, a lane the operator started as a reviewer) are decided as before and k
 say that a review is required: the changed files and the lane's state do.
 
 The reviewer asked as a companion has no place for a reason: it counts against the same limits and keeps
-its usual model. A review whose run failed gave no answer, so the same bytes may be asked about again.
+its usual model. One whose run failed is not repeated for the same bytes: nothing required it.
 
 The reviewer may answer that there is no supported objection. An objection has a kind: a contradiction or a counterexample
 that comes with a check speaks against the work; a concern becomes a test; missing evidence and open questions are

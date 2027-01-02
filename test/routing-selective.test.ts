@@ -50,6 +50,10 @@ test("what was reviewed is known by its bytes, wherever the lines are that were 
   assert.notEqual(artifactOf(ws, ["k.loom"]), a);
   assert.equal(artifactOf(ws, ["trial t12", "b3"]), artifactOf(ws, ["b3", "trial t12 "]), "without a file, what they say");
   assert.equal(artifactOf(ws, []), undefined);
+  fs.writeFileSync(path.join(ws, "run#2.log"), "one");
+  const log = artifactOf(ws, ["run#2.log"]);
+  fs.writeFileSync(path.join(ws, "run#2.log"), "two");
+  assert.notEqual(artifactOf(ws, ["run#2.log"]), log, "a # in a name is no place in a file");
 });
 
 test("a review without anything named to review is not asked", () => {

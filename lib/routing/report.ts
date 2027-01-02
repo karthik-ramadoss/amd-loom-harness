@@ -13,7 +13,7 @@ import { bestMeasured, boundsOf, checkpointTexts, levelName, metricText, openOpp
 import type { Decision } from "./decide.ts";
 import type { PricedModel } from "./economics.ts";
 import type { RoutingContext } from "./resolve.ts";
-import { controllerOf, decideIn, failedRuns } from "./run.ts";
+import { controllerOf, decideIn } from "./run.ts";
 import { overrideFor, type Outcome, type StoreRow, type StoredEvidence, pastRuns, plain } from "./store.ts";
 
 const usd = (x: number) => `$${x.toFixed(2)}`;
@@ -339,7 +339,7 @@ export function simulate(o: { ctx: RoutingContext; prices: (alias: string) => Pr
     if (cfg && !scopes.has(key)) scopes.set(key, newScope(d.lane, d.ts, d.request.family));
     // Before reviews had reasons, each one was treated as the required ones are.
     const request = o.ctx.roles.roles[d.role]?.review && !d.review ? { ...d.request, review: { required: true } } : d.request;
-    const r = decideIn({ ctx: o.ctx, prices: o.prices }, { scope: scopes.get(key), past, observations, entries: entries(budget, new Date(d.ts)), failed: failedRuns(o.rows, d.ts) }, request);
+    const r = decideIn({ ctx: o.ctx, prices: o.prices }, { scope: scopes.get(key), past, observations, entries: entries(budget, new Date(d.ts)) }, request);
     if (r.scope) scopes.set(key, r.scope);
     const now = r.decision;
     past.push(now);

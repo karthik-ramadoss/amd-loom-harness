@@ -236,7 +236,7 @@ export function check(all: Entry[], ask: Ask, limits: Budgets, policy: Policy = 
         if (ask.model && CONSUMED.has(key) && used > 0 && used >= limit) out.push({ level, key, limit, used, asked, why: `${level} ${key}: ${n(used)} used of ${n(limit)}, nothing is left` });
         else if (ask.optional && policy.optionalFraction !== undefined && CONSUMED.has(key)) {
           const share = limit * policy.optionalFraction, by = sum(mine.filter((e) => e.optional), key);
-          if (by > 0 && by >= share) out.push({ level: "optional-review", key, limit: share, used: by, asked, why: `${level} ${key}: reviews that nothing requires may use ${n(share)}, ${n(by)} is used` });
+          if (by >= share && (by > 0 || !policy.optionalFraction)) out.push({ level: "optional-review", key, limit: share, used: by, asked, why: `${level} ${key}: reviews that nothing requires may use ${n(share)}, ${n(by)} is used` });
         }
         continue;
       }

@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import type { Evidence, EvidenceKind } from "../lib/routing/adaptive.ts";
-import { entries, readRows } from "../lib/routing/budget.ts";
+import { check, entries, readRows } from "../lib/routing/budget.ts";
 import { type Decision, taskKey } from "../lib/routing/decide.ts";
 import { formatHandoff, handoffErrors } from "../lib/routing/handoff.ts";
 import { type Observation, recommend, wilson } from "../lib/routing/learn.ts";
@@ -185,33 +185,17 @@ test("the share also holds for what a run's use is only known of afterwards", ()
   const none = lane({ budgets: { campaign: { gpuMinutes: 0, experiments: 0 } } });
   none.exploit();
   assert.equal(none.ask({ role: "scientific-review", author: "worker", campaign: "c", review: { ...WHY, artifact: "a" } }).action, "run", "a limit of something it does not use");
+  assert.match(check([], { id: "x", ts: "2027-01-01T10:00:00Z", owner: { assignment: "x", lane: "a" }, amounts: {}, model: "opus", optional: true }, { lane: { outputTokens: 1000 } }, { optionalFraction: 0 })[0].why, /may use 0/, "a share of nothing is nothing");
 });
 
-test("a review that ended without an answer is no answer: the same bytes may be asked about again", () => {
+test("a review refused before it was classed is still known as one nothing required", () => {
   const l = lane();
   l.exploit();
-  const review = () => l.ask({ role: "scientific-review", author: "worker", review: { ...WHY, artifact: "a" } });
-  finish(l.d, review(), { result: "failed", text: "exit 1" });
-  const second = review();
-  assert.equal(second.action, "run");
-  finish(l.d, second, { result: "unknown" });
-  finish(l.d, second, { result: "failed", text: "what somebody says of it later" });
-  assert.equal(review().action, "refuse", "it did answer");
-  const was = readDecisionRows(l.d.stateDir).flatMap((r) => (r.type === "decision" ? [r.action] : []));
-  assert.deepEqual(simulate({ ctx: l.d.ctx, prices: () => undefined, rows: readDecisionRows(l.d.stateDir), evidence: readEvidence(l.d.stateDir) }).map((r) => r.now.action), was);
-});
-
-test("a failure is known from when it happened, and a review refused before it was classed is not required in a replay", () => {
-  const l = lane();
-  l.exploit();
-  const review = () => l.ask({ role: "scientific-review", author: "worker", review: { ...WHY, artifact: "a" } });
-  const first = review();
-  assert.equal(review().action, "refuse");
-  finish(l.d, first, { result: "failed", text: "exit 1" });
   l.ev("paused", { by: "user" });
   const resting = l.ask({ role: "scientific-review", author: "worker" });
   assert.deepEqual([resting.action, resting.review?.required], ["refuse", false]);
-  assert.deepEqual(simulate({ ctx: l.d.ctx, prices: () => undefined, rows: readDecisionRows(l.d.stateDir), evidence: [] }).map((r) => r.now.action), ["run", "refuse", "refuse"]);
+  const [again] = simulate({ ctx: l.d.ctx, prices: () => undefined, rows: readDecisionRows(l.d.stateDir), evidence: [] });
+  assert.match(again.now.reasons[0], /^R0: nothing requires this review/);
 });
 
 test("reviews recorded before they had reasons replay as they were decided", () => {
@@ -232,7 +216,7 @@ test("without a budget the number a day is the limit, and the same bytes are loo
     return d;
   };
   const first = review("a");
-  assert.match(review("a").reasons[0], new RegExp(`^the same bytes were reviewed already: use the answer of ${first.id} `));
+  assert.match(review("a").reasons[0], new RegExp(`^the same bytes were asked about already: use the answer of ${first.id} `));
   for (const x of ["b", "c", "d"]) assert.equal(review(x).action, "run");
   assert.match(review("e").reasons[0], /^4 reviews that nothing required today, the most allowed: the work goes on without it/);
   l.tick(24 * 3_600_000);

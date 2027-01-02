@@ -113,8 +113,6 @@ export interface DecideDeps {
   observations: Observation[];
   entries: Entry[];
   prices: (alias: string) => PricedModel | undefined;
-  /** Runs that ended without an answer. */
-  failed?: Set<string>;
   /** The deadline that has passed, when one has (run.ts pastDeadline). */
   late?: string;
 }
@@ -237,7 +235,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   const named = q.role !== undefined;
   let tier: ReviewTier | undefined;
   if (optional && !required) {
-    const x = optionalReview(optional, q.review ?? {}, d.past.flatMap((p) => (p.action === "run" && p.review ? [{ id: p.id, ts: p.ts, model: p.model, review: p.review, failed: d.failed?.has(p.id) }] : [])), q.ts, { named });
+    const x = optionalReview(optional, q.review ?? {}, d.past.flatMap((p) => (p.action === "run" && p.review ? [{ id: p.id, ts: p.ts, model: p.model, review: p.review }] : [])), q.ts, { named });
     if ("refuse" in x) return refuse(x.refuse);
     tier = x.tier;
     base.review!.tier = tier;

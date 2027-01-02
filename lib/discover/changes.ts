@@ -19,6 +19,8 @@ export interface Change {
   effects: Effect[]; unknownEffects?: string[]; workload?: Workload; source: string; uses?: ResourceUse[];
   breaks?: Array<{ kind: AssumptionKind; on: string[] }>; dropEdges?: Array<string | EdgeRef>;
   conditions?: ChangeCond[]; enablesConditions?: string[]; variants?: ChangeVariant[];
+  /** Changes whose time saving on the same part this one's comes on top of. Unsaid, the two count as the same saving. */
+  addsTo?: string[];
 }
 export interface JointLimit { id?: string; changes: string[]; target: string; kind: "time" | "bytes" | "steps"; atMost: BoundSpec; }
 export interface ChangesFile { format: typeof CHANGES_FORMAT_VERSION; workload: Workload; resources?: SharedResource[]; changes: Change[]; jointLimits?: JointLimit[]; }
@@ -111,13 +113,38 @@ export function checkChanges(model: ExecutionModel, table: StepTable, file: Chan
     }
   }
   for (const c of file?.changes ?? []) {
-    const refs = [...c.needs, ...c.excludes, ...c.effects.flatMap((e) => [...(e.when?.allOf ?? []), ...(e.when?.noneOf ?? [])]), ...(c.conditions ?? []).flatMap((cd) => [...(cd.violatedBy ?? []), ...(cd.satisfiedBy ?? [])])];
+    const refs = [...c.needs, ...c.excludes, ...(c.addsTo ?? []), ...c.effects.flatMap((e) => [...(e.when?.allOf ?? []), ...(e.when?.noneOf ?? [])]), ...(c.conditions ?? []).flatMap((cd) => [...(cd.violatedBy ?? []), ...(cd.satisfiedBy ?? [])])];
     for (const ref of refs) if (!ids.has(ref)) errors.push(`change "${c.id}" references unknown id "${ref}"`);
   }
   return { ok: errors.length === 0 && workloadMismatch.length === 0, errors, workloadMismatch, contradictions };
 }
 
 const nm = (a: string, b: string) => a === "*" || b === "*" || a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+/** x says how it goes with y: excludes it, has an effect that depends on it, or a condition it meets or violates. */
+const names = (x: Change, y: Change) => x.excludes.includes(y.id)
+  || x.effects.some((e) => e.when?.allOf?.includes(y.id) || e.when?.noneOf?.includes(y.id))
+  || (x.conditions ?? []).some((cd) => cd.violatedBy?.includes(y.id) || cd.satisfiedBy?.includes(y.id) || !!y.enablesConditions?.includes(cd.id));
+/** Two changes that save time on one part without saying that they add up (`addsTo`, `names`, `needs`) may be claiming the
+ * same saving: there only the most that changes saying so save together is counted, and the pair is an unknown condition. */
+function countOverlaps(ctx: ModelCtx, claims: Map<string, Map<Change, Float64Array>>, timeDelta: Record<string, Float64Array>, out: ActiveCond[]) {
+  const flagged = new Map<string, { a: string; b: string; parts: Set<string> }>();
+  for (const [nid, by] of claims) {
+    const says = (a: Change, b: Change) => !!a.addsTo?.includes(b.id) || a.needs.includes(b.id) || names(a, b), addUp = (a: Change, b: Change) => says(a, b) || says(b, a);
+    const cs = [...by.keys()], open = cs.flatMap((a, i) => cs.slice(i + 1).filter((b) => !addUp(a, b)).map((b) => [a, b]));
+    if (!open.length) continue;
+    for (let s = 0; s < ctx.table.steps; s++) {
+      const desc = cs.filter((c) => by.get(c)![s] > 0).sort((a, b) => by.get(b)![s] - by.get(a)![s]);
+      let total = 0, most = 0;
+      for (const first of desc) {
+        const set = [first]; for (const c of desc) if (c !== first && set.every((x) => addUp(x, c))) set.push(c);
+        total += by.get(first)![s]; most = Math.max(most, set.reduce((sum, c) => sum + by.get(c)![s], 0));
+      }
+      timeDelta[nid][s] -= total - most;
+      for (const [a, b] of open) if (by.get(a)![s] > 0 && by.get(b)![s] > 0) (flagged.get(`${a.id}:${b.id}`) ?? flagged.set(`${a.id}:${b.id}`, { a: a.id, b: b.id, parts: new Set() }).get(`${a.id}:${b.id}`)!).parts.add(nid);
+    }
+  }
+  for (const [pair, f] of flagged) out.push({ change: f.a, id: `overlap:${pair}`, text: `not stated that ${f.a} and ${f.b} add up on ${[...f.parts].join(", ")}: their saving there is counted once`, class: "unknown", status: "active" });
+}
 function addWindowConds(ctx: ModelCtx, file: ChangesFile, chosen: Change[], selected: Set<string>, out: ActiveCond[]) {
   const bus = new Set((file.resources ?? []).filter((r) => r.kind === "bus").map((r) => r.id));
   if (!bus.size) return;
@@ -126,9 +153,6 @@ function addWindowConds(ctx: ModelCtx, file: ChangesFile, chosen: Change[], sele
   const edgeHit = (ref: string | EdgeRef, nid: string) => typeof ref === "string"
     ? (ref.includes("->") ? ref.split("->").includes(nid) : (ctx.model.edges ?? []).some((e) => e.id === ref && (e.from === nid || e.to === nid)))
     : (ref.from === nid || ref.to === nid);
-  const names = (x: Change, y: Change) => x.excludes.includes(y.id)
-    || x.effects.some((e) => e.when?.allOf?.includes(y.id) || e.when?.noneOf?.includes(y.id))
-    || (x.conditions ?? []).some((cd) => cd.violatedBy?.includes(y.id) || cd.satisfiedBy?.includes(y.id) || !!y.enablesConditions?.includes(cd.id));
   const alters = (b: Change, nid: string) => {
     const nd = ctx.model.nodes[ctx.nodeIdx.get(nid)!];
     return b.effects.some((e) => e.kind === "time" && (e.forecast.lo || e.forecast.mid || e.forecast.hi) && (!e.when?.allOf || e.when.allOf.every((id) => selected.has(id))) && (!e.when?.noneOf || e.when.noneOf.every((id) => !selected.has(id))) && resolveTargets(ctx, e.target).includes(nid))
@@ -169,7 +193,7 @@ export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>,
   const sh = evalShared(file.resources ?? [], chosen.flatMap((c) => c.uses ?? []), ctx.topoOrder, q);
   if (!sh.feasible) return fail(`resource over capacity: ${sh.deficits[0].resource}`, activeConditions, { ...ctx.baseFreeBytes }, sh.deficits);
   const timeDelta: Record<string, Float64Array> = {}, freeBytes = { ...ctx.baseFreeBytes }, dropEdges = chosen.flatMap((c) => c.dropEdges ?? []);
-  const stepMult = new Float64Array(S).fill(1), stepTokDelta = new Float64Array(S);
+  const stepMult = new Float64Array(S).fill(1), stepTokDelta = new Float64Array(S), claims = new Map<string, Map<Change, Float64Array>>();
   for (const c of chosen) {
     const cq = opts?.overridesQ?.[c.id] ?? q;
     for (const e of c.effects) {
@@ -179,13 +203,17 @@ export function evalSet(ctx: ModelCtx, file: ChangesFile, selected: Set<string>,
         const tgts = resolveTargets(ctx, e.target);
         for (let s = 0; s < S; s++) if (stepMatches(ctx.table, s, e.where)) {
           let sum = 0; for (const nid of tgts) sum += ctx.baseDurs[ctx.nodeIdx.get(nid)!][s];
-          for (const nid of tgts) { const share = tgts.length === 1 ? 1 : sum > 0 ? ctx.baseDurs[ctx.nodeIdx.get(nid)!][s] / sum : 1 / tgts.length; (timeDelta[nid] ??= new Float64Array(S))[s] += val * share; }
+          for (const nid of tgts) {
+            const share = tgts.length === 1 ? 1 : sum > 0 ? ctx.baseDurs[ctx.nodeIdx.get(nid)!][s] / sum : 1 / tgts.length; (timeDelta[nid] ??= new Float64Array(S))[s] += val * share;
+            if (val * share > 0) { const by = claims.get(nid) ?? claims.set(nid, new Map()).get(nid)!; (by.get(c) ?? by.set(c, new Float64Array(S)).get(c)!)[s] += val * share; }
+          }
         }
       } else if (e.kind === "steps") {
         for (let s = 0; s < S; s++) if (stepMatches(ctx.table, s, e.where, e.target)) { if (isShareUnit(e.forecast.unit)) stepMult[s] *= val; else stepTokDelta[s] += val; }
       }
     }
   }
+  countOverlaps(ctx, claims, timeDelta, activeConditions);
   for (const [d, fb] of Object.entries(freeBytes)) if (fb < -1e-6) return fail(`memory deficit on ${d}: ${(-fb).toFixed(0)} B`, activeConditions, freeBytes);
   const fast = !!opts?.fast && !dropEdges.length, durs: ArrayLike<number>[] = fast ? ctx.baseDurs.slice() : [], nodeTimes: Record<string, number[]> = {}, fullTimes: Record<string, number[]> = {};
   let dirty = false;

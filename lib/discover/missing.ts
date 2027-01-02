@@ -100,7 +100,7 @@ export function formatSearchReport(rep: SearchReport): string {
     const setsTxt = tps.flatMap((tp) => (c.worth.inTargetSets[tp] ?? []).map((s) => `[${s.join("+")}]`)).join(", ");
     const openTxt = tps.flatMap((tp) => c.worth.opensWayFor[tp] ?? []).join(",");
     const enTxt = c.worth.enables.map((e) => (e.gainPct ?? 0) > 1e-9 ? `${e.id} (+${e.gainPct!.toFixed(2)}% together)` : e.id).join(", ");
-    lines.push(`  ${c.id}: result: ${rTxt} | worth: alone ${c.worth.aloneGainPct ? `+${c.worth.aloneGainPct.mid.toFixed(2)}%` : "infeasible"}${setsTxt ? `, in ${setsTxt}` : ""}${openTxt ? `, opens ${openTxt}` : ""}${enTxt ? `, enables ${enTxt}` : ""}`);
+    lines.push(`  ${c.id}: result: ${rTxt} | worth: alone ${c.worth.aloneGainPct ? `+${c.worth.aloneGainPct.mid.toFixed(2)}%` : "infeasible"}${setsTxt ? `, in ${setsTxt}` : ""}${openTxt ? `, opens ${openTxt}` : ""}${enTxt ? `, enables ${enTxt}` : ""}${c.worth.overlaps.length ? `, may save the same as ${c.worth.overlaps.join(",")} (counted once)` : ""}`);
   }
   return lines.join("\n");
 }

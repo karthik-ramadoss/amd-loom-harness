@@ -13,7 +13,7 @@ export interface MinimalSetEntry { ids: string[]; gainPct: { lo: number; mid: nu
 export interface ChangeSummary {
   id: string; text: string; optional: boolean;
   result: Record<number, { status: "reaches" | "excluded" | "unlikely" | "infeasible" | "unknown"; text: string; maxGainPct: number | null; class: EvidenceClass; scope: EvidenceScope }>;
-  worth: { status: "examined" | "not examined"; aloneGainPct: { lo: number; mid: number; hi: number } | null; bestSetWith: { ids: string[]; gainPct: number } | null; bestSetWithout: { ids: string[]; gainPct: number } | null; inTargetSets: Record<number, string[][]>; frees: { memoryBytes: Record<string, number>; conditions: string[]; breaks: string[] }; opensWayFor: Record<number, string[]>; enables: Array<{ id: string; gainPct: number | null }>; onTopOf: Record<string, number | null>; };
+  worth: { status: "examined" | "not examined"; aloneGainPct: { lo: number; mid: number; hi: number } | null; bestSetWith: { ids: string[]; gainPct: number } | null; bestSetWithout: { ids: string[]; gainPct: number } | null; inTargetSets: Record<number, string[][]>; frees: { memoryBytes: Record<string, number>; conditions: string[]; breaks: string[] }; opensWayFor: Record<number, string[]>; enables: Array<{ id: string; gainPct: number | null }>; overlaps: string[]; onTopOf: Record<string, number | null>; };
 }
 export interface TargetSearchResult { targetPct: number; verdict: TargetVerdict; class: EvidenceClass; scope: EvidenceScope; reason: string; minimalSets: MinimalSetEntry[]; bestSet: MinimalSetEntry | null; coverage: number; maxOpenBoundPct: number | null; nodesVisited: number; nodesPruned: number; certificates: PruneCertificate[]; missing: MissingReport | null; }
 export interface WithoutDiff { dropped: string[]; byTarget: Record<number, { reopened: boolean; beforeVerdict: TargetVerdict; afterVerdict: TargetVerdict; addedSets: string[][]; removedSets: string[][] }>; }
@@ -258,16 +258,17 @@ function runCore(ctx: ModelCtx, file: ChangesFile, targets: number[], without: S
     }
     // Whatever rests on c, whether or not any target is reached: an enabler with no gain of its own is not worthless.
     const enables = allIds.filter((b) => b !== c.id && rests.get(b)!.has(c.id)).map((b) => { const s = new Set([...mand, c.id, b]), ev = closeNode(s, new Set(), new Set(), byId) ? evalSet(ctx, file, s, "mid", { without, fast: true }) : null; return { id: b, gainPct: ev?.feasible ? g(ev) : null }; });
-    const onTopOf: Record<string, number | null> = {}, memFrees: Record<string, number> = {};
+    const onTopOf: Record<string, number | null> = {}, memFrees: Record<string, number> = {}, overlaps: string[] = [];
     if (examinedPairs) for (const o of allIds) if (o !== c.id) {
       const sO = new Set([...mand, o]), sOB = new Set([...mand, o, c.id]);
       const eO = closeNode(sO, new Set(), new Set(), byId) ? evalSet(ctx, file, sO, "mid", { without, fast: true }) : null;
       const eOB = closeNode(sOB, new Set(), new Set(), byId) ? evalSet(ctx, file, sOB, "mid", { without, fast: true }) : null;
       onTopOf[o] = eO?.feasible && eOB?.feasible ? g(eOB) - g(eO) : null;
+      if (eOB?.activeConditions.some((x) => x.id === `overlap:${c.id}:${o}` || x.id === `overlap:${o}:${c.id}`)) overlaps.push(o);
     }
     for (const e of c.effects) if (e.kind === "memory" && forecastVal(e, "mid") > 0) memFrees[e.target] = (memFrees[e.target] ?? 0) + forecastVal(e, "mid");
     const condFrees = [...new Set([...(c.enablesConditions ?? []), ...file.changes.flatMap((x) => (x.conditions ?? []).filter((cd) => cd.satisfiedBy?.includes(c.id)).map((cd) => cd.id))])];
-    return { id: c.id, text: c.text, optional: c.optional, result: resMap, worth: { status: examinedPairs ? "examined" : "not examined", aloneGainPct: alone, bestSetWith: feasList.find((f) => f.ids.includes(c.id)) ?? null, bestSetWithout: feasList.find((f) => !f.ids.includes(c.id)) ?? null, inTargetSets: inTgt, frees: { memoryBytes: memFrees, conditions: condFrees, breaks: (c.breaks ?? []).map((b) => `${b.kind}:${b.on.join(",")}`) }, opensWayFor: opens, enables, onTopOf } };
+    return { id: c.id, text: c.text, optional: c.optional, result: resMap, worth: { status: examinedPairs ? "examined" : "not examined", aloneGainPct: alone, bestSetWith: feasList.find((f) => f.ids.includes(c.id)) ?? null, bestSetWithout: feasList.find((f) => !f.ids.includes(c.id)) ?? null, inTargetSets: inTgt, frees: { memoryBytes: memFrees, conditions: condFrees, breaks: (c.breaks ?? []).map((b) => `${b.kind}:${b.on.join(",")}`) }, opensWayFor: opens, enables, overlaps, onTopOf } };
   });
   return { targets: targetRes, changes };
 }
@@ -285,7 +286,7 @@ export function searchChanges(model: ExecutionModel, table: StepTable, file: Cha
     let refTotalUs = ctx.baseTotalUs, mandUncertain = false;
     if (opts.fromMandatory && mand0.size && closeNode(new Set(mand0), new Set(), new Set(), byId0)) {
       const mM = evalSet(ctx, file, mand0, "mid", { without: wo, fast: true }), mL = evalSet(ctx, file, mand0, "lo", { without: wo, fast: true }), mH = evalSet(ctx, file, mand0, "hi", { without: wo, fast: true });
-      if (mM.feasible) { refTotalUs = mM.totalUs; mandUncertain = !mL.feasible || !mH.feasible || Math.abs(mH.totalUs - mL.totalUs) > 1e-6; }
+      if (mM.feasible) { refTotalUs = mM.totalUs; mandUncertain = !mL.feasible || !mH.feasible || Math.abs(mH.totalUs - mL.totalUs) > 1e-6 || mM.activeConditions.some((x) => x.id.startsWith("overlap:")); }
     }
     return { refTotalUs, anchorTotalUs, mandUncertain, custom: !!opts.fromMandatory || anchorTotalUs != null };
   };

@@ -697,7 +697,7 @@ test("assign local-lessons fixes (gaps 1-4 & 6a): local-first full lessons, per-
   const t = mkTable({ alpha_down_q6: [1500, 1500], tail_node: [500, 500] });
   const changes: Change[] = [
     {
-      id: "c_sym", text: "symmetric split-K pass", optional: true, needs: [], excludes: [],
+      id: "c_sym", text: "symmetric split-K pass", optional: true, needs: [], excludes: [], addsTo: ["c_asym"],
       touches: ["alpha_down_q6"],
       effects: [{ kind: "time", target: "alpha_down_q6", forecast: { lo: 0.08, mid: 0.10, hi: 0.12, unit: "ms", source: "s" } }],
       source: "s",

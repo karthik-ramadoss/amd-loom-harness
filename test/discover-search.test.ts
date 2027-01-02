@@ -149,7 +149,7 @@ test("1. shared resources: T = max(A,B) + k*min(A,B), k=0 sound bound (even >=2 
     effects: [{ kind: "time", target: "o", forecast: { lo: 5, mid: 5, hi: 5, unit: "us", source: "s" } }],
     uses: [{ resource: "c0", node: "q", fromNode: "q", toNode: "o", amount: 10, unit: "MiB" }], source: "s",
   };
-  const holdB: Change = { ...holdA, id: "h2", text: "hold 10 MiB B" };
+  const holdB: Change = { ...holdA, id: "h2", text: "hold 10 MiB B", addsTo: ["h1"] };
   const fInfeas = mkFile(m, t, [holdA, holdB], { resources: [cacheInfeas] });
   assert.equal(evalSet(ctx, fInfeas, new Set(["h1", "h2"]), "mid").feasible, false);
   const bInfeas = boundShared([cacheInfeas], [...holdA.uses!, ...holdB.uses!], [], ["q", "o"], new Set(), new Set());
@@ -551,7 +551,7 @@ test("12. workload mismatch -> unknown, early stop -> not found + coverage, sens
   const m = mkModel([mkNode("p0", "dev0", "g0")], [], { stepUs: 100 });
   const t = mkCsv(["p0"], [[2, 2, "t1", 100]]);
   const c1: Change = { id: "a", text: "a", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 2, mid: 10, hi: 20, unit: "us", source: "s" } }], source: "s" };
-  const c2: Change = { id: "b", text: "b", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 4, mid: 5, hi: 6, unit: "us", source: "s" } }], source: "s" };
+  const c2: Change = { id: "b", text: "b", optional: true, needs: [], excludes: [], touches: ["p0"], effects: [{ kind: "time", target: "p0", forecast: { lo: 4, mid: 5, hi: 6, unit: "us", source: "s" } }], addsTo: ["a"], source: "s" };
   // Workload mismatch -> unknown naming diff
   const bad = { ...mkFile(m, t, [c1]), workload: { ...modelWorkload(m, t), answerSteps: [200] } };
   const chk = checkChanges(m, t, bad);
@@ -922,4 +922,44 @@ test("19. an enabler with no gain of its own is credited with what it opens, thr
     const prep = r.changes.find((c) => c.id === "prep")!, user = r.changes.find((c) => c.id === "user")!;
     assert.deepEqual([prep.worth.opensWayFor[5], prep.worth.enables.map((e) => e.id), user.worth.opensWayFor[5]], [["user"], ["user"], []]);
   }
+});
+
+test("20. two changes saving time on one part are added only when they say they add up; else counted once and flagged", () => {
+  const m = mkModel([mkNode("a", "dev0", "g0", 400), mkNode("b", "dev0", "g1")], [{ from: "a", to: "b", kind: "data", source: "ir" }]);
+  const t = mkCsv(["a", "b"], [[2, 2, "t1", 500, 500], [2, 2, "t2", 500, 500]]);
+  const save = (id: string, us: number, extra: Partial<Change> = {}, where?: { text: string }): Change => ({ id, text: id, optional: true, needs: [], excludes: [], touches: ["a"], effects: [{ kind: "time", target: "a", forecast: { lo: us, mid: us, hi: us, unit: "us", source: "s" }, where }], source: "s", ...extra });
+  const run = (changes: Change[]) => evalSet(prepModel(m, t), mkFile(m, t, changes), new Set(changes.map((c) => c.id)), "mid");
+  const pct = (us: number) => (1000 / (1000 - us) - 1) * 100;
+  const near = (got: number, want: number) => assert.ok(Math.abs(got - want) < 1e-9, `${got} != ${want}`);
+  const twice = run([save("x", 300), save("y", 300)]);
+  near(twice.gainPct, pct(300));
+  assert.deepEqual(twice.activeConditions.map((c) => [c.id, c.class, c.status]), [["overlap:x:y", "unknown", "active"]]);
+  // The larger one counts; a cost still adds to it.
+  near(run([save("x", 300), save("y", 100)]).gainPct, pct(300));
+  near(run([save("x", 300), save("y", 100), save("cost", -20)]).gainPct, pct(280));
+  // Said to add up (addsTo, needs): added, and still never more than the part has.
+  for (const said of [run([save("x", 300), save("y", 300, { addsTo: ["x"] })]), run([save("x", 300, { needs: ["y"] }), save("y", 300)])]) {
+    near(said.gainPct, pct(500));
+    assert.equal(said.activeConditions.length, 0);
+  }
+  // x and y say so, z does not: the larger of x+y and z.
+  near(run([save("x", 100), save("y", 100, { needs: ["x"] }), save("z", 150)]).gainPct, pct(200));
+  near(run([save("x", 100), save("y", 100, { needs: ["x"] }), save("z", 250)]).gainPct, pct(250));
+  // Savings on different steps claim nothing twice.
+  assert.equal(run([save("x", 300, {}, { text: "t1" }), save("y", 300, {}, { text: "t2" })]).activeConditions.length, 0);
+
+  // With no floor to rule it out, +50% is only unlikely: the pair reaches what one of them does.
+  const open = mkModel([mkNode("a", "dev0", "g0"), mkNode("b", "dev0", "g1")], m.edges);
+  const rep = searchChanges(open, t, mkFile(open, t, [save("x", 300), save("y", 300)]), { targets: [50] });
+  assert.equal(rep.targets[50].verdict, "unlikely");
+  near(rep.targets[50].bestSet!.gainPct.mid, pct(300));
+  assert.deepEqual(rep.changes.map((c) => c.worth.overlaps), [["y"], ["x"]]);
+  assert.match(formatSearchReport(rep), /x: .*may save the same as y \(counted once\)/);
+
+  // A reference that rests on mandatory changes counted once is not certain: nothing is excluded against it.
+  const opt = save("opt", 10, { touches: ["b"] });
+  opt.effects[0] = { ...opt.effects[0], target: "b", atMost: { value: 10, unit: "us", class: "proven", source: "s" } };
+  const verdict = (second: Partial<Change>) => searchChanges(m, t, mkFile(m, t, [save("p", 100, { optional: false }), save("q", 100, { optional: false, ...second }), opt]), { targets: [5], fromMandatory: true }).targets[5].verdict;
+  assert.equal(verdict({ needs: ["p"] }), "excluded");
+  assert.equal(verdict({}), "unlikely");
 });

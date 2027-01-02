@@ -36,7 +36,7 @@ test("acceptance is split into named sub-levers, listed under it; block verifica
   const subs = map.filter((o) => o.parent === "dec_acc");
   assert.deepEqual(subs.map((o) => o.target).sort(), ["dec_acc: block verification", "dec_acc: coupled/Gumbel multi-draft", "dec_acc: drafter temperature", "dec_acc: dynamic depth/tree"]);
   assert.equal(subs.find((o) => o.target.endsWith("block verification"))!.boundPct, 8);
-  assert.match(formatOpportunities(map), /- acceptance dec_acc: up to \+56% dec_tps .*\n {2}- acceptance dec_acc: (coupled|dynamic|drafter)/);
+  assert.match(formatOpportunities(map), /- acceptance dec_acc: up to \+77% dec_tps .*\n {2}- acceptance dec_acc: (coupled|dynamic|drafter)/);
 });
 
 test("bounds of 5% or more become queue goals once, largest first, after every item already queued; a dropped goal stays dropped", () => {
@@ -46,11 +46,12 @@ test("bounds of 5% or more become queue goals once, largest first, after every i
   startItem(w.dir, "q1");
   const added = syncLeverGoals(w.cfg, w.ledger);
   assert.deepEqual(added.map((g) => g.title), [
-    "Lever: dec_acc: coupled/Gumbel multi-draft (acceptance, up to +56% dec_tps)",
-    "Lever: dec_acc: dynamic depth/tree (acceptance, up to +56% dec_tps)",
-    "Lever: dec_acc: drafter temperature (acceptance, up to +56% dec_tps)",
+    "Lever: dec_acc: coupled/Gumbel multi-draft (acceptance, up to +77% dec_tps)",
+    "Lever: dec_acc: dynamic depth/tree (acceptance, up to +77% dec_tps)",
+    "Lever: dec_acc: drafter temperature (acceptance, up to +77% dec_tps)",
     "Lever: dec_acc: block verification (acceptance, up to +8% dec_tps)",
     "Lever: attention (kernel, up to +8% dec_tps)",
+    "Lever: pf2k_tps (prefill, pf2k_tps, bound not known yet)",
   ]);
   assert.deepEqual(items(w.dir).map((x) => x.title.slice(0, 22)), ["current work", "later work", ...added.map((g) => g.title.slice(0, 22))]);
   assert.ok(!items(w.dir).some((x) => /Lever: dec_acc \(/.test(x.title)), "the parent's sub-levers are the goals, not the parent");
@@ -58,6 +59,19 @@ test("bounds of 5% or more become queue goals once, largest first, after every i
   assert.deepEqual(syncLeverGoals(w.cfg, w.ledger), [], "idempotent");
   dropItem(w.dir, added[4].id);
   assert.deepEqual(syncLeverGoals(w.cfg, w.ledger), [], "a goal the user dropped is not added again");
+});
+
+test("with no lever goal left open, one closed on an earlier champion comes back; one closed on this one, or dropped, does not", () => {
+  const w = world();
+  const first = syncLeverGoals(w.cfg, w.ledger);
+  dropItem(w.dir, first[0].id);
+  for (const g of first.slice(1)) finishItem(w.dir, g.id, "done", "t14: target reached");
+  assert.deepEqual(syncLeverGoals(w.cfg, w.ledger), [], "measured on this champion");
+  updateState(w.dir, (s) => void (s.champion = { ...s.champion!, label: "t20", ts: new Date(Date.now() + 60_000).toISOString() }));
+  const again = syncLeverGoals(w.cfg, w.ledger);
+  assert.deepEqual(again.map((g) => g.title), first.slice(1).map((g) => g.title));
+  assert.match(again[0].detail!, /Again, on a new champion: q\d+ was closed on an earlier one \(t14: target reached\)/);
+  assert.deepEqual(syncLeverGoals(w.cfg, w.ledger), [], "once");
 });
 
 test("a lever goal closes only with a measured stop reason", () => {
@@ -111,7 +125,7 @@ test("a lever an open item already works gets no goal: by tag, or by two of the 
   assert.equal(coveringItem({ lever: "acceptance", target: "dec_acc: coupled/Gumbel multi-draft", parent: "dec_acc" }, [{ id: "q9", title: "coupled DSpark proposals", status: "open" }]), undefined, "one shared word is not enough");
   // Once the covering item is done, the lever gets its goal.
   finishItem(w.dir, "q1", "done", "t17: dec_acc 0.17 -> 0.23");
-  assert.deepEqual(syncLeverGoals(w.cfg, w.ledger).map((g) => g.title), ["Lever: dec_acc: coupled/Gumbel multi-draft (acceptance, up to +56% dec_tps)"]);
+  assert.deepEqual(syncLeverGoals(w.cfg, w.ledger).map((g) => g.title), ["Lever: dec_acc: coupled/Gumbel multi-draft (acceptance, up to +77% dec_tps)"]);
   assert.equal(coveringItem({ lever: "kernel", target: "attention" }, items(w.dir))?.id, "q2");
 });
 

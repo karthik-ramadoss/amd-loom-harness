@@ -37,7 +37,7 @@ which idea gets tried next, so the helpers feed one ranked queue, and that queue
 
 ## The parts
 
-**Worker.** The agent (pi, or Claude Code or agy: docs/agents.md) that writes kernels and runs trials (`loom_try`,
+**Worker.** The agent (pi, or Claude Code, agy or Codex: docs/agents.md) that writes kernels and runs trials (`loom_try`,
 `loom_profile`, `loom_lead`, `loom_note`). It stays the author of its changes; the rest of the system only decides
 what it sees first. Its own ideas come first on a hot spot until it is stuck (docs/creativity.md).
 
@@ -56,6 +56,9 @@ report ends with what it cost (requests, tokens, $ at pi's prices) and `<id>.usa
 2026-11-29, each carrying a ~335k context they do not need; the week replayed with them on the implementer model cost 20-26% less
 (docs/cost-analysis-2026-12.md). Its effect on kept wins is unmeasured: compare workspaces with `implement.enabled`
 on and off on kept wins and trials to target, not on tokens alone.
+With `companions.implementer.kind` agy, codex or claude (and `bin`, `args` for a wrapper or a Codex profile) it runs in
+that CLI's print mode beside an agent host of its own, which loads the same guard, spill, edit tools and wrap-up and
+refuses any tool the implementer was not given (docs/agents.md, "One-shots").
 
 **Tracks** (lib/tracks.ts, `tracks` in loom-distro.json: name -> lane directory). One main agent drives several lane
 workspaces instead of one agent per lane. Each lane keeps its clone, branch, ledger and job store; the main's
@@ -113,8 +116,9 @@ flags still wake). `--project NAME` takes the project's registered loom-pi agent
 The stuck detector (lib/stuck.ts, `supervise.stuck`, on): repeated failing calls, repeated looks and block cycles get
 one steer naming the loop, then one `stalled` if it goes on.
 Never park (lib/neverpark.ts, `supervise.neverPark`, on; `supervise.doneWhen`): an end with nothing queued, running
-or awaited takes the next goal (BACKLOG.md item into the queue, the profile's top hot spot, optionally a champion
-re-measure) before raising idle; a "DONE:" line under a doneWhen raises queue-empty instead (docs/supervision.md).
+or awaited takes the next goal (BACKLOG.md item into the queue, each open lever, the parked stack, what the ceilings
+take as fixed, optionally a champion re-measure) before raising idle with what is still open; a "DONE:" line under a
+doneWhen records a checkpoint and the next goal follows (docs/supervision.md).
 Lane waits (lib/lanewait.ts): `loom_block on:"lane"` takes an `artifact` (job, commit, file or glob); its landing in
 the awaited lane (or here, or a track) wakes the waiter; the block's acknowledgement suggests an open queue item or the
 next backlog item for the wait.
@@ -136,7 +140,7 @@ redesign F3, a closed loop with no human step). A round is one read-only `pi --p
 (via `pi-deep-research`), with the charter, KNOWLEDGE.md and workspace memory as its prefix. It runs every `everyH` hours, on a plateau (`plateauTrials` trials
 since the last keep), or for a question (`loom-pi research --question`, the worker's `loom_ask_research`). It returns at
 most `maxEntries` checked entries (fact, closed door, mechanism: source, why it applies, a bound, a falsification test and
-its rung; for a technique also gain, p and the test's GPU-hours), and re-rates or closes the open techniques it is shown.
+its rung; for a technique also gain, p and the test's GPU-hours), and re-rates, closes or reopens the techniques it is shown.
 Its brief (user request 2026-11-28, lib/researchround.ts profileFocus) aims it at what the profiles say needs help: per
 scenario the champion's latest cached loom_profile (else the newest of an earlier build, named) as per-family share of
 the step, roofline fraction (the family's bandwidth from profile.familyKinds; drafted decode and c4 borrow dec-d0's; else
@@ -148,7 +152,9 @@ GPU-hours, and KNOWLEDGE.md gets a dated round section plus a regenerated block 
 doors, facts). The worker is told the new entries and the top 3 (`tell`); a `research` event and, for a new technique of
 `autoGoalPct` or more, a `proposal` event carrying its `loom-pi queue add` command go to the orchestrator, whose charter
 lets it add exactly these goals. A trial that cites a technique (`loom_try idea: T5`) updates it (`feedback`): kept with
-its gain, closed with the measured cause (so no round re-proposes it), or tried when it could not be measured. The pieces
+its gain, closed only when it measured worse, or tried (noise, a failed check, no measurement). A closed door records the
+champion and the SDK it rests on: a trial may cite it again once either has changed, and a round may reopen it
+(`<reopen>`). A round closes a technique only with a reason that names evidence. The pieces
 rounds replace stay behind switches: `leads.tool`, `leads.announce`, `leads.ownIdeasFirst` (0: no gate),
 `ranker.enabled`, `supervise.autoScout`.
 
@@ -163,11 +169,11 @@ class of lever, computed from the champion's own numbers:
 | lever | bound |
 | --- | --- |
 | kernel family | its share of GPU time x its gap to the bandwidth roofline (undrafted profiles only; half the share when unknown) |
-| acceptance | tokens per verify step at the target draft acceptance vs now, at the same step time |
+| acceptance | tokens per verify step with half of what draft acceptance still lacks to 1, or at its target if that is further, at the same step time |
 | overhead | the share of a decode request's wall time the GPU is idle |
-| prefill | the gap of prefill throughput to its target |
+| prefill | its profiled kernel families together; without a prefill profile, not known |
 
-These are bounds, not forecasts. They tell research where to look and cap what a forecast may claim.
+A target that is met takes no lever off the map. These are bounds, not forecasts. They tell research where to look and cap what a forecast may claim.
 
 **Research planner** (lib/research.ts). Before each scheduled scout run (`loom-pi scout --plan`, which the
 supervisor uses), a built-in internal companion (Opus, high effort, read-only) reads the run. It sees:
@@ -668,6 +674,10 @@ host beside the CLI. `agents.cli` (default pi) and `agents.claude` / `agents.agy
 
 ## Configuration
 
+Which model does what can come from one setting instead of one per part: `routing` names an execution preset for the lane
+and every model run of the harness, with budgets and a record of each decision (docs/routing.md). Without it each part
+keeps its own setting, as below.
+
 ```json
 "ranker":      { "enabled": true, "everyH": 4, "minIntervalMin": 30, "maxCandidates": 25, "explore": 0.5 },
 "opportunity": { "draftDepth": 3, "acceptanceGoal": 0.5 },
@@ -785,8 +795,10 @@ kernel assumes about its sizes and buffers, with the compiler and without a GPU.
 `loom-pi discover limits|verify|search|assign|plan|lessons-check|draft-lesson` (lib/discover/, proofs/): works backwards from a
 target over a model of one step. Exclusions name the assumptions they rest on; `proofs/discover` holds the rules proved in
 Lean and a checker for their numbers. `discover verify` has that checker decide every exclusion again (build it once with
-`proofs/build.sh`; without it the answer is "not checked"), and says for each one it can't decide what is missing. Runs only
-when called.
+`proofs/build.sh`; without it the answer is "not checked"), and says for each one it can't decide what is missing. `discover
+assign` writes a sheet for every part that gives something: those that can close the gap alone, and those that give a share
+of it, with the best partner. When the best known set already meets the target, the sheets are for 5% beyond that set. Runs
+only when called.
 
 One thread per experiment (lib/thread.ts): an idea's id travels by itself from the note to the job, the box run, the result
 files, the package's identity and the conclusion (`threadId`), with how it was found (`threadBy`: given, the same lever or

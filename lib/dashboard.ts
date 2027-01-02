@@ -16,7 +16,7 @@ import { formatEvent, type LoomEvent, readEvents } from "./events.ts";
 import { Ledger } from "./ledger.ts";
 import { readPause } from "./pause.ts";
 import { rankCandidates } from "./creativity.ts";
-import { opportunityMap } from "./opportunity.ts";
+import { boundText, opportunityMap } from "./opportunity.ts";
 import { calibration, formatCalibration } from "./ranker.ts";
 import { higherIsBetter } from "./stats.ts";
 import { deadRunningOwner, liveInFlight, liveRunning, pidAlive } from "./queue.ts";
@@ -134,9 +134,9 @@ export function dashboard(cfg: LoomConfig, now = Date.now(), opts?: { alive?: (p
   out.push("", "OPPORTUNITIES (upper bounds)");
   const map = opportunityMap(cfg, ledger);
   const top = map.filter((o) => !o.parent).slice(0, 5);
-  out.push(...(top.length ? top.flatMap((o) => [`  ${o.lever} ${o.target}: up to +${o.boundPct.toFixed(0)}% ${o.metric}`, ...map.filter((x) => x.parent === o.target).map((x) => `    ${x.target.slice(o.target.length + 2)}: up to +${x.boundPct.toFixed(0)}%`)]) : ["  none yet (needs a profiled champion; set targets for acceptance and prefill)"]));
+  out.push(...(top.length ? top.flatMap((o) => [`  ${o.lever} ${o.target}: ${boundText(o)}`, ...map.filter((x) => x.parent === o.target).map((x) => `    ${x.target.slice(o.target.length + 2)}: up to +${x.boundPct.toFixed(0)}%`)]) : ["  none yet (needs a profiled champion)"]));
   out.push("", "NEXT BY EXPECTED GAIN");
-  const cands = rankCandidates(cfg.stateDir, ledger, cfg, champ?.label).filter((c) => !c.masked).slice(0, 5);
+  const cands = rankCandidates(cfg.stateDir, ledger, cfg, champ?.label).slice(0, 5);
   out.push(...(cands.length ? cands.map((c) => `  ${c.locked ? "lead (locked)" : `${c.kind} ${c.id}`}: ${c.locked ? "" : c.title.slice(0, 60)} (${c.score.toFixed(3)})${!c.locked && c.priorTrials?.length ? ` [prior: ${c.priorTrials.join(", ")}]` : ""}`) : ["  no open leads or untried ideas"]));
   out.push(`  ${formatCalibration(calibration(ledger, cfg.stateDir))}`);
 

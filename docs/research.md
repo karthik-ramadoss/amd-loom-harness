@@ -54,7 +54,8 @@ See DESIGN.md, "Improvements from the research", for the prioritized list. The h
 2. **Abstain instead of decide when the spread is large** (CUDA-L1's variance discard, verified): rerun, do not
    call it noise.
 3. **Interpreted feedback, not raw counters** (KernelPro, abstract): a ranked diagnosis with 3-4 witnesses.
-4. **Roofline gap and a stop rule** (SOL paper, verified): steer and budget by distance to the ceiling.
+4. **Roofline gap and a stop rule** (SOL paper, verified): steer and budget by distance to the ceiling. Used here to
+   steer only: a small gap moves the work to the ceiling's own assumptions, and never ends it.
 5. **Same-failure streaks** trigger a change of approach or a companion consult.
 6. **Protected gate files and an "it actually ran" check** against reward hacking (Dr. Kernel, CUDA-L1).
 7. **A parallel variant queue** when the GPU is idle or a lever is a parameter grid (METR: 8 parallel attempts,

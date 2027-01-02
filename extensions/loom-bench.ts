@@ -320,7 +320,6 @@ export default function (piBase: ExtensionAPI) {
       const activeItem = q.find((x) => x.status === "active");
       const ranked = cfg.closedDoors.enabled
         ? rankCandidates(cfg.stateDir, ledger, cfg, st.champion?.label)
-            .filter((c) => !c.masked)
             .slice(0, 5)
             .map((c) => `${c.locked ? "lead (locked)" : `${c.kind} ${c.id}`}: ${c.locked ? "" : c.title.slice(0, 60)} (${c.score.toFixed(3)})${!c.locked && c.priorTrials?.length ? ` [prior: ${c.priorTrials.join(", ")}]` : ""}`)
         : [];
@@ -444,7 +443,7 @@ export default function (piBase: ExtensionAPI) {
   pi.registerTool({
     name: "loom_finish",
     label: "Loom finish",
-    description: "Run the final stages once on the champion (full gates, audit, report, publish checks, as configured) and report pass or the first failing item. Runs in the background (the gates take 20-40 min and wait for the GPU behind trials): it returns at once and you are told the result when it ends; keep working meanwhile. Call when the work is done or the budget is spent.",
+    description: "Run the final stages once on the champion (full gates, audit, report, publish checks, as configured) and report pass or the first failing item. Runs in the background (the gates take 20-40 min and wait for the GPU behind trials): it returns at once and you are told the result when it ends; keep working meanwhile. Call it for a champion worth releasing, at a checkpoint or before the budget runs out. It ends nothing: go on with the next lever afterwards.",
     parameters: Type.Object({}),
     async execute() {
       if (!cfg.jobs.asyncFinish) {

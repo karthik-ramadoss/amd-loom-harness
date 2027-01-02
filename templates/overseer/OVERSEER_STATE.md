@@ -8,7 +8,8 @@ everything. Move finished items out instead of letting the file grow: aim for un
 - YYYY-MM-DD: ...
 
 ## Goals
-- What the project is trying to reach (metric, target, deadline), and what "done" means.
+- What the project is making faster (metric, constraints, budget, deadline), and its checkpoints (targets, references to
+  beat). A met checkpoint is reported and ends nothing: the work goes on while there is budget and an open lever.
 
 ## Lanes
 | lane | workspace | working on | box/GPU | last verdict | next |

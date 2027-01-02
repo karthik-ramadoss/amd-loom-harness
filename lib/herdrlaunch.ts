@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentCli, type AgentsCfg, has, noModel } from "./host/agentscfg.ts";
+import { type AgentCli, type AgentsCfg, codexLead, codexTrust, has, noModel } from "./host/agentscfg.ts";
 
 /** Runs `herdr ARGS` and returns its parsed `result`; throws with herdr's message otherwise. */
 export type Herdr = (args: string[]) => any;
@@ -98,11 +98,16 @@ const flagIn = (args: string[], ...flags: string[]) => args.some((a) => flags.in
  * loom-distro.json unless given; throws when no model is given or configured (pi would start on its global default).
  * Claude: a fresh `--session-id` unless a session is named, so relaunch --resume finds this session even when several
  * overseers share a folder. A lane on Claude Code or agy (`cli`): as given, the launcher adds its configured model;
- * throws when there is none. Plain agy: its folder trusted for this session.
+ * throws when there is none. Plain agy and Codex: the folder trusted for this session.
  */
-export function agentArgs(o: { kind: "loom-pi" | "claude" | "agy"; cli?: AgentCli; agents?: AgentsCfg; args?: string[]; piModel?: string; thinking?: string; dir: string; agySettings?: string; uuid?: () => string }): { args: string[]; sessionId?: string } {
+export function agentArgs(o: { kind: "loom-pi" | "claude" | "agy" | "codex"; cli?: AgentCli; agents?: AgentsCfg; args?: string[]; piModel?: string; thinking?: string; dir: string; agySettings?: string; uuid?: () => string }): { args: string[]; sessionId?: string } {
   const args = [...(o.args ?? [])];
   if (o.kind === "agy") return { args: o.agySettings && !has(args, "--settings") ? ["--settings", agyTrust(o.agySettings, o.dir), ...args] : args };
+  if (o.kind === "codex") {
+    if (args.some((a) => a.startsWith("projects="))) return { args };
+    const at = codexLead(args);
+    return { args: [...args.slice(0, at), ...codexTrust(path.resolve(o.dir)), ...args.slice(at)] };
+  }
   if (o.kind === "loom-pi" && o.cli && o.cli !== "pi") {
     const why = o.agents && noModel(o.cli, o.agents, args, o.dir);
     if (why) throw new Error(why);
@@ -126,13 +131,22 @@ export function agentArgs(o: { kind: "loom-pi" | "claude" | "agy"; cli?: AgentCl
 
 const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
+/** A lane with a role starts on its route's CLI, which the launcher resolves again each time ($LOOM_ROUTING). */
+function hasRole(env: Record<string, string> | undefined): boolean {
+  try {
+    return !!JSON.parse(env?.LOOM_ROUTING ?? "{}").role;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Open the tab and start the agent; returns its pane id. kind "loom-pi" (default): `loomPi DIR -- piArgs`, named once
- * herdr sees it (nameAgent), with `--cli` when one is given. kind "claude" or "agy": herdr starts that CLI in the tab with
+ * herdr sees it (nameAgent), with `--cli` when one is given. kind "claude", "agy" or "codex": herdr starts that CLI in the tab with
  * `piArgs` as its arguments and names it itself (`herdr agent start --kind claude`), e.g. a project's overseer beside its
  * agents.
  */
-export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy"; cli?: AgentCli; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
+export function startInHerdr(o: { name: string; dir: string; label: string; workspaceId?: string; loomPi: string; piArgs?: string[]; kind?: "loom-pi" | "claude" | "agy" | "codex"; cli?: AgentCli; bin?: string; flags?: string[]; env?: Record<string, string>; herdr?: Herdr }): { pane: string; workspace: string; label: string; created: boolean; named: boolean } {
   const herdr = o.herdr ?? herdrCli;
   // herdr's own rule for agent names (herdr --skill): lowercase, unique among live agents.
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(o.name)) throw new Error(`agent name must match [a-z][a-z0-9_-]{0,31} (herdr's rule): ${o.name}`);
@@ -155,11 +169,16 @@ export function startInHerdr(o: { name: string; dir: string; label: string; work
     workspace = r.workspace.workspace_id;
     herdr(["tab", "rename", r.tab.tab_id, o.name]);
   }
+  // A wrapper around the CLI (a route's bin): herdr starts only the CLI itself, so it is typed and then recognised.
+  if (o.kind && o.kind !== "loom-pi" && o.bin && path.basename(o.bin) !== o.kind) {
+    herdr(["pane", "run", pane, [o.bin, ...(o.piArgs ?? [])].map(sq).join(" ")]);
+    return { pane, workspace, label, created: !ws, named: false };
+  }
   if (o.kind && o.kind !== "loom-pi") {
     herdr(["agent", "start", o.name, "--kind", o.kind, "--pane", pane, "--timeout", "120000", ...(o.piArgs?.length ? ["--", ...o.piArgs] : [])]);
     return { pane, workspace, label, created: !ws, named: true };
   }
-  const cmd = [sq(o.loomPi), sq(o.dir), ...(o.cli ? ["--cli", o.cli] : []), ...(o.piArgs?.length ? ["--", ...o.piArgs.map(sq)] : [])].join(" ");
+  const cmd = [sq(o.loomPi), sq(o.dir), ...(o.flags ?? []), ...(o.cli && !hasRole(o.env) ? ["--cli", o.cli] : []), ...(o.piArgs?.length ? ["--", ...o.piArgs.map(sq)] : [])].join(" ");
   herdr(["pane", "run", pane, cmd]);
   return { pane, workspace, label, created: !ws, named: false };
 }

@@ -47,6 +47,8 @@ export default function (piBase: ExtensionAPI) {
       write: (i) => [i?.path],
       replace_range: (i) => [i?.path],
       clone_block: (i) => [i?.to?.path],
+      // Codex edits with patches (lib/host/codex.ts piCall names their files).
+      apply_patch: (i) => (Array.isArray(i?.paths) ? i.paths : []),
     };
     const targets = EDIT_TOOLS[event.toolName]?.(event.input).filter((p): p is string => typeof p === "string");
     for (const t of targets ?? []) {

@@ -1,4 +1,4 @@
-// Starting a lane on Claude Code or agy (lib/host/launch.ts, agentscfg.ts, scripts/launch.mjs): the arguments, files and
+// Starting a lane on Claude Code, agy or Codex (lib/host/launch.ts, agentscfg.ts, scripts/launch.mjs): the arguments, files and
 // environment each CLI gets, and which CLI a lane runs on. Pure plans; nothing is started.
 //
 //   node --test test/host-launch.test.ts
@@ -10,20 +10,22 @@ import { test } from "node:test";
 import { resolveConfig } from "../lib/config.ts";
 import { agentsCfg } from "../lib/host/agentscfg.ts";
 import { OPENING } from "../lib/host/agy.ts";
-import { hostSocket, hostedExtensions, hostedPlan, resumeArgs, sessionFile, unseenByAgy, writeHosted } from "../lib/host/launch.ts";
+import { hostSocket, hostedExtensions, hostedPlan, promptArgs, resumeArgs, sessionFile, toml, unseenByAgy, writeHosted } from "../lib/host/launch.ts";
 import { parseArgs, plan, resolveCli } from "../scripts/launch.mjs";
 import { tmp } from "./helpers.ts";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const agents = agentsCfg({ cli: "claude", claude: { model: "opus", effort: "high", args: ["--dangerously-skip-permissions"] }, agy: { model: "agy-model-name" } });
+const agents = agentsCfg({ cli: "claude", claude: { model: "opus", effort: "high", args: ["--dangerously-skip-permissions"] }, agy: { model: "agy-model-name" }, codex: { model: "codex-model", effort: "xhigh", args: ["--profile", "gw"] } });
 
-function planFor(cli: "claude" | "agy", o: { args?: string[]; env?: Record<string, string>; agySettings?: any; stateDir?: string } = {}) {
-  return hostedPlan({ cli, bin: `/bin/${cli}`, root: ROOT, workspace: "/w/lane", stateDir: o.stateDir ?? "/w/lane/.loom-distro", agents, args: o.args ?? [], skills: [path.join(ROOT, "skills", "loom-distro")], env: { XDG_RUNTIME_DIR: "/run/user/1", ...o.env }, agySettings: o.agySettings, node: "/usr/bin/node", pid: 42 });
+function planFor(cli: "claude" | "agy" | "codex", o: { args?: string[]; env?: Record<string, string>; agySettings?: any; stateDir?: string; rules?: string[] } = {}) {
+  return hostedPlan({ cli, bin: `/bin/${cli}`, root: ROOT, workspace: "/w/lane", stateDir: o.stateDir ?? "/w/lane/.loom-distro", agents, args: o.args ?? [], skills: [path.join(ROOT, "skills", "loom-distro")], env: { XDG_RUNTIME_DIR: "/run/user/1", ...o.env }, agySettings: o.agySettings, node: "/usr/bin/node", pid: 42, rules: o.rules });
 }
 
 test("agents config: pi by default, a wrong CLI named, the lane's own arguments before the configured ones", () => {
-  assert.deepEqual(resolveConfig({ workspace: "." }, { cwd: "/w" }).agents, { cli: "pi", claude: { model: "", effort: "", args: [] }, agy: { model: "", effort: "", args: [] } });
-  assert.throws(() => agentsCfg({ cli: "codex" }), /agents.cli is pi, claude or agy, not "codex"/);
+  const none = { model: "", effort: "", args: [] };
+  assert.deepEqual(resolveConfig({ workspace: "." }, { cwd: "/w" }).agents, { cli: "pi", claude: none, agy: none, codex: none });
+  assert.equal(agentsCfg({ cli: "codex" }).cli, "codex");
+  assert.throws(() => agentsCfg({ cli: "gemini" }), /agents.cli is pi, claude, agy or codex, not "gemini"/);
   assert.deepEqual(planFor("claude").args.slice(-5), ["--model", "opus", "--effort", "high", "--dangerously-skip-permissions"]);
   assert.deepEqual(planFor("claude", { args: ["--model", "haiku", "Read KICKOFF.md"] }).args.slice(-6), ["--effort", "high", "--dangerously-skip-permissions", "--model", "haiku", "Read KICKOFF.md"]);
 });
@@ -123,5 +125,49 @@ test("which CLI: --cli, else agents.cli, else pi; each found by its own variable
   assert.equal(resolveCli("agy", { PATH: "/usr/bin" }, (p: string) => p === "/opt/wrap", "/opt/wrap"), "/opt/wrap");
   files["/w/loom-distro.json"] = JSON.stringify({ agents: { cli: "agy" } });
   assert.throws(() => at([], { PATH: "/none" }), /agy was not found on PATH \(set LOOM_AGY_BIN/);
-  assert.throws(() => parseArgs(["--cli", "codex"]), /--cli is pi, claude, agy, not codex/);
+  assert.equal(parseArgs(["--cli", "codex"]).cli, "codex");
+  assert.throws(() => parseArgs(["--cli", "gemini"]), /--cli is pi, claude, agy, codex, not gemini/);
+});
+
+test("Codex: hooks and the MCP server as config overrides, its effort as a config key, nothing written", () => {
+  const p = planFor("codex");
+  assert.deepEqual(Object.keys(p.files), [], "everything on its command line");
+  assert.deepEqual(p.env, { LOOM_HOST_SOCKET: p.socket });
+  const at = (key: string) => p.args[p.args.findIndex((a) => a.startsWith(`${key}=`))];
+  const server = at("mcp_servers.loom");
+  assert.match(server, /^mcp_servers\.loom=\{command="\/usr\/bin\/node",args=\[.*"mcp"\],env=\{LOOM_HOST_SOCKET="[^"]+\.sock"\},startup_timeout_sec=60,tool_timeout_sec=7200,required=true\}$/);
+  const hooks = at("hooks");
+  for (const e of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreModelRequest", "PermissionRequest", "Stop", "Interrupt"]) assert.match(hooks, new RegExp(`${e}=\\[\\{hooks=\\[\\{type="command",command=".*hook codex ${e}",timeout=${e === "Interrupt" ? 3 : 120}\\}\\]\\}\\]`), e);
+  assert.ok(p.args.includes("--dangerously-bypass-hook-trust"), "the harness's own hooks, given on its command line");
+  assert.deepEqual(p.args.slice(-6), ["--model", "codex-model", "-c", 'model_reasoning_effort="xhigh"', "--profile", "gw"]);
+  assert.deepEqual(planFor("codex", { args: ["-c", "model_reasoning_effort=low", "-m", "other"] }).args.slice(-6), ["--profile", "gw", "-c", "model_reasoning_effort=low", "-m", "other"], "the lane's own model and effort win");
+  assert.equal(p.promptKey, "developer_instructions");
+  assert.equal(p.promptFile, "/w/lane/.loom-distro/host/codex/prompt.md");
+});
+
+test("Codex: --continue resumes the lane's own session with the subcommand in front; its -c stays a config", () => {
+  const stateDir = path.join(tmp("hl-"), ".loom-distro");
+  assert.deepEqual(resumeArgs("codex", ["--model", "m", "--continue"], stateDir), ["resume", "--last", "--model", "m"]);
+  assert.deepEqual(resumeArgs("codex", ["-c", "x=1"], stateDir), ["-c", "x=1"]);
+  fs.mkdirSync(path.dirname(sessionFile(stateDir)), { recursive: true });
+  fs.writeFileSync(sessionFile(stateDir), JSON.stringify({ cli: "codex", id: "019-a" }));
+  const p = planFor("codex", { args: ["--continue"], stateDir });
+  assert.deepEqual(p.args.slice(0, 3), ["resume", "019-a", "-c"]);
+  assert.deepEqual(p.args.slice(-6), ["--model", "codex-model", "-c", 'model_reasoning_effort="xhigh"', "--profile", "gw"]);
+  const withPrompt = promptArgs(p, "Be careful.");
+  assert.deepEqual(withPrompt.slice(0, 3), ["resume", "019-a", "-c"], "the prompt goes after the subcommand");
+  assert.match(withPrompt[3], /^developer_instructions=".*Be careful\."$/s);
+});
+
+test("Codex: the prompt carries the rules above the repository and the skills, as one TOML string", () => {
+  const dir = tmp("hl-");
+  const rules = path.join(dir, "AGENTS.md");
+  fs.writeFileSync(rules, 'Say "hi"\\n\tthen stop.');
+  const p = planFor("codex", { rules: [rules] });
+  const value = promptArgs(p, "The lane's prompt.").find((a) => a.startsWith("developer_instructions="))!;
+  const text = JSON.parse(value.slice("developer_instructions=".length));
+  assert.match(text, new RegExp(`^# From ${rules}\\n\\nSay "hi"\\\\n\\tthen stop\\.`));
+  assert.match(text, /# Skills of this lane[\s\S]*- loom-distro: .*skills\/loom-distro\/SKILL\.md\n\nThe lane's prompt\.$/);
+  assert.deepEqual(promptArgs({ args: ["a"] }, "x"), ["a"], "the other CLIs read the file themselves");
+  assert.equal(toml({ "a.b": [1, true, 'q"'] }), '{"a.b"=[1,true,"q\\""]}');
 });

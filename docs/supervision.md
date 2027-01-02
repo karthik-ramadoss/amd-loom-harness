@@ -125,16 +125,18 @@ harness pulls the next goal itself, in order:
    item is claimed (a file per item in `.loom-backlog/` beside the backlog, created atomically, so two lanes never
    take the same one) and added to the lane's queue, where auto-continue and its "stopped twice without progress"
    guard apply as to any item;
-2. the top hot spot of the latest profile (`hotspot`, on; lib/opportunity.ts, a kernel family or host overhead), once
-   per champion and hot spot: a message, not a queue item;
+2. every open lever of the opportunity map (`hotspot`, on; lib/opportunity.ts), largest first, once per champion each: a
+   message, not a queue item. Then the parked exact changes, if together they come to what a trial can resolve
+   (lib/stack.ts). Then, once per champion, what keeps it from being faster and what shows that it has to be so: the
+   largest remaining cost, and what its ceiling takes as fixed;
 3. a held-out re-measure of the champion (`remeasure`, off: it spends GPU time nobody asked for, on boxes where GPU
    time is the bottleneck), once per champion;
-4. only then `idle`, for the overseer.
+4. only then `idle`, for the overseer, with what is still open: an idle lane is out of goals, not finished.
 
-A goal that changed nothing (the progress mark did not move) is not followed by another: the next end raises `idle`
-("the harness's last goal changed nothing"). `supervise.doneWhen` is a lane's finish line ("Done when", from the
-Anthropic and Codex long-running agent guides): every goal message carries it, and a run whose last words have a
-line `DONE: summary` raises `queue-empty` with the summary, once, and gets no more goals until the queue changes.
+After `supervise.maxIdleContinues` goals in a row that changed nothing (the progress mark did not move) the lane is idle
+sooner. `supervise.doneWhen` is a lane's checkpoint ("Done when", from the Anthropic and Codex long-running agent
+guides): every goal message carries it, and a run whose last words have a line `DONE: summary` raises `checkpoint` with
+the summary, once. It ends nothing: the next goal follows. A lane stops when the user stops it or its budget is spent.
 lib/autofeed.ts (`trial.autoFeed`) is the runner-side counterpart: trial candidates for an idle GPU.
 
 ## Tested end to end (2026-11-23)

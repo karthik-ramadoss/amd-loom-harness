@@ -27,6 +27,8 @@ and `truncated` means only the head and tail of a file over 4 MB were stored.
 | `session_end` | session shuts down | counts: `turns`, `toolCalls`, `toolErrors`, `outputTokens`, `argChars`, `compactions` |
 | `stage` | a harness trial stage finished | `trial`, `name`, `ok`, `seconds`, `detail`, `artifact` (full stage output) |
 | `decision` | the harness decided something | `trial`, `what` (kept, rejected, repeat, refused), `why`, numbers |
+| `routing` | a run was decided (docs/routing.md) | the decision: `id`, `action` (run, tool, refuse), `role`, `slot`, `model`, `backend`, `effort`, `state`, `policy`, `preset`, `estimate`, `reasons`, `config` |
+| `routing-outcome` | a routed run ended | `id`, `result`, `usd`, `costKind` (billed, estimated, unknown), `tokens`, `wallMinutes`, `gpuMinutes`, `experiments` |
 | `compaction_plan` | the compaction policy acted | `action` (checkpoint, compact, skip), `why`, `ctxTokens`, `turnsSince` |
 | `trace_error` | a logging bug was swallowed | `message` |
 

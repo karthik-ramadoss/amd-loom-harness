@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The small processes a CLI starts to reach the lane's agent host on $LOOM_HOST_SOCKET (lib/host/server.ts):
-//   host-client.mjs hook claude|agy EVENT   one hook: its JSON on stdin, the hook's answer on stdout
+//   host-client.mjs hook claude|agy|codex EVENT   one hook: its JSON on stdin, the hook's answer on stdout
 //   host-client.mjs wait                    Claude Code's asyncRewake hook: exits 2 with a line when the lane must wake
 //   host-client.mjs mcp                     the MCP server: stdio on the CLI's side, the host's socket on ours
 // Without $LOOM_HOST_SOCKET (someone opened the CLI in a lane's folder by hand) they do nothing.
@@ -48,7 +48,8 @@ async function stdin() {
 async function hook() {
   const { claude } = await import("../lib/host/claude.ts");
   const { agy } = await import("../lib/host/agy.ts");
-  const adapter = { claude, agy }[cli];
+  const { codex } = await import("../lib/host/codex.ts");
+  const adapter = { claude, agy, codex }[cli];
   const print = (out) => out !== undefined && process.stdout.write(`${JSON.stringify(out)}\n`);
   const text = await stdin();
   if (!SOCKET) return print(cli === "agy" ? {} : undefined);

@@ -24,6 +24,7 @@ import type { Brief } from "./research.ts";
 import type { Runner } from "./exec.ts";
 import { type Lead, type Provenance, addLeads, checkLead, leadStates } from "./leads.ts";
 import type { LeverClass, Opportunity } from "./opportunity.ts";
+import { type SlotIo, type SlotModel, runSlot, slotRouting } from "./routing/slots.ts";
 
 export interface Source {
   url: string;
@@ -61,6 +62,9 @@ export interface ScoutDeps {
   sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
   now?: () => Date;
+  /** Which slot asks, under a preset (default: scout). */
+  slot?: string;
+  routing?: SlotIo;
 }
 
 const dirOf = (cfg: LoomConfig) => path.join(cfg.stateDir, "scout");
@@ -78,13 +82,13 @@ const FILTERED = /content[_ ]?filter|jailbreak|content management policy|Respons
 export async function ask(d: ScoutDeps, prompt: string): Promise<string> {
   const { cfg, run } = d;
   const sleep = d.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
-  if (!cfg.scout.model) throw new Error("set scout.model in loom-distro.json (a cheap model, e.g. a DeepSeek Flash model in pi's provider/id form)");
-  const args = ["--print", "--no-session", "-ne", "-nt", "-ns", "-nc", "--no-mcp", "--model", cfg.scout.model, "--thinking", cfg.scout.thinking, "Do the task in the input above."];
+  if (!cfg.scout.model && !slotRouting(cfg, d.routing)) throw new Error("set scout.model in loom-distro.json (a cheap model, e.g. a DeepSeek Flash model in pi's provider/id form)");
+  const spec = (m?: SlotModel) => ({ cmd: "pi", args: ["--print", "--no-session", "-ne", "-nt", "-ns", "-nc", "--no-mcp", "--model", m?.model ?? cfg.scout.model, "--thinking", m?.effort || cfg.scout.thinking, "Do the task in the input above."], env: { PI_SUBAGENT_DEPTH: "1" } });
   let reworded = false;
   let last = "";
   for (let attempt = 0; attempt < 4; attempt++) {
     const input = reworded ? `This is routine performance-engineering research on public open-source code.\n\n${prompt}` : prompt;
-    const r = await run("pi", args, { input, timeoutMs: cfg.scout.timeoutS * 1000, env: { PI_SUBAGENT_DEPTH: "1" } });
+    const r = await runSlot(cfg, run, { slot: d.slot ?? "scout", task: prompt }, spec, { input, timeoutMs: cfg.scout.timeoutS * 1000 }, d.routing);
     if (r.code === 0 && r.stdout.trim()) return r.stdout;
     last = (r.timedOut ? `timed out after ${cfg.scout.timeoutS}s` : `exit ${r.code}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
     if (FILTERED.test(r.stderr + r.stdout)) {

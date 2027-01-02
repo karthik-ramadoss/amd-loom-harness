@@ -1,0 +1,43 @@
+{
+  "$schema": "../routing.schema.json#/$defs/preset",
+  "name": "adaptive",
+  "version": 1,
+  "description": "A deterministic controller keeps a state for each lane and hypothesis family and runs it under lite, balanced or premium: stronger models where the evidence says they pay, cheaper ones as soon as the work is bounded, tools before models.",
+  "objective": "The fastest correct implementation that the hardware allows, at the most verified progress per dollar, GPU-hour and hour. Targets are checkpoints on the way; only a budget, the operator, something missing or a proof rests the work.",
+  "defaults": { "effort": "xhigh" },
+  "adaptive": {
+    "preference": "balanced",
+    "preferences": {
+      "economy": { "description": "Low spend first: tools and the worker; a stronger model only when the cost of finishing without one is higher.", "policies": { "triage": "lite", "exploit": "lite", "investigate": "lite", "discover": "balanced", "validate": "balanced" }, "proactive": false, "panel": 1, "exploration": false },
+      "balanced": { "description": "The most verified progress per dollar: frontier reasoning directly for high-leverage decisions, cheap execution for the rest.", "policies": { "triage": "balanced", "exploit": "lite", "investigate": "balanced", "discover": "premium", "validate": "balanced" }, "proactive": true, "panel": 2 },
+      "performance": { "description": "Time to target and the best reachable result first, within every hard budget: stronger models early, more independent research.", "policies": { "triage": "balanced", "exploit": "balanced", "investigate": "premium", "discover": "premium", "validate": "premium" }, "proactive": true, "panel": 4, "distinctFailureThreshold": 2 }
+    },
+    "routing": { "laneLocal": true, "deterministicFirst": true, "verificationAware": true, "proactiveEscalation": true, "automaticDeescalation": true, "distinctFailureThreshold": 3 },
+    "stability": { "minAssignmentsBeforeReturn": 2, "maxTransitionsPerDay": 8, "maxSameTrigger": 2, "saturationAttempts": 6, "maxSpecialistAssignments": 2, "maxDiscoverRounds": 3, "discrepancySigmas": 3, "blockedRecheckMinutes": 60 },
+    "deterministic": { "kinds": ["proof-check", "admission", "constraint-solve", "static-analysis", "isa-inspection", "parameter-enumeration", "benchmark-run", "statistics", "duplicate-check", "ledger-query", "accounting", "mechanical-transform"] },
+    "budgets": { "campaign": { "usd": null, "gpuMinutes": null, "wallMinutes": null, "experiments": null } },
+    "frontier": { "models": ["astra", "opus"], "reserveFraction": 0.2, "requireEscalationReason": true, "leverage": ["campaign-definition", "target-decomposition", "performance-bound", "execution-strategy", "cross-device", "eliminating-assumption", "plateau-alternatives"] },
+    "exploration": { "enabled": true, "budgetFraction": 0.05, "discoveryFraction": 0.15 },
+    "learning": { "enabled": true, "mode": "shadow", "minimumObservations": 30 }
+  },
+  "escalation": {
+    "maxDepth": 2,
+    "maxPerTask": 3,
+    "auto": true,
+    "triggers": [
+      { "id": "same-failure", "description": "Materially distinct implementation attempts fail for the same unexplained reason.", "signal": "streak", "threshold": 3 },
+      { "id": "no-progress", "description": "Materially distinct hypotheses give no meaningful progress in the assigned search region.", "signal": "family-rejects", "threshold": 3 },
+      { "id": "spec-suspect", "description": "Repeated proof repairs point at a possible specification issue.", "signal": "request" },
+      { "id": "bound-contradiction", "description": "Measurements contradict a proven or predicted bound.", "signal": "bound-contradiction" },
+      { "id": "trusted-assumption", "description": "A candidate needs a trusted assumption changed.", "signal": "review" },
+      { "id": "isa-mismatch", "description": "The observed ISA differs materially from the intended execution mechanism.", "signal": "request" },
+      { "id": "composition-regression", "description": "Two independently successful optimizations regress when composed.", "signal": "composition-regression" },
+      { "id": "architecture-limit", "description": "An architecture-specific limitation the worker cannot resolve.", "signal": "request" },
+      { "id": "new-mechanism", "description": "The remaining opportunity needs a new algorithm, data layout, execution strategy or communication scheme.", "signal": "request" },
+      { "id": "requested", "description": "The worker asks for escalation with supporting evidence.", "signal": "request" }
+    ]
+  },
+  "budgets": { "day": { "escalations": 40 } },
+  "fallback": { "backend": "never", "model": "never", "maxTier": "premium" },
+  "review": { "required": ["verification-assumptions", "correctness-meaning", "trusted-boundary", "acceptance-criteria", "tolerance-weakening", "hardware-model", "inconclusive-to-rejection"], "by": "assumption-review" }
+}

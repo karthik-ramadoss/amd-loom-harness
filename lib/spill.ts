@@ -25,7 +25,7 @@ export interface SpillCfg {
   errorLines: number;
 }
 
-export const NEVER_SPILLED = new Set(["edit", "write", "replace_range", "clone_block"]);
+export const NEVER_SPILLED = new Set(["edit", "write", "apply_patch", "replace_range", "clone_block"]);
 
 const DATA_FILE = /\.(?:log|txt|json|jsonl|csv|tsv|out|md)$/i;
 

@@ -20,7 +20,8 @@ const { execute, resolveCompanions, formatDone } = await import("../lib/companio
 const cfg = loadConfig(req.workspace);
 const overridesFile = path.join(cfg.stateDir, "companions.json");
 const overrides = fs.existsSync(overridesFile) ? JSON.parse(fs.readFileSync(overridesFile, "utf-8")) : {};
-// A main's implementer on a track runs with the main's settings (its model), carried in the request.
+// A main's implementer on a track runs with the main's settings (its model), carried in the request; a routed run with
+// its route and its decision, which `execute` settles in the lane that asked (`owner`).
 const companion = req.companion ?? resolveCompanions(cfg, overrides)[req.name];
 if (!companion) {
   console.error(`unknown companion ${req.name}`);
@@ -29,7 +30,7 @@ if (!companion) {
 const file = path.join(cfg.stateDir, "companion", `${req.id}.md`);
 const brief = fs.readFileSync(file.replace(/\.md$/, ".brief.md"), "utf-8");
 try {
-  const r = await execute(defaultRunner, cfg, { id: req.id, file, companion, brief });
+  const r = await execute(defaultRunner, cfg, { id: req.id, file, companion, brief }, Date.now, req.owner ? { owner: loadConfig(req.owner) } : {});
   console.log(formatDone(companion.name, companion.model, companion.effort, r));
 } catch (e) {
   console.error(e.message);

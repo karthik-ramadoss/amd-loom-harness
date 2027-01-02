@@ -16,7 +16,7 @@ test("tokens per verify step follow the geometric acceptance model", () => {
   assert.equal(tokensPerStep(0.5, 3).toFixed(3), "1.875");
 });
 
-test("the map ranks levers by their bound: acceptance, kernels by share x roofline gap, overhead, prefill vs target", () => {
+test("the map ranks levers by their bound: acceptance, kernels by share x roofline gap, overhead, unprofiled prefill", () => {
   const ws = tmp();
   const cfg = resolveConfig({ workspace: ws }, { cwd: ws });
   updateState(cfg.stateDir, (s) => {
@@ -27,7 +27,7 @@ test("the map ranks levers by their bound: acceptance, kernels by share x roofli
   const map = opportunityMap(cfg, new Ledger(cfg.ledgerPath));
   // Top-level levers (acceptance's named sub-levers are tested in levergoals.test.ts).
   assert.deepEqual(map.filter((o) => !o.parent).map((o) => [o.lever, o.target, Math.round(o.boundPct)]), [
-    ["acceptance", "dec_acc", 56],
+    ["acceptance", "dec_acc", 77],
     ["overhead", "host and launch", 25],
     ["kernel", "MoE", 19],
     ["prefill", "pf8k_tps", 14],
@@ -35,6 +35,27 @@ test("the map ranks levers by their bound: acceptance, kernels by share x roofli
   ]);
   assert.equal(Math.round(boundFor(map, "kernel", "MoE")!), 19);
   assert.equal(boundFor(map, "acceptance"), map[0].boundPct);
+});
+
+test("a target is a checkpoint: reaching it takes no lever off the map and bounds none", () => {
+  const ws = tmp();
+  const cfg = resolveConfig({ workspace: ws }, { cwd: ws });
+  const at = (acc: number, pf: number) => {
+    updateState(cfg.stateDir, (s) => {
+      s.champion = { label: "t1", hash: "h", metrics: { dec_tps: 50, dec_acc: acc, pf8k_tps: pf }, ts: "x" } as any;
+      s.targets = { dec_acc: 0.5, pf8k_tps: 2000 };
+    });
+    return opportunityMap(cfg, new Ledger(cfg.ledgerPath)).filter((o) => !o.parent);
+  };
+  const before = at(0.49, 1990);
+  const past = at(0.55, 2100);
+  assert.deepEqual(past.map((o) => o.target), ["dec_acc", "pf8k_tps"]);
+  assert.ok(before[0].boundPct > 40 && past[0].boundPct > 40, "just under the target there is as much left as just over it");
+  assert.match(past[0].why, /past the checkpoint 0.5/);
+  assert.match(past[1].why, /how far it can go is not known until prefill is profiled .*past the checkpoint 2000/);
+  assert.equal(at(1, 2100).some((o) => o.lever === "acceptance"), false, "every draft accepted: nothing more in it");
+  new Ledger(cfg.ledgerPath).append({ kind: "variant", label: "t1", focus: "prefill", profileFamilies: [{ name: "GEMM", sharePct: 50, bwPct: 60, kernels: ["g"] }, { name: "attn", sharePct: 50, bwPct: 80, kernels: ["a"] }] } as any);
+  assert.equal(Math.round(at(0.55, 2100).find((o) => o.lever === "prefill")!.boundPct), 43, "its families' gaps together: 30% of the time");
 });
 
 test("a prefill profile's families are bounded in the prefill metric and named apart; decode ceilings do not apply to them", () => {

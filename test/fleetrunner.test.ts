@@ -12,6 +12,7 @@ import { resolveConfig } from "../lib/config.ts";
 import { fleetEligible, formatQueueDepth, pickNextAcrossWorkspaces, queueDepthPerGpu } from "../lib/fleetrunner.ts";
 import { acceptSpreadTask, eligible } from "../lib/runnerfair.ts";
 import { Ledger } from "../lib/ledger.ts";
+import { park } from "../lib/stack.ts";
 import { updateState } from "../lib/state.ts";
 import { tmp } from "./helpers.ts";
 
@@ -119,12 +120,16 @@ test("pickAutoFeed follows deterministic 4-tier priority only after idleMin and 
   // Once WARM_TAIL=1 is tried here, Tier 2 fires when >= 2 stack items are parked.
   ledger.append({ kind: "variant", label: "t2", verdict: "better", env: { WARM_TAIL: "1", TILE_N: "64" }, envDiff: { vs: "t1", set: { TILE_N: "64" }, removed: [] } } as any);
   updateState(cfg.stateDir, (s) => { s.champion = { label: "t2", commit: "c2", hash: "h2", metrics: {}, ts: "2026-11-30T09:00:00Z" }; });
-  fs.writeFileSync(path.join(cfg.stateDir, "stack.json"), JSON.stringify([{ trial: "t3", env: { A: "1" } }, { trial: "t4", env: { B: "1" } }]));
+  const knob = (lever: string, set: Record<string, string>, commit = "c2") => park(cfg.stateDir, { lever, commit, base: { label: "t2", commit: "c2" }, env: set, envDiff: { vs: "t2", set, removed: [] }, ideas: [], estimatePct: 0.2, metric: "dec_tps", from: "measured" });
+  knob("a", { A: "1" });
+  knob("code", {}, "c9");
+  assert.notEqual(pickAutoFeed({ cfg, ledger, idleMs: 6 * 60_000, deviceKey: "gfx1151-0.3.0", now })?.kind, "stack-remeasure", "a code change is not an env: it waits for the stack's own trial");
+  knob("b", { B: "1" });
   const c2 = pickAutoFeed({ cfg, ledger, idleMs: 6 * 60_000, deviceKey: "gfx1151-0.3.0", now });
-  assert.equal(c2?.kind, "stack-remeasure");
+  assert.deepEqual([c2?.kind, c2?.env], ["stack-remeasure", { A: "1", B: "1" }]);
 
-  // Remove stack -> Tier 3 fires one-knob numeric sweep around champion's TILE_N=64 -> 32!
-  fs.rmSync(path.join(cfg.stateDir, "stack.json"));
+  // Tried together (kept or not): not again. Tier 3 fires one-knob numeric sweep around champion's TILE_N=64 -> 32!
+  ledger.append({ kind: "variant", label: "t7", verdict: "noise", env: { A: "1", B: "1" } } as any);
   const c3 = pickAutoFeed({ cfg, ledger, idleMs: 6 * 60_000, deviceKey: "gfx1151-0.3.0", now });
   assert.equal(c3?.kind, "knob-sweep");
   assert.deepEqual(c3?.env, { TILE_N: "32" });

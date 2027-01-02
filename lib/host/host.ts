@@ -49,6 +49,11 @@ export interface HostOptions {
   onSession?: (id: string) => void;
   log?: (line: string) => void;
   now?: () => number;
+  /**
+   * A one-shot's tools (lib/host/oneshot.ts), by pi's names: any other tool of the CLI's own is refused. The harness's
+   * tools this host serves are always allowed. Unset: every tool.
+   */
+  allow?: string[];
 }
 
 const textOf = (content: any): string => (Array.isArray(content) ? content : []).map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("\n");
@@ -252,13 +257,22 @@ export class AgentHost {
     this.wokenAt = 0;
   }
 
-  /** The current tool calls are done and the model is asked again: returns the steers for it. */
-  async nextRequest(): Promise<string | undefined> {
+  /**
+   * The current tool calls are done and the model is asked again: returns the steers for it. `deliver` false: only the
+   * turn is counted, for a CLI that hands the steers over with each tool's result (steers).
+   */
+  async nextRequest(deliver = true): Promise<string | undefined> {
     await this.alive();
     await this.closeTurn();
-    const inject = this.take(["steer"]);
+    const inject = deliver ? this.take(["steer"]) : undefined;
     await this.openTurn();
     return inject;
+  }
+
+  /** The steers waiting now, for a tool's result (Codex: no hook between its tools and the next request adds context). */
+  async steers(): Promise<string | undefined> {
+    await this.alive();
+    return this.take(["steer"]);
   }
 
   /**
@@ -355,6 +369,7 @@ export class AgentHost {
   /** Before a tool call, the CLI's own or the harness's: a refusal, or the input when a handler rewrote it. */
   async toolCall(id: string, name: string, input: any): Promise<{ block?: string; input?: any }> {
     await this.alive();
+    if (this.o.allow && !this.o.allow.includes(name) && !this.tools.has(name)) return { block: `this run has no ${name} tool: it may use ${this.o.allow.join(", ") || "none of the CLI's own tools"}` };
     const before = JSON.stringify(input);
     this.calls.set(id, name);
     await this.emit("tool_execution_start", { toolCallId: id, toolName: name, args: input });

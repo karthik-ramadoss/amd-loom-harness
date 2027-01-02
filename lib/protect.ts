@@ -163,6 +163,14 @@ export function hiddenHit(hidden: string[], cwd: string, toolName: string, input
     // A directory listing or search above a hidden file is refused only when it would reach its contents (grep).
     if (h && (under(p, h) || toolName === "grep")) return h;
   }
+  // A Codex patch names its files (lib/host/codex.ts).
+  if (toolName === "apply_patch" && Array.isArray(input?.paths)) {
+    for (const f of input.paths) {
+      const p = path.resolve(cwd, String(f));
+      const h = hidden.find((x) => under(p, x));
+      if (h) return h;
+    }
+  }
   if (toolName === "bash" || toolName === "job_start") {
     const cmd = String(input?.command ?? input?.cmd ?? "");
     return hidden.find((x) => cmd.includes(x) || cmd.includes(path.basename(x)));

@@ -8,6 +8,10 @@
  * Only continuations in which the agent did nothing count against the limit, so
  * a long session that hits the output limit while thinking but keeps working is
  * not cut off. A hard deadline always applies.
+ *
+ * With a budget, a result also says why the work ends: the task was bounded and all of it is done, something outside is
+ * missing, or nothing more is justified now, with what stays open. A met target is a checkpoint: with budget left the
+ * session goes on.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -24,8 +28,12 @@ export function parseResult(text: string): Record<string, unknown> | undefined {
   }
 }
 
-export const RESULT_INSTRUCTIONS = `When you are done, or cannot continue, end your final message with exactly one line:
-LOOM_RESULT {"status": "ok" | "failed" | "stopped", "summary": "<one sentence>", "champion": "<label or null>"}
+/** Why a headless run may end before its budget does. */
+export const END_REASONS = ["complete", "blocked", "nothing-justified"] as const;
+
+export const RESULT_INSTRUCTIONS = `When the work ends, end your final message with exactly one line:
+LOOM_RESULT {"status": "ok" | "failed" | "stopped", "reason": "complete" | "blocked" | "nothing-justified", "summary": "<one sentence>", "open": ["<what is still open>"], "champion": "<label or null>"}
+complete: the task was bounded and all of it is done. blocked: something outside is missing. nothing-justified: no further step is worth its cost now, and "open" lists what would be next. A target met, a percentage gained or a reference beaten is a checkpoint, not a reason: while there is budget, go on.
 Nobody is watching: do not ask questions; decide, record your reasoning with loom_note, and continue.`;
 
 export function buildTaskPrompt(task: string, orientation?: string): string {
@@ -39,6 +47,17 @@ export function continuePrompt(stopReason: string | undefined): string {
       : "You stopped without the LOOM_RESULT line.";
   return `${why} Continue from where you are (loom_status shows the state), and end your final message with the LOOM_RESULT line.`;
 }
+
+/** What is missing for a result to end a run that still has budget, or undefined when it may. */
+export function endsTooEarly(r: Record<string, unknown>): string | undefined {
+  if (r.status === "failed" || r.status === "stopped") return undefined;
+  if (!(END_REASONS as readonly unknown[]).includes(r.reason)) return `it gives no reason to end (${END_REASONS.join(", ")})`;
+  if (r.reason === "nothing-justified" && !(Array.isArray(r.open) && r.open.length)) return 'it says that nothing more is justified without listing what is still open ("open")';
+  return undefined;
+}
+
+export const goOnPrompt = (why: string, leftMs: number) =>
+  `Your result is recorded as a checkpoint, and ${Math.round(leftMs / 60_000)} minutes of the budget are left: ${why}. Go on: what prevents this from being faster now, and what shows that it has to be so? Work the largest opening (another level, a ceiling's assumption, a combination of small exact changes). End with the LOOM_RESULT line again when the budget is spent or one of its reasons holds.`;
 
 export interface SessionResult {
   result?: Record<string, unknown>;
@@ -150,24 +169,36 @@ export async function runTask(o: TaskOpts): Promise<TaskResult> {
   let toolCalls = 0;
   let outputTokens = 0;
   let sessions = 0;
+  /** The last result that was taken as a checkpoint: what the run returns when it ends without a later one. */
+  let checkpoint: Record<string, unknown> | undefined;
+  const end = (status: TaskResult["status"], result = checkpoint): TaskResult => ({ status: checkpoint && result === checkpoint ? "ok" : status, ...(result ? { result } : {}), sessions, toolCalls, outputTokens, seconds: (now() - start) / 1000 });
   for (let turn = 0; turn < maxTurns; turn++) {
     const left = o.deadlineMs ? o.deadlineMs - (now() - start) : undefined;
-    if (left !== undefined && left <= 0) return { status: "timeout", sessions, toolCalls, outputTokens, seconds: (now() - start) / 1000 };
+    if (left !== undefined && left <= 0) return end("timeout");
     const r = await runPiSession({ ...o, args: [...o.baseArgs, ...(cont ? ["--continue"] : []), prompt], timeoutMs: left });
     sessions++;
     toolCalls += r.toolCalls;
     outputTokens += r.outputTokens;
-    const seconds = (now() - start) / 1000;
     if (r.result) {
-      const s = String(r.result.status ?? "ok");
-      return { status: s === "failed" ? "failed" : s === "stopped" ? "stopped" : "ok", result: r.result, sessions, toolCalls, outputTokens, seconds };
+      // With a tenth of the budget left or less, or a session that did nothing since the last result, it stands.
+      const leftNow = o.deadlineMs ? o.deadlineMs - (now() - start) : 0;
+      const early = o.deadlineMs && leftNow > o.deadlineMs / 10 ? endsTooEarly(r.result) : undefined;
+      if (!early || (checkpoint && r.toolCalls === 0)) {
+        const s = String(r.result.status ?? "ok");
+        return end(s === "failed" ? "failed" : s === "stopped" ? "stopped" : "ok", r.result);
+      }
+      checkpoint = r.result;
+      log(`a result with ${Math.round(leftNow / 60_000)} min of budget left: ${early}; going on`);
+      prompt = goOnPrompt(early, leftNow);
+      cont = true;
+      continue;
     }
-    if (r.timedOut) return { status: "timeout", sessions, toolCalls, outputTokens, seconds };
+    if (r.timedOut) return end("timeout");
     idle = r.toolCalls === 0 ? idle + 1 : 0;
-    if (idle >= maxIdle) return { status: "no-result", sessions, toolCalls, outputTokens, seconds };
+    if (idle >= maxIdle) return end("no-result");
     log(`no LOOM_RESULT yet (stop: ${r.stopReason}); continuing (${r.toolCalls === 0 ? `idle ${idle}/${maxIdle}` : "still working"})`);
     prompt = continuePrompt(r.stopReason);
     cont = true;
   }
-  return { status: "no-result", sessions, toolCalls, outputTokens, seconds: (now() - start) / 1000 };
+  return end("no-result");
 }

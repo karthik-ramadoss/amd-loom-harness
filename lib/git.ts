@@ -132,9 +132,9 @@ export class Git {
     if (!cur.split("\n").includes(line)) fs.appendFileSync(file, `${cur && !cur.endsWith("\n") ? "\n" : ""}${line}\n`);
   }
 
-  /** Paths changed in the working tree (tracked or new) relative to HEAD. */
-  async changedFiles(): Promise<string[]> {
-    const out = await this.git(["status", "--porcelain", "-z", "--", ...this.scope]);
+  /** Paths changed in the working tree (tracked or new) relative to HEAD. `each`: every file of a new folder, both names of a renamed one. */
+  async changedFiles(each = false): Promise<string[]> {
+    const out = await this.git(["status", "--porcelain", "-z", ...(each ? ["--untracked-files=all", "--no-renames"] : []), "--", ...this.scope]);
     return out
       .split("\0")
       .filter((l) => l.length > 3)

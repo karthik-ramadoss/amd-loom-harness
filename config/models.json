@@ -1,0 +1,54 @@
+{
+  "$schema": "./routing.schema.json#/$defs/registry",
+  "version": 1,
+  "note": "Models the routing presets name, by a stable alias (docs/routing.md). Identifiers and efforts were checked on 2027-01-01 through the CLIs named. What depends on one machine goes in the overlay ~/.config/loom-harness/models.json ($LOOM_MODELS_FILE) or a workspace's routing.models, never here: which models play worker and strategist, a wrapper's name, a Codex profile, pi's provider names, prices, a model switched off. Secrets never go in either.",
+  "models": {
+    "worker": {
+      "name": "Worker (bound on each machine)",
+      "provider": "unbound",
+      "tier": "economy",
+      "defaultEffort": "highest",
+      "prefer": [],
+      "backends": {},
+      "notes": "The presets name this model by its part, not by a product: the worker model, which does most of the work. Bind it in the overlay ~/.config/loom-harness/models.json (name, provider, prefer, backends with their identifiers and efforts); until then every role on it fails with that advice (docs/routing.md \"Binding a model\")."
+    },
+    "strategist": {
+      "name": "Strategist (bound on each machine)",
+      "provider": "unbound",
+      "tier": "standard",
+      "defaultEffort": "highest",
+      "prefer": [],
+      "backends": {},
+      "notes": "The presets name this model by its part, not by a product: the strategist model, which does the strategic reasoning. Bind it in the overlay ~/.config/loom-harness/models.json (name, provider, prefer, backends with their identifiers and efforts); until then every role on it fails with that advice (docs/routing.md \"Binding a model\")."
+    },
+    "astra": {
+      "name": "GPT-6.3 Astra",
+      "provider": "openai",
+      "family": "gpt",
+      "tier": "premium",
+      "contextTokens": 1050000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "tools": true, "structuredOutput": true, "images": true },
+      "defaultEffort": "highest",
+      "prefer": ["codex"],
+      "backends": {
+        "codex": { "model": "gpt-6.3-astra", "efforts": ["low", "medium", "high", "xhigh", "max"], "checked": "2027-01-01: Codex 0.180.0 exec, each level answered; the API refused minimal and named these five" },
+        "pi": { "model": "gpt-6.3-astra", "efforts": ["xhigh"], "checked": "2026-12: one pi lane at --thinking xhigh" }
+      }
+    },
+    "opus": {
+      "name": "Claude Opus 5.6",
+      "provider": "anthropic",
+      "family": "claude",
+      "tier": "premium",
+      "contextTokens": 1000000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "tools": true, "structuredOutput": true, "images": true },
+      "defaultEffort": "highest",
+      "prefer": ["claude"],
+      "backends": {
+        "claude": { "model": "claude-opus-5-6[1m]", "efforts": ["low", "medium", "high", "xhigh", "max"], "checked": "2026-12: Claude Code 2.1.308 lanes at --effort xhigh; --effort lists low..max" }
+      }
+    }
+  }
+}

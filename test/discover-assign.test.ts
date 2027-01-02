@@ -271,6 +271,11 @@ test("skipped parts report share and smallest recomputed pair (serial + tied par
   assert.equal(skA.pairWith?.partner, "mid_b");
   assert.ok(Math.abs(skA.pairWith!.pairGoneMs - 0.47) < 0.002);
   assert.match(skA.reason, /best pair that closes it: mid_a \+ mid_b.*recomputed/);
+  // Each still gets a sheet for its share of the gap; only what gives nothing has none.
+  assert.deepEqual(rep.partial.map((s) => s.part), ["mid_b", "mid_a"]);
+  assert.ok(Math.abs(rep.partial[1].partial!.goneMs - 0.22) < 0.002);
+  assert.match(formatAssignmentSheet(rep.partial[1]), /any proven cut counts: at most \*\*0\.220 ms\*\* \(54% of the missing\) alone.*with mid_b up to 0\.470 ms, which closes it/);
+  assert.match(rep.sheets[0].refutedIf, /low end of the change's own forecast.*not a refutation/);
 
   // Tied parallel branches: par_a(500) || par_b(500) -> serial tail(500). Total 1000 us.
   // Target +40% -> need 285.7 us. Alone goneMs(par_a)=0, goneMs(par_b)=0, TOGETHER = 500 us!
@@ -287,18 +292,21 @@ test("skipped parts report share and smallest recomputed pair (serial + tied par
   assert.equal(skPa.pairWith?.partner, "par_b");
   assert.ok(Math.abs(skPa.pairWith!.pairGoneMs - 0.5) < 0.002);
 
-  // Already reached target -> zero sheets, explicit nothing-missing skip
+  // Already reached target -> said so, and the sheets are for 5% beyond the best set
   const cfHit = mkChanges(mPar, tPar, [{
     id: "fast_tail", text: "speed up tail", optional: true, needs: [], excludes: [], touches: ["tail"],
     effects: [{ kind: "time", target: "tail", forecast: { lo: 200, mid: 200, hi: 200, unit: "us", source: "est" } }],
     source: "s",
   }]);
   const rHit = buildAssignments(mPar, tPar, cfHit, store, { target: 10 });
-  assert.equal(rHit.sheets.length, 0);
+  assert.equal(rHit.metPct, 10);
   assert.equal(rHit.skipped[0].kind, "nothing-missing");
+  assert.equal(rHit.targetPct, 31.25, "the best set gives +25%; 5% beyond it");
+  assert.match(rHit.skipped[0].reason, /already reaches \+10% at mid.*sheets are for \+31\.25%, 5% beyond it/);
+  assert.deepEqual(rHit.sheets.map((s) => s.part), ["tail"]);
 });
 
-test("all 12 PLAN.md section 5 fields, unknown when missing, and CLI --out writes only viable sheets", () => {
+test("all 12 PLAN.md section 5 fields, unknown when missing, and CLI --out writes every sheet", () => {
   const store: LessonsStore = { format: LESSONS_FORMAT_VERSION, lessons: [], closed: [] };
   const m = mkModel("proj-fields", ["d0"], [
     mkNode("main", "d0", "g_main"), // no floor, no launches
@@ -320,7 +328,7 @@ test("all 12 PLAN.md section 5 fields, unknown when missing, and CLI --out write
     assert.ok(txt.includes(label), `missing section ${label}`);
   }
 
-  // CLI --out DIR writes only viable sheet (main.md), not skipped (tiny.md)
+  // CLI --out DIR writes the sheet that closes the gap (main.md) and the one for a share of it (tiny.md)
   const dir = tmp("assign-cli");
   const mF = path.join(dir, "m.json"), tF = path.join(dir, "t.csv"), cF = path.join(dir, "c.json"), lF = path.join(dir, "l.json"), outD = path.join(dir, "sheets");
   fs.writeFileSync(mF, JSON.stringify(m));
@@ -328,7 +336,7 @@ test("all 12 PLAN.md section 5 fields, unknown when missing, and CLI --out write
   fs.writeFileSync(cF, JSON.stringify(cf));
   fs.writeFileSync(lF, JSON.stringify(store));
   execFileSync(process.execPath, [CLI, "discover", "assign", mF, tF, cF, "--lessons", lF, "--target", "20", "--out", outD], { encoding: "utf-8" });
-  assert.deepEqual(fs.readdirSync(outD), ["main.md"]);
+  assert.deepEqual(fs.readdirSync(outD).sort(), ["main.md", "tiny.md"]);
 });
 
 test("duplicates are named not dropped: identical vs similar-to (person decides)", () => {
@@ -565,7 +573,9 @@ test("review fixes: assign skips parts excluded by limits (0.5 ms room vs 0.7 ms
   fs.writeFileSync(cF, JSON.stringify(mkChanges(m, t, [])));
   fs.writeFileSync(lF, JSON.stringify(store));
   execFileSync(process.execPath, [CLI, "discover", "assign", mF, tF, cF, "--lessons", lF, "--target", "38.9", "--out", outD], { encoding: "utf-8" });
-  assert.deepEqual(fs.readdirSync(outD), ["open_p.md"]);
+  // floored's limit leaves 0.5 of the 0.7 ms: not the whole gap, so its sheet is for that share.
+  assert.deepEqual(fs.readdirSync(outD).sort(), ["floored.md", "open_p.md"]);
+  assert.match(fs.readFileSync(path.join(outD, "floored.md"), "utf-8"), /at most \*\*0\.500 ms\*\* \(71% of the missing\) alone/);
 
   // Same exclusion via groupLimits when node has no inline floor
   const mG = mkModel("proj-glim", ["d0"], [mkNode("gl_part", "d0", "g_gl"), mkNode("open_p", "d0", "g_op")], [{ from: "gl_part", to: "open_p", kind: "data", source: "p" }], 2500);

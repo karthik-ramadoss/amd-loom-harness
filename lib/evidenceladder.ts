@@ -133,7 +133,7 @@ export function validateCandidateEvidenceLadder(
   } else if (measuredKernelSpeedup !== undefined) {
     amdahlGainPct = computeAmdahlGainPct(ev.amdahl.kernelTimeSharePct, measuredKernelSpeedup);
     if (amdahlGainPct < minGain) {
-      errors.push(`EVIDENCE_LADDER_AMDAHL_TOO_SMALL: Amdahl e2e estimate +${amdahlGainPct}% < +${minGain}% floor (share=${ev.amdahl.kernelTimeSharePct}%, kernel=${measuredKernelSpeedup}x)`);
+      errors.push(`EVIDENCE_LADDER_AMDAHL_TOO_SMALL: Amdahl e2e estimate +${amdahlGainPct}% < +${minGain}% floor (share=${ev.amdahl.kernelTimeSharePct}%, kernel=${measuredKernelSpeedup}x). Too small for this A/B to resolve, not refuted: keep it, and submit it together with others that add up past the floor (loom_try parks such a gain on the stack)`);
     }
     if (typeof ev.amdahl.claimedGainPct === "number" && ev.amdahl.claimedGainPct > amdahlGainPct + maxOver) {
       errors.push(`EVIDENCE_LADDER_AMDAHL_EXCEEDED: claimed +${ev.amdahl.claimedGainPct}% exceeds Amdahl +${amdahlGainPct}% (share=${ev.amdahl.kernelTimeSharePct}%, kernel=${measuredKernelSpeedup}x) — use Amdahl, not roofline upper bounds`);

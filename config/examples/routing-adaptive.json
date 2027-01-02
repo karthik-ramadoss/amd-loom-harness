@@ -1,0 +1,11 @@
+{
+  "routing": {
+    "preset": "adaptive",
+    "preference": "balanced",
+    "role": "kernel-implementation",
+    "campaign": "decode-example",
+    "subject": { "name": "example-7b", "workload": "chat, 1 stream, 8k context", "hardware": "example-gpu", "semantics": "token-exact against the reference" },
+    "checkpoints": ["+5% decode_tps", "ttft_ms<=300"],
+    "budgets": { "campaign": { "usd": null, "gpuMinutes": null, "experiments": null }, "day": { "usd": null } }
+  }
+}

@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { resolveCompanions, prepare, saveBrief } from "../lib/companion.ts";
+import { type AskInput, type Companion, prepareRun, resolveCompanions, saveBrief } from "../lib/companion.ts";
 import { HARNESS_ROOT, type LoomConfig, fillTemplate, loadConfig } from "../lib/config.ts";
 import { defaultRunner } from "../lib/exec.ts";
 import { type LoomEvent, emitEvent, eventCursor, formatEvent, readEvents } from "../lib/events.ts";
@@ -41,16 +41,17 @@ import { PAUSE_MESSAGE, clearPause, ensureRunners, heartbeat, holdsWork, readPau
 import { readState, updateState } from "../lib/state.ts";
 import { inFlight, queued, running } from "../lib/queue.ts";
 import { dirtyRefusal, recordLoaded } from "../lib/version.ts";
-import { traceEmit } from "../lib/shared.ts";
+import { SlotRefused } from "../lib/routing/slots.ts";
+import { getTrace, traceEmit } from "../lib/shared.ts";
 import { type TrialExpectations, type TrialRun, trialExpectations, trialStalls } from "../lib/supervise.ts";
 import { KEEP_FED, TRANSIENT_ORIENT, TRANSIENT_RESUME, TRANSIENT_RETRY, backingOffUntil, backoffMs, readTransient, transientWindowMs, requestHarnessSummary, writeTransient, type Running, decideEnd, overdue, reloadDue, reloadPending, takeReload, takeResume } from "../lib/supervise.ts";
 import { activeItem, finishItem, formatQueue, itemText, items, nextOpen, queueVersion, startItem } from "../lib/workqueue.ts";
 import { type StuckCall, detectLoop, stuckCall } from "../lib/stuck.ts";
-import { doneLine, nextGoal, takeBacklog } from "../lib/neverpark.ts";
+import { doneLine, nextGoal, openText, takeBacklog } from "../lib/neverpark.ts";
 import { formatArtifact, landed, parseArtifact, places } from "../lib/lanewait.ts";
 
 const text = (t: string, details: unknown = {}) => ({ content: [{ type: "text" as const, text: t }], details });
-const PROGRESS_TOOLS = new Set(["edit", "write", "clone_block", "replace_range", "loom_try", "loom_submit", "loom_note", "loom_revert", "loom_finish"]);
+const PROGRESS_TOOLS = new Set(["edit", "write", "apply_patch", "clone_block", "replace_range", "loom_try", "loom_submit", "loom_note", "loom_revert", "loom_finish"]);
 
 interface Memo {
   lastScoutMs?: number;
@@ -63,7 +64,7 @@ interface Memo {
   rankTried?: string[];
   /** Never park (lib/neverpark.ts): hot spots and re-measures already pulled. */
   parkPulled?: string[];
-  /** The queue version at which the lane said its "Done when" was met: no pulls until the queue changes. */
+  /** The queue version at which the lane said its "Done when" was met: the checkpoint is raised once per version. */
   doneVersion?: number;
 }
 
@@ -106,6 +107,8 @@ export default function (piBase: ExtensionAPI) {
   let fedMark: string | undefined;
   /** The progress mark at the last never-park goal: a goal that changed nothing is not followed by another. */
   let pullMark: string | undefined;
+  /** Goals the harness gave in a row that changed nothing. */
+  let idlePulls = 0;
   /** Why the agent is idle: finished (wake it for new queue items), or waiting on the user or stuck (leave it). */
   let idleBecause: "finished" | "waiting" | undefined;
   /** Lead ids seen so far: a new card that takes the top of the ranking is announced once. */
@@ -187,6 +190,17 @@ export default function (piBase: ExtensionAPI) {
     emitEvent(cfg, "scout", `started the scouts: ${why}`);
   };
 
+  /** A harness companion's run on its route; undefined when routing refuses it (a spent budget), which the trace says. */
+  const prepared = async (c: Companion, input: AskInput) => {
+    try {
+      return await prepareRun(defaultRunner, cfg, c, input, {}, { trace: getTrace() });
+    } catch (e) {
+      if (!(e instanceof SlotRefused)) throw e;
+      traceEmit(c.name, { phase: "refused", why: e.message });
+      return undefined;
+    }
+  };
+
   const startOverseer = async (ev: LoomEvent) => {
     const o = cfg.supervise.overseer;
     const c = resolveCompanions(cfg)[o.companion];
@@ -194,11 +208,12 @@ export default function (piBase: ExtensionAPI) {
     if (Date.now() - (memo().lastOverseerMs ?? 0) < o.minIntervalMin * 60_000) return;
     setMemo({ lastOverseerMs: Date.now() });
     const recent = readEvents(cfg.stateDir).slice(-12).map(formatEvent);
-    const prep = await prepare(defaultRunner, cfg, ledger, c, { name: c.name, question: overseerQuestion(ev, recent) });
+    const prep = await prepared(c, { name: c.name, question: overseerQuestion(ev, recent) });
+    if (!prep) return;
     if (prep.cached !== undefined) return applyOverseer(prep.cached);
     saveBrief(prep);
     const req = path.join(cfg.stateDir, "companion", `${prep.id}.req.json`);
-    fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id }));
+    fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id, ...(prep.companion.run ? { companion: prep.companion } : {}) }));
     const name = `supervise-overseer-${prep.id.slice(0, 6)}`;
     store.start({ name, cmd: `node --disable-warning=ExperimentalWarning "${HARNESS_ROOT}/scripts/companion-run.mjs" "${req}"`, cwd: cfg.workspace });
     jobs.set(name, { kind: "overseer", file: prep.file });
@@ -224,11 +239,12 @@ export default function (piBase: ExtensionAPI) {
     setMemo({ lastRankMs: now, rankChampion: champion, ...(plan.full ? { lastFullRankMs: now } : {}), rankTried: tried.slice(-2000) });
     traceEmit("ranker", { phase: "plan", full: plan.full, why: plan.why, candidates: cands.length });
     const question = rankerQuestion(cfg, ledger, opportunityMap(cfg, ledger), cands, calibration(ledger, cfg.stateDir));
-    const prep = await prepare(defaultRunner, cfg, ledger, c, { name: c.name, question });
+    const prep = await prepared(c, { name: c.name, question });
+    if (!prep) return;
     if (prep.cached !== undefined) return applyRanking(prep.cached, cands.map((x) => x.id));
     saveBrief(prep);
     const req = path.join(cfg.stateDir, "companion", `${prep.id}.req.json`);
-    fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id }));
+    fs.writeFileSync(req, JSON.stringify({ workspace: cfg.workspace, name: c.name, id: prep.id, ...(prep.companion.run ? { companion: prep.companion } : {}) }));
     const name = `supervise-ranker-${prep.id.slice(0, 6)}`;
     store.start({ name, cmd: `node --disable-warning=ExperimentalWarning "${HARNESS_ROOT}/scripts/companion-run.mjs" "${req}"`, cwd: cfg.workspace });
     jobs.set(name, { kind: "ranker", file: prep.file, ids: cands.map((x) => x.id) });
@@ -237,7 +253,7 @@ export default function (piBase: ExtensionAPI) {
 
   const applyRanking = (answer: string, ids: string[]) => {
     const r = storeForecasts(cfg.stateDir, answer, new Set(ids));
-    const top = rankCandidates(cfg.stateDir, ledger, cfg, readState(cfg.stateDir).champion?.label).filter((c) => !c.masked).slice(0, 3);
+    const top = rankCandidates(cfg.stateDir, ledger, cfg, readState(cfg.stateDir).champion?.label).slice(0, 3);
     emitEvent(cfg, "ranked", `forecast ${r.stored.length} of ${ids.length} candidates${r.refused.length ? ` (${r.refused.length} refused)` : ""}; top: ${top.map((c) => `${c.id} ${c.score.toFixed(3)}`).join(", ")}`, { stored: r.stored.length, refused: r.refused });
   };
 
@@ -414,7 +430,7 @@ export default function (piBase: ExtensionAPI) {
       knownLeads = new Set(states.keys());
     }
     if (fresh.length && cfg.leads.announce) {
-      const ranked = rankCandidates(cfg.stateDir, ledger, cfg, readState(cfg.stateDir).champion?.label).filter((c) => !c.masked && !c.locked);
+      const ranked = rankCandidates(cfg.stateDir, ledger, cfg, readState(cfg.stateDir).champion?.label).filter((c) => !c.locked);
       for (const id of fresh) {
         const s = states.get(id)!;
         const top = ranked[0]?.id === id;
@@ -757,8 +773,9 @@ export default function (piBase: ExtensionAPI) {
 
   /**
    * Never park (lib/neverpark.ts): an end that would leave the lane idle with nothing queued, running or awaited takes
-   * the next goal (backlog, hot spot, re-measure) instead; only with none is idle raised. A lane whose "Done when"
-   * (supervise.doneWhen) is met says DONE: and raises queue-empty with its summary instead of looping.
+   * the next goal (backlog, open levers, the parked stack, what the ceilings assume, re-measure) instead; only with
+   * none is idle raised, with what is still open. A lane whose "Done when" (supervise.doneWhen) is met says DONE:,
+   * which is recorded as a checkpoint, once per queue version, and goes on.
    */
   const neverPark = (d: ReturnType<typeof decideEnd>, queue: ReturnType<typeof items>, lastText: string, m: string): ReturnType<typeof decideEnd> => {
     const parked = (d.kind === "event" && (d.type === "idle" || d.type === "queue-empty")) || (d.kind === "none" && d.why === "queue-empty already raised");
@@ -766,15 +783,17 @@ export default function (piBase: ExtensionAPI) {
     const version = queueVersion(cfg.stateDir);
     const done = cfg.supervise.doneWhen ? doneLine(lastText) : undefined;
     if (done !== undefined) {
-      if (memo().doneVersion === version) return { kind: "none", why: "done when met (already raised)" };
-      setMemo({ doneVersion: version, emptyVersion: version });
-      return { kind: "event", type: "queue-empty", text: `done when met (${cfg.supervise.doneWhen}): ${done}` };
+      if (memo().doneVersion !== version) emitEvent(cfg, "checkpoint", `checkpoint reached (${cfg.supervise.doneWhen}): ${done}`);
+      setMemo({ doneVersion: version });
     }
-    if (!cfg.supervise.neverPark.enabled || memo().doneVersion === version) return d;
-    if (pullMark === m) return d.kind === "event" ? { ...d, text: `the harness's last goal changed nothing; ${d.text}` } : d;
+    if (!cfg.supervise.neverPark.enabled) return d;
+    const idle = (why: string) => (d.kind === "event" ? { ...d, text: `${why}${openText(cfg, ledger)}. Last words: ${d.text}` } : d);
+    // Each goal is pulled once per champion, so this ends; a few in a row that change nothing end it sooner.
+    idlePulls = pullMark === m ? idlePulls + 1 : 0;
+    if (idlePulls >= cfg.supervise.maxIdleContinues) return idle(`the harness's last ${idlePulls} goals changed nothing; `);
     const pulled = memo().parkPulled ?? [];
     const g = nextGoal(cfg, ledger, { names: laneNames(cfg), pulled });
-    if (!g) return d;
+    if (!g) return idle("");
     if (g.source !== "backlog") setMemo({ parkPulled: [...pulled, g.key].slice(-200) });
     traceEmit("supervise", { phase: "never-park", source: g.source, key: g.key });
     return { kind: "continue", message: g.message, item: NEVER_PARK };
@@ -815,7 +834,7 @@ export default function (piBase: ExtensionAPI) {
     name: "loom_queue",
     label: "Loom queue",
     description:
-      "The user's work queue, in order. list: show it. start: begin the next open item (or the one named by id); one item at a time. done: finish the item in progress with a one-line result (commit, numbers). stop: give it up with the reason. Only the user adds, reorders or reopens items; park your own ideas instead. Messages the user queued for after the current item arrive with done or stop.",
+      "The user's work queue, in order. list: show it. start: begin the next open item (or the one named by id); one item at a time. done: finish the item in progress with a one-line result (commit, numbers); a met target alone is a checkpoint, so go on while its bound leaves room. stop: give it up with the measured reason and what is still open. Only the user adds, reorders or reopens items; park your own ideas instead. Messages the user queued for after the current item arrive with done or stop.",
     parameters: Type.Object({
       action: StringEnum(["list", "start", "done", "stop"] as const),
       id: Type.Optional(Type.String({ description: "Item id, e.g. q3 (start: default the next open item; done/stop: default the item in progress)" })),

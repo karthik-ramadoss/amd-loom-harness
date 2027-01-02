@@ -22,6 +22,7 @@ export type EventType =
   | "question" // the agent's run ended asking something, or it called loom_ask_user
   | "idle" // the run ended with nothing queued and nothing in flight
   | "queue-empty"
+  | "checkpoint" // a lane reached its "Done when" (supervise.doneWhen): recorded, and the work goes on
   | "stalled" // no progress over repeated runs, a trial far past its usual time, a loop, or a block past supervise.blockStaleMin
   | "blocked" // a lane called loom_block (once per block, not per call): informational, the digest flags it once it is old
   | "long-tool" // one tool call running far past the usual

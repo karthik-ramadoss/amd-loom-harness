@@ -41,7 +41,7 @@ const CLOSURE = [
   "kernelscope.ts", "laneisolation.ts", "ledger.ts", "lint.ts", "lite-api.ts", "lockroot.ts", "measure.ts",
   "memcap.ts", "microdiag.ts", "pause.ts", "platform.ts", "polling.ts", "precheck.ts", "proctag.ts", "profile.ts",
   "promotion.ts", "protect.ts", "queue.ts", "rdna/config.ts", "rdna/events.ts", "recipe.ts", "rocprofgui.ts",
-  "runnerfair.ts", "siblings.ts", "stages.ts", "state.ts", "stats.ts", "warm.ts", "workqueue.ts",
+  "runnerfair.ts", "siblings.ts", "stackread.ts", "stages.ts", "state.ts", "stats.ts", "warm.ts", "workqueue.ts",
 ];
 
 test("lite-api exports expected core symbols and scripts", () => {

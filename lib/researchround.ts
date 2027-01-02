@@ -17,17 +17,19 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { sdkVersion } from "./conditions.ts";
 import type { LoomConfig } from "./config.ts";
 import { emitEvent } from "./events.ts";
 import { type Runner, tailText } from "./exec.ts";
 import { Ledger } from "./ledger.ts";
 import { holdsWork } from "./pause.ts";
+import { type SlotIo, SlotRefused, runSlot } from "./routing/slots.ts";
 import { readState } from "./state.ts";
 import { post } from "./inbox.ts";
 import { cachedReport } from "./loomreport.ts";
 import { analyzeProfile, kernelVerdict, loadFamilies, mergeProfiles, parseHalStats, parseProfileMeta, parseTimeline, readRoofline, type Families, type Profile } from "./profile.ts";
 import { items as queueItems } from "./workqueue.ts";
-import { type Technique, nextId, oneLine, ranked, readTechniques, writeBlock, writeTechniques } from "./techniques.ts";
+import { type Conditions, type Technique, closedLine, nextId, oneLine, ranked, readTechniques, writeBlock, writeTechniques } from "./techniques.ts";
 import { readWorkspaceMemory } from "./workspacemem.ts";
 
 export const KINDS = ["fact", "closed-door", "mechanism"] as const;
@@ -98,18 +100,21 @@ write code, kernels or plans, and you change no files. You read what is already 
 the state on stdin), search and read outside sources where they help, and return at most MAX entries that add something
 new and checkable. An entry is one of:
 - fact: something true of this hardware, toolchain or model that bounds what can work;
-- closed-door: a direction that cannot pay here, with the measurement or source that closes it;
+- closed-door: a direction that cannot pay here now, with the measurement or source that closes it and what it rests on;
 - mechanism: how an outside technique gets its gain, described as a mechanism, not as a recipe.
 Each entry needs a source (a URL, or a workspace file and line), why it applies to this hardware and model, a bound from
 our own profile (what share of the step it could touch, at most), and the cheapest test that would falsify it, with its
 rung: 0 reading or arithmetic, 1 a microbenchmark, 2 a trial, 3 a multi-trial study. A technique also gets its estimates:
 the most it could gain end to end (gain, with its metric), the chance it does (p) and the GPU-hours of that cheapest test
-(cost); the open techniques are ranked by gain x p / cost. Prefer entries that close doors or give bounds. Never repeat
-what the library already says and never re-propose a closed door. Nothing worth adding is a fine answer.
+(cost); the open techniques are ranked by gain x p / cost. Prefer entries that give a bound or open a direction nobody
+has measured. Never repeat what the library already says. A closed door is shut only for the champion, the SDK and the
+mechanism it was closed on: propose it again only with what has changed or another mechanism, and say which. If you find
+nothing to add, say what you searched and name the assumption behind the current limits that is the weakest.
 
 Re-rank the open techniques listed on stdin as well: re-estimate any whose numbers the recent outcomes or your sources
-change, as <rate id="T3" gain="6%" p="0.2" cost="0.5"/>, and close any that cannot pay, as
-<close id="T3">the measurement or source that closes it</close>.
+change, as <rate id="T3" gain="6%" p="0.2" cost="0.5"/>. Close one only on evidence, as
+<close id="T3">the trial, measurement or source that closes it</close>; without evidence lower its p instead. Reopen a
+closed one whose reason no longer holds, as <reopen id="T3">what changed</reopen>.
 
 Answer with the entries in exactly this form, nothing between them but blank lines:
 <entry kind="fact|closed-door|mechanism" title="one line">
@@ -306,7 +311,7 @@ export function profileFocus(cfg: LoomConfig): { text: string; questions: string
   const text = [
     `## Where the time goes (champion ${champ.label}'s latest profile per scenario: per-family share of the step, roofline fraction, timeline verdict per hot kernel)\n${L.join("\n")}`,
     `## Where help is needed (share x (1 - roofline fraction)${prefillLane ? `; the queue is on the prefill lane (${active!.id}), prefill weighted x ${PREFILL_LANE_WEIGHT}` : ""})\n${ranked.join("\n")}`,
-    `## Closed doors in ${cfg.researchRounds.knowledge} for these families (never re-propose)\n${top.map((t) => `${t.family}:${(doors.get(t.family) ?? []).map((d) => `\n- ${d}`).join("") || " none recorded"}`).join("\n")}`,
+    `## Closed doors in ${cfg.researchRounds.knowledge} for these families (propose one again only with what has changed since, or another mechanism)\n${top.map((t) => `${t.family}:${(doors.get(t.family) ?? []).map((d) => `\n- ${d}`).join("") || " none recorded"}`).join("\n")}`,
   ].join("\n\n");
   return { text, questions, rows };
 }
@@ -351,10 +356,14 @@ export function closedDoors(cfg: LoomConfig, names: string[], families: Families
   return out;
 }
 
+/** What a door closed now would rest on. */
+const conditionsNow = (cfg: LoomConfig): Conditions => ({ champion: readState(cfg.stateDir).champion?.label, sdk: sdkVersion(cfg.venv) });
+
 /** The variable part: where the time goes and where help is needed (profileFocus), recent outcomes, and the questions. */
 export function roundBrief(cfg: LoomConfig, questions: string[], now: Date, scheduled: boolean): string {
   const ledger = new Ledger(cfg.ledgerPath);
   const champ = readState(cfg.stateDir).champion;
+  const on = conditionsNow(cfg);
   const rows = ledger.query({ kind: "variant", limit: 15 }) as any[];
   const top = rows.filter((r) => r.label === champ?.label && r.profileTop?.length).at(-1)?.profileTop ?? rows.filter((r) => r.profileTop?.length).at(-1)?.profileTop;
   const outcomes = rows.map((r) => `${r.label} ${r.lever ?? ""}: ${String(r.verdict ?? "").slice(0, 160)}`.trim());
@@ -368,7 +377,7 @@ export function roundBrief(cfg: LoomConfig, questions: string[], now: Date, sche
     `## Recent outcomes (newest last)\n${outcomes.join("\n") || "none"}`,
     `## Questions${!questions.length && qs.length ? " (none asked: where the profiles say help is needed)" : ""}\n${qs.length ? qs.map((q) => `- ${q}`).join("\n") : "none asked: pick what the library and the profile leave most open"}`,
     `## Open techniques, ranked (re-rate or close them)\n${ranked(readTechniques(cfg.stateDir)).map(oneLine).join("\n") || "none yet"}`,
-    `## Closed doors (never re-propose)\n${readTechniques(cfg.stateDir).filter((t) => t.status === "closed").map((t) => `${t.id} ${t.title}: ${t.closedReason ?? ""}`).join("\n") || "none"}`,
+    `## Closed doors (propose or reopen one only with what has changed since, or another mechanism)\n${readTechniques(cfg.stateDir).filter((t) => t.status === "closed").map((t) => closedLine(t, on)).join("\n") || "none"}`,
   ].join("\n\n");
 }
 
@@ -431,8 +440,11 @@ export function appendEntries(file: string, entries: Array<Entry & { id?: string
   fs.writeFileSync(file, `${text.replace(/\n*$/, "\n")}\n## Research round ${now.toISOString().slice(0, 16).replace("T", " ")} UTC\n\n${blocks.join("\n\n")}\n`);
 }
 
-/** Re-ratings and closures of listed techniques in a round's answer. */
-export function parseRatings(answer: string): { rates: Array<{ id: string; gainPct?: number; p?: number; costGpuH?: number }>; closes: Array<{ id: string; reason: string }> } {
+/** A closing reason that names evidence: a trial, a number with a unit, a URL or a file. An opinion closes nothing. */
+const EVIDENCE = /\b[tb]\d+\b|\d\s*(%|x\b|[mun]?s\b|[kmgt]i?b\b|tok|gpu-?h)|https?:\/\/|\b[\w/-]+\.(md|jsonl?|txt|csv|ts|mjs|py|sh|loom)\b/i;
+
+/** Re-ratings, closures and reopenings of listed techniques in a round's answer; unproven: closures that name no evidence. */
+export function parseRatings(answer: string): { rates: Array<{ id: string; gainPct?: number; p?: number; costGpuH?: number }>; closes: Array<{ id: string; reason: string }>; unproven: string[]; reopens: Array<{ id: string; reason: string }> } {
   const num = (v: string | undefined) => (v === undefined ? undefined : Number(/(\d+(?:\.\d+)?)/.exec(v)?.[1] ?? NaN));
   const rates = [...answer.matchAll(/<rate\s+([^>]*?)\/?>/g)].flatMap((m) => {
     const attr = (k: string) => new RegExp(`${k}="([^"]*)"`).exec(m[1])?.[1];
@@ -443,8 +455,9 @@ export function parseRatings(answer: string): { rates: Array<{ id: string; gainP
     const c = num(attr("cost"));
     return [{ id, ...(g !== undefined && Number.isFinite(g) ? { gainPct: g } : {}), ...(pv !== undefined && pv > 0 && pv <= 1 ? { p: pv } : {}), ...(c !== undefined && c > 0 ? { costGpuH: c } : {}) }];
   });
-  const closes = [...answer.matchAll(/<close\s+id="(T\d+)"\s*>([\s\S]*?)<\/close>/g)].map((m) => ({ id: m[1], reason: m[2].replace(/\s+/g, " ").trim().slice(0, 300) })).filter((c) => c.reason);
-  return { rates, closes };
+  const tagged = (tag: string) => [...answer.matchAll(new RegExp(`<${tag}\\s+id="(T\\d+)"\\s*>([\\s\\S]*?)</${tag}>`, "g"))].map((m) => ({ id: m[1], reason: m[2].replace(/\s+/g, " ").trim().slice(0, 300) })).filter((c) => c.reason);
+  const closes = tagged("close");
+  return { rates, closes: closes.filter((c) => EVIDENCE.test(c.reason)), unproven: closes.filter((c) => !EVIDENCE.test(c.reason)).map((c) => c.id), reopens: tagged("reopen") };
 }
 
 /**
@@ -469,7 +482,7 @@ export interface RoundResult {
 }
 
 /** One round, if one is due (the schedule, or questions waiting) and the day's cap allows it. */
-export async function roundOnce(d: { cfg: LoomConfig; run: Runner; now?: () => Date; force?: boolean }): Promise<RoundResult> {
+export async function roundOnce(d: { cfg: LoomConfig; run: Runner; now?: () => Date; force?: boolean; routing?: SlotIo }): Promise<RoundResult> {
   const { cfg } = d;
   const r = cfg.researchRounds;
   const now = (d.now ?? (() => new Date()))();
@@ -483,9 +496,15 @@ export async function roundOnce(d: { cfg: LoomConfig; run: Runner; now?: () => D
   if (!d.force && !questions.length && !scheduled && !plateau) return { ran: false, why: "nothing due" };
   const today = (st.rounds ?? []).filter((t) => now.getTime() - Date.parse(t) < 86_400_000);
   if (today.length >= r.maxPerDay) return { ran: false, why: `${today.length} rounds in the last 24 h (researchRounds.maxPerDay)` };
-  const spec = roundCommand(cfg, writePrefix(cfg));
   const qs = [...questions.map((q) => `${q.question} (${q.who})`), ...(plateau ? [`The run is on a plateau: ${plateau}. What bounds or closed doors explain it, and which directions are still open?`] : [])];
-  const res = await d.run(spec.cmd, spec.args, { input: roundBrief(cfg, qs, now, scheduled && !qs.length), cwd: cfg.workspace, env: spec.env, timeoutMs: r.timeoutS * 1000 });
+  const prefix = writePrefix(cfg);
+  let res: Awaited<ReturnType<Runner>>;
+  try {
+    res = await runSlot(cfg, d.run, { slot: "research-rounds", task: qs[0] ?? "a scheduled research round" }, (m) => roundCommand(m ? { ...cfg, researchRounds: { ...r, model: m.model, effort: m.effort } } : cfg, prefix), { input: roundBrief(cfg, qs, now, scheduled && !qs.length), cwd: cfg.workspace, timeoutMs: r.timeoutS * 1000 }, d.routing);
+  } catch (e) {
+    if (e instanceof SlotRefused) return { ran: false, why: e.message };
+    throw e;
+  }
   const ok = res.code === 0 && !res.timedOut && res.stdout.trim().length > 0;
   const parsed = ok ? parseEntries(res.stdout, r.maxEntries) : { entries: [], refused: [] };
   if (ok) funnel(cfg, res.stdout, parsed.entries, now);
@@ -504,34 +523,39 @@ export async function roundOnce(d: { cfg: LoomConfig; run: Runner; now?: () => D
 export function funnel(cfg: LoomConfig, answer: string, entries: Entry[], now: Date): Technique[] {
   const r = cfg.researchRounds;
   const list = readTechniques(cfg.stateDir);
+  const on = conditionsNow(cfg);
   const added: Technique[] = [];
   for (const e of entries) {
     const t: Technique = {
       id: nextId(list), kind: e.kind, title: e.title, mechanism: e.body, source: e.source, applies: e.applies, bound: e.bound, test: e.test, rung: e.rung,
       ...(e.metric ? { metric: e.metric } : {}), ...(e.leverPct !== undefined ? { gainPct: e.leverPct } : {}), ...(e.p !== undefined ? { p: e.p } : {}), ...(e.costGpuH !== undefined ? { costGpuH: e.costGpuH } : {}),
       status: e.kind === "fact" ? "fact" : e.kind === "closed-door" ? "closed" : "open",
-      ...(e.kind === "closed-door" ? { closedReason: `closed door: ${e.bound} (${e.source})` } : {}),
+      ...(e.kind === "closed-door" ? { closedReason: `closed door: ${e.bound} (${e.source})`, closedOn: on } : {}),
       trials: [], added: now.toISOString(), updated: now.toISOString(),
     };
     list.push(t);
     added.push(t);
   }
-  const { rates, closes } = parseRatings(answer);
+  const { rates, closes, unproven, reopens } = parseRatings(answer);
   for (const x of rates) {
     const t = list.find((y) => y.id === x.id && y.status === "open");
     if (t) Object.assign(t, x, { id: t.id, updated: now.toISOString() });
   }
   for (const x of closes) {
     const t = list.find((y) => y.id === x.id && y.status === "open");
-    if (t) Object.assign(t, { status: "closed", closedReason: `closed by a research round: ${x.reason}`, updated: now.toISOString() });
+    if (t) Object.assign(t, { status: "closed", closedReason: `closed by a research round: ${x.reason}`, closedOn: on, updated: now.toISOString() });
+  }
+  for (const x of reopens) {
+    const t = list.find((y) => y.id === x.id && y.status === "closed");
+    if (t) Object.assign(t, { status: "open", reopened: x.reason, updated: now.toISOString() });
   }
   writeTechniques(cfg.stateDir, list);
   const lib = path.resolve(cfg.workspace, r.knowledge);
   appendEntries(lib, entries.map((e, i) => ({ ...e, id: added[i].id })), now);
-  writeBlock(lib, list, now);
+  writeBlock(lib, list, now, on);
   const top = ranked(list).slice(0, 3);
-  const news = `${added.length ? `${added.length} new: ${added.map((t) => `${t.id} ${t.title}`).join("; ")}` : "no new entries"}${rates.length ? `; re-rated ${rates.map((x) => x.id).join(", ")}` : ""}${closes.length ? `; closed ${closes.map((x) => x.id).join(", ")}` : ""}`;
-  if (added.length || rates.length || closes.length) {
+  const news = `${added.length ? `${added.length} new: ${added.map((t) => `${t.id} ${t.title}`).join("; ")}` : "no new entries"}${rates.length ? `; re-rated ${rates.map((x) => x.id).join(", ")}` : ""}${closes.length ? `; closed ${closes.map((x) => x.id).join(", ")}` : ""}${reopens.length ? `; reopened ${reopens.map((x) => x.id).join(", ")}` : ""}${unproven.length ? `; left open ${unproven.join(", ")} (the reason to close named no evidence)` : ""}`;
+  if (added.length || rates.length || closes.length || reopens.length || unproven.length) {
     emitEvent(cfg, "research", `research round: ${news}. Top: ${top.map((t) => t.id).join(", ") || "none"}`.slice(0, 1000));
     if (r.tell) post(cfg.stateDir, `Research round (${r.knowledge} updated): ${news}.${top.length ? ` Best next bets by expected gain per GPU-hour:\n${top.map((t, i) => `${i + 1}. ${oneLine(t)}`).join("\n")}\nCite one with loom_try idea: <id>; its outcome updates the library.` : ""}`, { from: "research round" });
   }

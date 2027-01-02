@@ -10,10 +10,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentCli } from "./host/agentscfg.ts";
+import { type AgentCli, codexLead } from "./host/agentscfg.ts";
 
-/** "loom-pi": a harness lane, on any CLI (AgentEntry.cli). "claude" and "agy": that CLI without the harness. */
-export type AgentKind = "loom-pi" | "claude" | "agy";
+/** "loom-pi": a harness lane, on any CLI (AgentEntry.cli). "claude", "agy" and "codex": that CLI without the harness. */
+export type AgentKind = "loom-pi" | "claude" | "agy" | "codex";
 
 export interface AgentEntry {
   name: string;
@@ -26,6 +26,8 @@ export interface AgentEntry {
   /** The agent's arguments (pi: --model/--thinking; claude: its flags), without session flags. */
   args: string[];
   env: Record<string, string>;
+  /** A plain agent's command when it is not the CLI's own name (a route's wrapper). */
+  bin?: string;
   /** The agent's last session id when known (Claude: the --session-id it was started with, or herdr's report). */
   sessionId?: string;
   /** The pane it was last seen in. */
@@ -144,19 +146,24 @@ export function relaunchPlan(e: AgentEntry, v: HerdrView): RelaunchPlan {
 
 const SESSION_FLAGS = new Set(["--session-id", "--resume", "-r", "--session", "--fork", "--conversation"]);
 
-/** The arguments for starting a recorded agent again: its own, less any session flags, plus a resume when asked. */
+/**
+ * The arguments for starting a recorded agent again: its own, less any session flags, plus a resume when asked. Codex's
+ * -c is --config, and it resumes with a subcommand (`resume ID`) in front of its options.
+ */
 export function relaunchArgs(e: AgentEntry, resume: boolean): string[] {
+  const codex = e.kind === "codex" || e.cli === "codex";
   const args: string[] = [];
-  for (let i = 0; i < e.args.length; i++) {
+  for (let i = codex ? codexLead(e.args) : 0; i < e.args.length; i++) {
     const a = e.args[i];
     if (SESSION_FLAGS.has(a)) i++;
-    else if (a === "--continue" || a === "-c" || [...SESSION_FLAGS].some((f) => f.startsWith("--") && a.startsWith(`${f}=`))) continue;
+    else if (a === "--continue" || (a === "-c" && !codex) || [...SESSION_FLAGS].some((f) => f.startsWith("--") && a.startsWith(`${f}=`))) continue;
     else args.push(a);
   }
   if (!resume) return args;
-  // Lanes each have their own folder: the latest session there is the one (a lane on Claude Code or agy resumes the one
-  // its host saw, lib/host/launch.ts). Claude overseers share ~/Projects/loom, so a plain agent resumes by id when it is
-  // known; both CLIs take --resume ID.
+  // Lanes each have their own folder: the latest session there is the one (a lane on Claude Code, agy or Codex resumes
+  // the one its host saw, lib/host/launch.ts). Claude overseers share ~/Projects/loom, so a plain agent resumes by id when
+  // it is known; Claude Code and agy take --resume ID, Codex `resume ID`.
+  if (e.kind === "codex") return ["resume", e.sessionId ?? "--last", ...args];
   if (e.kind !== "loom-pi" && e.sessionId) return ["--resume", e.sessionId, ...args];
   return [...args, "--continue"];
 }

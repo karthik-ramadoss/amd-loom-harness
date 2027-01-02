@@ -22,7 +22,7 @@ import { buildSummary } from "./compaction.ts";
 import type { LoomConfig } from "./config.ts";
 import { resolveInside } from "./edit-tools.ts";
 import { type Runner, tailText } from "./exec.ts";
-import type { Ledger } from "./ledger.ts";
+import { Ledger } from "./ledger.ts";
 import { readState, budgetLeftMin } from "./state.ts";
 import { findSymbol, indexPython, sliceWithNumbers } from "./symbols.ts";
 import { redact } from "./trace.ts";
@@ -32,11 +32,15 @@ import { PLANNER_ROLE } from "./research.ts";
 import { standingRules } from "./inbox.ts";
 import { formatQueue, items } from "./workqueue.ts";
 import { readWorkspaceMemory } from "./workspacemem.ts";
+import { Git } from "./git.ts";
+import { type OneShotCli, type OneShotHost, needsHost, oneShotCommand, startOneShotHost } from "./host/oneshot.ts";
+import { type SlotAsk, type SlotIo, type SlotModel, type SlotRun, claudeResult, closeSlot, dropSlot, openSlot, slotModel, usedBy } from "./routing/slots.ts";
 
 /** Job name prefix of a loom_implement run (one per lane at once). */
 export const IMPLEMENT_JOB = "companion-implementer-";
 
-export type Kind = "claude" | "pi" | "command";
+/** pi and claude (`claude -p`) as always; agy and codex through lib/host/oneshot.ts; command: an argv of your own. */
+export type Kind = "claude" | "pi" | "agy" | "codex" | "command";
 
 export interface Companion {
   name: string;
@@ -44,6 +48,9 @@ export interface Companion {
   model: string;
   /** claude: low..max. pi: --thinking level. Set by the user; the agent cannot change it. */
   effort?: string;
+  /** agy, codex, claude: the command that runs the CLI (a wrapper), and arguments of the route (a Codex profile). */
+  bin?: string;
+  args?: string[];
   role?: string;
   /** Read-only tools the companion may use in the workspace. claude: Read,Grep,Glob. pi: read,grep,find,ls. */
   tools?: string[];
@@ -58,6 +65,8 @@ export interface Companion {
   command?: string[];
   /** Run by the harness only (the overseer), not offered to the agent. */
   internal?: boolean;
+  /** false: its brief leaves out the workspace's memory notes (a discovery seat is told facts only). */
+  memory?: boolean;
   /** Reuse a saved answer to the same brief (default true). The implementer's work is never a cached answer. */
   cache: boolean;
   /** kind pi: extension files loaded with -e although discovery is off (-ne), e.g. the guard for a companion that edits. */
@@ -67,12 +76,15 @@ export interface Companion {
    * on record (the answer gets a cost line; <id>.usage.json). The implementer's spend is half of what it replaces.
    */
   keepSession: boolean;
+  /** Under a preset: the decision this run belongs to (lib/routing/slots.ts). `execute` settles it. */
+  run?: SlotRun;
 }
 
 const SLOW = new Set(["xhigh", "max"]);
 
 const PI_READ_TOOLS = ["read", "grep", "find", "ls"];
-const HARNESS_EXT = (f: string) => path.resolve(import.meta.dirname, "..", "extensions", f);
+const ROOT = path.resolve(import.meta.dirname, "..");
+const HARNESS_EXT = (f: string) => path.join(ROOT, "extensions", f);
 
 /**
  * The implementer (loom_implement): a cheaper model that carries out a change the main agent decided, in a fresh
@@ -162,7 +174,8 @@ export function builtinCompanions(model = ""): Record<string, Partial<Companion>
   };
 }
 
-const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max", "minimal", "off"]);
+const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max", "minimal", "off", "none"]);
+const KINDS: Kind[] = ["claude", "pi", "agy", "codex", "command"];
 
 /** Merge built-ins, config and runtime overrides into validated companions. Later layers win per field. */
 export function resolveCompanions(cfg: Pick<LoomConfig, "companions"> & { piModel?: string }, overrides: Record<string, Record<string, unknown>> = {}): Record<string, Companion> {
@@ -173,7 +186,7 @@ export function resolveCompanions(cfg: Pick<LoomConfig, "companions"> & { piMode
     if (!/^[\w-]{1,32}$/.test(name)) throw new Error(`companion name must match [\\w-]{1,32}: ${name}`);
     const raw: Record<string, any> = { ...builtins[name], ...(cfg.companions[name] ?? {}), ...(overrides[name] ?? {}) };
     const kind = raw.kind as Kind;
-    if (!["claude", "pi", "command"].includes(kind)) throw new Error(`companion ${name}: kind must be claude, pi or command`);
+    if (!KINDS.includes(kind)) throw new Error(`companion ${name}: kind must be ${KINDS.join(", ")}`);
     // A built-in without a model (no piModel) fails when it is run (buildCommand), not when the set is resolved.
     if (!raw.model && kind !== "command" && !(name in builtins)) throw new Error(`companion ${name}: model is required`);
     if (raw.effort !== undefined && !EFFORTS.has(raw.effort)) throw new Error(`companion ${name}: effort must be one of ${[...EFFORTS].join(", ")}`);
@@ -184,6 +197,8 @@ export function resolveCompanions(cfg: Pick<LoomConfig, "companions"> & { piMode
       kind,
       model: String(raw.model ?? ""),
       effort: raw.effort,
+      ...(raw.bin ? { bin: String(raw.bin) } : {}),
+      ...(Array.isArray(raw.args) ? { args: raw.args.map(String) } : {}),
       role: raw.role,
       tools: raw.tools,
       timeoutS,
@@ -198,6 +213,41 @@ export function resolveCompanions(cfg: Pick<LoomConfig, "companions"> & { piMode
     };
   }
   return out;
+}
+
+/** Companions whose model a preset decides: the harness's own, unless the user set one's model by hand or gave it a command. */
+const routable = (c: Companion, overrides: Record<string, Record<string, unknown>>) => c.kind !== "command" && overrides[c.name]?.model === undefined;
+
+/** A companion on a route's model, CLI and arguments. */
+export const companionOn = (c: Companion, m: SlotModel): Companion => {
+  const slow = SLOW.has(m.level);
+  return { ...c, kind: m.backend, model: m.model, effort: m.effort || undefined, bin: m.bin, args: m.args, keepSession: m.backend === "pi", ...(slow ? { background: true, timeoutS: Math.max(c.timeoutS, 2400) } : {}) };
+};
+
+/** A companion as it would run now: on its route under a preset, else as it is configured. */
+export function routedCompanion(cfg: LoomConfig, c: Companion, overrides: Record<string, Record<string, unknown>> = {}, io?: SlotIo, role?: string): Companion {
+  const m = routable(c, overrides) ? slotModel(cfg, `companion:${c.name}`, io, role) : undefined;
+  return m ? companionOn(c, m) : c;
+}
+
+/**
+ * A companion's run, prepared: on its route when a preset is set, with its budget held (`companion.run`), unless a saved
+ * answer to the same brief serves. `on`: the workspace it works in, when that is a track of this one; the lane that asks
+ * decides and pays. Throws SlotRefused when the run may not start.
+ */
+export async function prepareRun(run: Runner, cfg: LoomConfig, c: Companion, input: AskInput, o: { overrides?: Record<string, Record<string, unknown>>; on?: LoomConfig; ask?: Omit<SlotAsk, "slot" | "task"> } = {}, io?: SlotIo): Promise<Prepared> {
+  const w = o.on ?? cfg;
+  const ledger = new Ledger(w.ledgerPath);
+  const first = await prepare(run, w, ledger, routedCompanion(cfg, c, o.overrides, io, o.ask?.role), input);
+  // An escalation is asked anew: an answer of the model below it is what it escalates from.
+  if ((first.cached !== undefined && !o.ask?.escalate && !o.ask?.leverage) || !routable(c, o.overrides ?? {})) return first;
+  const r = openSlot(cfg, { slot: `companion:${c.name}`, task: input.question, ...o.ask }, io);
+  if (!r) return first;
+  const on = { ...companionOn(c, r), run: r };
+  // The decision may differ from the usual route (an escalation, another model on trial): then so does the identity.
+  const p = on.model === first.companion.model && on.kind === first.companion.kind ? { ...first, companion: on } : await prepare(run, w, ledger, on, input);
+  if (p.cached !== undefined) dropSlot(cfg, r, "a saved answer serves", io);
+  return p;
 }
 
 const CLAUDE_TO_PI_TOOL: Record<string, string> = { Read: "read", Grep: "grep", Glob: "find" };
@@ -217,13 +267,14 @@ export interface BuildCommandOpts {
 /** The exact command for a companion. The brief is passed on stdin, never on the command line. */
 export function buildCommand(c: Companion, cwd: string, opts: BuildCommandOpts = {}): { cmd: string; args: string[]; env?: Record<string, string> } {
   if (!c.model && c.kind !== "command") throw new Error(`companion ${c.name}: no model; set piModel (or companions.${c.name}.model) in loom-distro.json`);
+  if (c.kind === "agy" || c.kind === "codex") throw new Error(`companion ${c.name}: ${c.kind} runs through execute (lib/host/oneshot.ts), not a plain command`);
   if (c.kind === "claude") {
     const args = ["-p", "--model", c.model];
     if (c.effort) args.push("--effort", c.effort);
     const mapped = [...new Set((c.tools ?? []).map((t) => (t in PI_TO_CLAUDE_TOOL ? PI_TO_CLAUDE_TOOL[t] : t)).filter((t): t is string => !!t))];
-    args.push("--no-session-persistence", "--tools", mapped.join(","), "--output-format", "text");
+    args.push("--no-session-persistence", "--tools", mapped.join(","), "--output-format", c.run ? "json" : "text");
     if (c.role) args.push("--append-system-prompt", c.role);
-    return { cmd: "claude", args };
+    return { cmd: c.bin ?? "claude", args: [...args, ...(c.args ?? [])] };
   }
   if (c.kind === "pi") {
     const args = ["--print", ...(opts.sessionDir ? ["--session-dir", opts.sessionDir] : ["--no-session"]), "-ne", "-ns", "--no-mcp"];
@@ -240,7 +291,7 @@ export function buildCommand(c: Companion, cwd: string, opts: BuildCommandOpts =
     for (const e of c.extensions ?? []) args.push("-e", e);
     if (c.role) args.push("--append-system-prompt", c.role);
     args.push(opts.prompt ?? "Answer the question in the input above.");
-    return { cmd: "pi", args, env: { PI_SUBAGENT_DEPTH: "1" } };
+    return { cmd: c.bin ?? "pi", args, env: { PI_SUBAGENT_DEPTH: "1" } };
   }
   const [cmd, ...rest] = c.command!;
   return { cmd, args: rest.map((a) => a.replace(/\{model\}/g, c.model).replace(/\{effort\}/g, c.effort ?? "")) };
@@ -346,7 +397,7 @@ export async function prepare(run: Runner, cfg: LoomConfig, ledger: Ledger, c: C
   const { brief: body, fileKey } = await buildBrief(run, cfg.workspace, input, maxBriefChars);
   const packet = c.statePacket ? statePacket(cfg, ledger) : "";
   const ctx = c.context.length ? readContextFiles(cfg.workspace, c.context) : "";
-  const mem = readWorkspaceMemory(cfg.workspace);
+  const mem = c.memory === false ? "" : readWorkspaceMemory(cfg.workspace);
   const brief = redact([packet, ctx, mem, body].filter(Boolean).join("\n\n---\n\n"));
   const identity = JSON.stringify([c.kind, c.model, c.effort, c.role, c.tools, input.question.trim(), fileKey, packet, ctx, mem]);
   // An uncached companion's brief is never the same request twice: the workspace it acts on has changed.
@@ -360,15 +411,104 @@ export async function prepare(run: Runner, cfg: LoomConfig, ledger: Ledger, c: C
 /** A provider-side end of a run that is worth resuming. */
 const TRANSIENT = /content_filter|finish_reason:?\s*(?:other|recitation)|\bterminated\b|ECONNRESET|socket hang up|overloaded|\b(?:502|503|504)\b/i;
 
+/** A companion that runs through lib/host/oneshot.ts: agy and Codex always, Claude Code when a preset's route gives it work that edits or runs commands. */
+export const isOneShot = (c: Pick<Companion, "kind" | "tools" | "run">): boolean => c.kind === "agy" || c.kind === "codex" || (c.kind === "claude" && !!c.run && needsHost("claude", c.tools));
+
+export interface ExecuteDeps {
+  /** Start a one-shot's host (tests pass a fake; default: lib/host/oneshot.ts). */
+  startHost?: typeof startOneShotHost;
+  /** agy's settings.json, parsed (default: read from ~/.gemini/antigravity-cli). */
+  agySettings?: any;
+  /** The lane that asked, when the run works in a track of it: its budget and records. */
+  owner?: LoomConfig;
+  routing?: SlotIo;
+}
+
+function readAgySettings(): any {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(process.env.HOME ?? "", ".gemini", "antigravity-cli", "settings.json"), "utf-8"));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A one-shot on Claude Code, agy or Codex: its host when it needs one (the run's extensions, its tools only), the CLI's
+ * print mode, and the answer from stdout or Codex's last-message file.
+ */
+async function runOneShot(run: Runner, cfg: LoomConfig, p: Prepared, t0: number, deps: ExecuteDeps) {
+  const c = p.companion;
+  const cli = c.kind as OneShotCli;
+  const tools = c.tools ?? PI_READ_TOOLS;
+  const briefFile = p.file.replace(/\.md$/, ".brief.md");
+  if (!fs.existsSync(briefFile)) fs.writeFileSync(briefFile, p.brief);
+  const outFile = p.file.replace(/\.md$/, ".last.md");
+  fs.rmSync(outFile, { force: true });
+  let host: OneShotHost | undefined;
+  if (needsHost(cli, tools)) {
+    // extensions/wrapup.ts runs in the host: told to report at 75% of the time limit, before it is killed.
+    const env = { ...process.env, ...(c.extensions.some((e) => e.endsWith("wrapup.ts")) ? { LOOM_WRAPUP_AT: String(t0 + c.timeoutS * 750) } : {}) };
+    host = await (deps.startHost ?? startOneShotHost)({ root: ROOT, workspace: cfg.workspace, stateDir: cfg.stateDir, cli, id: p.id, extensions: c.extensions, allow: tools, env });
+  }
+  try {
+    const spec = oneShotCommand({ cli, bin: c.bin ?? cli, model: c.model, effort: c.effort, args: c.args, role: c.role, tools, cwd: cfg.workspace, briefFile, outFile, root: ROOT, socket: host?.socket, json: !!c.run, agySettings: cli === "agy" ? (deps.agySettings ?? readAgySettings()) : undefined });
+    for (const [f, text] of Object.entries(spec.files)) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, text);
+    }
+    // agy's plugin written here is never part of a snapshot or a commit (as an agy lane's, scripts/launch.mjs).
+    if (Object.keys(spec.files).length) {
+      const git = new Git(run, cfg.workspace);
+      if (await git.isRepo().catch(() => false)) await git.excludeLocally(path.join(".agents", "plugins", "loomhost"));
+    }
+    const r = await run(spec.cmd, spec.args, { input: spec.stdin ? p.brief : "", timeoutMs: c.timeoutS * 1000, cwd: cfg.workspace, env: { ...spec.env, ...noMemory(c) } });
+    return spec.outFile && fs.existsSync(spec.outFile) ? { ...r, stdout: fs.readFileSync(spec.outFile, "utf-8") } : r;
+  } finally {
+    await host?.stop();
+  }
+}
+
 /** Run the companion and write the answer to disk before returning it, so it is never lost. */
-export async function execute(run: Runner, cfg: LoomConfig, p: Prepared, now: () => number = Date.now): Promise<CompanionResult> {
+export async function execute(run: Runner, cfg: LoomConfig, p: Prepared, now: () => number = Date.now, deps: ExecuteDeps = {}): Promise<CompanionResult> {
   if (p.cached !== undefined) return { answer: p.cached, cached: true, id: p.id, file: p.file, seconds: 0 };
   const c = p.companion;
+  if (!c.run) return ask(run, cfg, p, now, deps);
+  const startedMs = now();
+  const claude: Parameters<typeof usedBy>[2]["claude"][] = [];
+  // Claude Code's answer comes with its use: unwrapped here, so that everything after sees the text.
+  const unwrap: Runner = async (cmd, args, opts) => {
+    const r = await run(cmd, args, opts);
+    const j = c.kind === "claude" && cmd === c.bin ? claudeResult(r.stdout) : undefined;
+    if (j) claude.push(j);
+    return j ? { ...r, stdout: j.text } : r;
+  };
+  const end = async (result: "unknown" | "failed", text?: string) =>
+    closeSlot(deps.owner ?? cfg, c.run!, { ...(await usedBy(cfg, c.run!, { startedMs, sessionDir: sessionDirOf(p), claude: claude.at(-1) }, deps.routing)), wallMinutes: (now() - startedMs) / 60_000, result, ...(text ? { text } : {}) }, deps.routing);
+  try {
+    const r = await ask(unwrap, cfg, p, now, deps);
+    await end("unknown");
+    return r;
+  } catch (e) {
+    await end("failed", (e as Error).message);
+    throw e;
+  }
+}
+
+/** Beside its answer. */
+const sessionDirOf = (p: Prepared) => path.join(path.dirname(p.file), "sessions", p.id);
+
+/** Claude Code reads the folder's memory by itself. */
+const noMemory = (c: Companion): Record<string, string> => (c.memory === false && c.kind === "claude" ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {});
+
+/** The run itself, and its answer. */
+async function ask(run: Runner, cfg: LoomConfig, p: Prepared, now: () => number, deps: ExecuteDeps): Promise<CompanionResult> {
+  const c = p.companion;
   const t0 = now();
-  const sessionDir = c.kind === "pi" && c.keepSession ? path.join(cfg.stateDir, "companion", "sessions", p.id) : undefined;
+  if (isOneShot(c)) return finish(cfg, p, c, await runOneShot(run, cfg, p, t0, deps), (now() - t0) / 1000, c.bin ?? c.kind);
+  const sessionDir = c.kind === "pi" && c.keepSession ? sessionDirOf(p) : undefined;
   const spec = buildCommand(c, cfg.workspace, { skillsDir: !c.internal && (c.tools?.length ?? 1) > 0 ? cfg.skillsDir : undefined, sessionDir });
   // extensions/wrapup.ts: told to report at 75% of the time limit, before it is killed.
-  const env = { ...spec.env, ...(sessionDir ? { LOOM_WRAPUP_AT: String(t0 + c.timeoutS * 750) } : {}) };
+  const env = { ...spec.env, ...noMemory(c), ...(sessionDir ? { LOOM_WRAPUP_AT: String(t0 + c.timeoutS * 750) } : {}) };
   let r = await run(spec.cmd, spec.args, { input: p.brief, timeoutMs: c.timeoutS * 1000, cwd: cfg.workspace, env });
   // A run the provider cut off (the implementer model's content_filter: 81 of 544 implementer runs, 2026-12-06..10; a dropped
   // connection) resumes its saved session instead of losing its work, up to twice, within the time limit.
@@ -378,14 +518,18 @@ export async function execute(run: Runner, cfg: LoomConfig, p: Prepared, now: ()
     const args = [...spec.args.slice(0, -1), "--continue", "Your previous run was cut off by the provider. Continue from where you stopped, then end with your report."];
     r = await run(spec.cmd, args, { input: "", timeoutMs: left, cwd: cfg.workspace, env });
   }
-  const seconds = (now() - t0) / 1000;
+  return finish(cfg, p, c, r, (now() - t0) / 1000, spec.cmd, sessionDir);
+}
+
+/** The run's answer, written to disk, or the error of a run that failed or ran out of time. */
+function finish(cfg: LoomConfig, p: Prepared, c: Companion, r: { code: number; stdout: string; stderr: string; timedOut?: boolean }, seconds: number, cmd: string, sessionDir?: string): CompanionResult {
   const errFile = p.file.replace(/\.md$/, ".err");
   if (r.timedOut) {
     fs.writeFileSync(errFile, `${c.name} (${c.model}) did not answer within ${c.timeoutS}s`);
     throw new Error(`${c.name} (${c.model}) did not answer within ${c.timeoutS}s. Raise timeoutS for this companion in loom-distro.json; the question was not lost: ${p.file.replace(/\.md$/, ".brief.md")}`);
   }
   if (r.code !== 0 || !r.stdout.trim()) {
-    const msg = `${spec.cmd} failed (exit ${r.code}): ${tailText(r.stderr || r.stdout, 300)}`;
+    const msg = `${cmd} failed (exit ${r.code}): ${tailText(r.stderr || r.stdout, 300)}`;
     fs.writeFileSync(errFile, msg);
     throw new Error(msg);
   }

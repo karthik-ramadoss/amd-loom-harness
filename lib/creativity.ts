@@ -221,17 +221,23 @@ export interface Candidate {
   hotspot?: string;
   score: number;
   why: string;
-  masked?: string;
+  /** What may still help on a hot spot near its roof, or after many misses: shown with it, never a reason to leave it out. */
+  needs?: string;
   locked?: string;
   /** Prior closed-door trial ids matching this idea or lead (lib/closeddoors.ts). */
   priorTrials?: string[];
 }
 
+/** A verdict that says nothing about the idea: it was not measured, not resolved, or waits. */
+const undecided = (verdict: string | undefined) => /^(could not measure|inconclusive|stack:|superseded|awaiting)/.test(verdict ?? "");
+
 /**
- * Untried own ideas and open leads, best expected gain first: share of GPU time of the hot spot x its gap to the
+ * Open own ideas and leads, best expected gain first: share of GPU time of the hot spot x its gap to the
  * roofline x P(success). P(success) starts at 0.3; a lead's is scaled by its fit and measured evidence, divided by
  * (1 + its failures here) and multiplied by (1 + its wins); an untried own idea gets +0.1 for exploration. A hot spot
- * at saturatedPct of its roofline, or closed after closeAfter misses, is masked (shown last, with the reason).
+ * at saturatedPct of its roofline, or with closeAfter misses, counts for less, and says what may still help there: the
+ * gap is that of local tuning, and fewer bytes, fusion or another unit are not bound by it. Nothing is taken off the
+ * list for it, and a ranker's forecast, which knows the ceiling, stands.
  */
 export function rankCandidates(stateDir: string, ledger: Ledger, cfg: LoomConfig, champion?: string): Candidate[] {
   const fams = hotSpots(ledger, champion);
@@ -258,28 +264,29 @@ export function rankCandidates(stateDir: string, ledger: Ledger, cfg: LoomConfig
     if (g !== undefined) return { score: (g / 100) * p, why: `expected ${g}% on ${gain!.metric} end to end, P ${p.toFixed(2)}` };
     const spot = spotOf(fams, hotspot);
     const share = hotspot ? (spot.found ? spot.sharePct / 100 : 0.02) : 0.1;
-    const gap = spot.bwPct === undefined ? 0.5 : Math.max(0, 1 - spot.bwPct / 100);
-    let masked: string | undefined;
-    if (spot.measured && spot.bwPct !== undefined && spot.bwPct >= cfg.leads.closedAtCeilingPct) masked = `${hotspot} is closed: measured at ${spot.bwPct.toFixed(1)}% of its hardware ceiling`;
-    else if (!spot.measured && spot.bwPct !== undefined && spot.bwPct >= cfg.leads.saturatedPct) masked = `${hotspot} is at ${spot.bwPct.toFixed(0)}% of its bandwidth roofline`;
-    else if (hotspot && spotState(stateDir, ledger, hotspot).misses >= cfg.leads.closeAfter) masked = `${hotspot} closed after ${cfg.leads.closeAfter} non-improving trials (a new champion reopens it)`;
+    const near = spot.bwPct !== undefined && spot.bwPct >= (spot.measured ? cfg.leads.closedAtCeilingPct : cfg.leads.saturatedPct);
+    // At its roof the gap of local tuning is nearly gone, not that of a change the roof does not bound.
+    const gap = spot.bwPct === undefined ? 0.5 : Math.max(near ? 0.1 : 0, 1 - spot.bwPct / 100);
+    const cold = !!hotspot && spotState(stateDir, ledger, hotspot).misses >= cfg.leads.closeAfter;
+    const needs = [...(near ? [`${hotspot} is at ${spot.bwPct!.toFixed(spot.measured ? 1 : 0)}% of its ${spot.measured ? "measured ceiling" : "bandwidth roofline"}: needs fewer bytes or FLOPs, fusion, another unit, or a better ceiling`] : []), ...(cold ? [`${cfg.leads.closeAfter} or more trials on ${hotspot} gave nothing since the last champion: needs another kind of change`] : [])].join("; ");
     const why = `${hotspot ? `${(share * 100).toFixed(0)}% of GPU time` : "no hot spot"}, gap ${(gap * 100).toFixed(0)}%, P ${p.toFixed(2)}`;
-    return { score: masked ? 0 : share * gap * p, why, masked };
+    return { score: share * gap * p * (cold ? 0.5 : 1), why, ...(needs ? { needs } : {}) };
   };
   for (const n of ledger.notes(["idea"])) {
-    if (rows.some((r) => rowIdeas(r).includes(n.id))) continue;
+    // Tried means measured: a trial that decided nothing leaves the idea open.
+    if (rows.some((r) => rowIdeas(r).includes(n.id) && !undecided(r.verdict))) continue;
     const hotspot = n.target;
     const fc = forecastScore(forecasts.get(n.id), map, bonus);
     const prior = score(hotspot, 0.3 + 0.1, n.expectedGain);
     const priorTrials = priorsFor(n.text ?? "", hotspot);
-    out.push({ kind: "idea", id: n.id, title: (n.text ?? "").slice(0, 100), hotspot, ...prior, ...(fc && !prior.masked ? blend(fc.score, prior.score, fc.why) : {}), ...(priorTrials ? { priorTrials } : {}) });
+    out.push({ kind: "idea", id: n.id, title: (n.text ?? "").slice(0, 100), hotspot, ...prior, ...(fc ? blend(fc.score, prior.score, fc.why) : {}), ...(priorTrials ? { priorTrials } : {}) });
   }
   for (const s of leadStates(stateDir).values()) {
-    if (!["new", "delivered", "parked"].includes(s.status)) continue;
+    if (!["new", "delivered", "parked", "tried"].includes(s.status)) continue;
     // Its trials: those that named it, and those linked to it afterwards (loom-pi leads link).
     const mine = rows.filter((r) => r.lead === s.lead.id || (r.label !== undefined && s.trials.includes(r.label)));
     const wins = mine.filter(isKept).length;
-    const fails = mine.length - wins;
+    const fails = mine.filter((r) => !isKept(r) && !undecided(r.verdict)).length;
     const fit = s.lead.fit === "adapt" ? 0.7 : s.lead.fit === "unknown" ? 0.85 : 1;
     const evidence = s.lead.evidence && /\d/.test(s.lead.evidence) && !/^none/i.test(s.lead.evidence) ? 1.2 : 1;
     const parked = s.status === "parked" ? 0.5 : 1;
@@ -290,7 +297,7 @@ export function rankCandidates(stateDir: string, ledger: Ledger, cfg: LoomConfig
     const fc = forecastScore(forecasts.get(s.lead.id), map, bonus);
     const priorTrials = locked ? undefined : priorsFor(`${s.lead.title} ${s.lead.idea ?? ""} ${s.lead.mechanism ?? ""}`, s.lead.hotspot);
     // A forecast refines the score; a lead's own failures here still discount it (piBO: a prior that keeps failing fades).
-    out.push({ kind: "lead", id: s.lead.id, title: s.lead.title, hotspot: s.lead.hotspot, locked, ...base, ...(fc && !base.masked ? blend((fc.score * (1 + wins)) / (1 + fails), base.score, fc.why) : {}), ...(priorTrials ? { priorTrials } : {}) });
+    out.push({ kind: "lead", id: s.lead.id, title: s.lead.title, hotspot: s.lead.hotspot, locked, ...base, ...(fc ? blend((fc.score * (1 + wins)) / (1 + fails), base.score, fc.why) : {}), ...(priorTrials ? { priorTrials } : {}) });
   }
   // Rework items (proven win on one metric + regression on another, K=3 rebuild budget): surface by measured expected value.
   for (const rw of openReworkItems(stateDir)) {
@@ -309,7 +316,7 @@ export function rankCandidates(stateDir: string, ledger: Ledger, cfg: LoomConfig
       why: `rework proven ${gainTxt} on ${rw.gainMetric} (fix ${regTxt} ${rw.regressedMetric}), P ${pRework.toFixed(2)}`,
     });
   }
-  return out.sort((a, b) => Number(!!a.masked) - Number(!!b.masked) || b.score - a.score);
+  return out.sort((a, b) => b.score - a.score);
 }
 
 export function formatCandidates(cs: Candidate[], max = 8): string {
@@ -318,7 +325,7 @@ export function formatCandidates(cs: Candidate[], max = 8): string {
   const line = (c: Candidate) =>
     c.locked
       ? `- lead (locked)${c.hotspot ? ` [${c.hotspot}]` : ""} (score ${c.score.toFixed(3)}: ${c.why}): opens once you ${c.locked.replace(/^first /, "")}`
-      : `- ${c.kind === "idea" ? "your idea" : c.kind === "rework" ? "rework" : "lead"} ${c.id}: ${c.title}${c.hotspot ? ` [${c.hotspot}]` : ""} (score ${c.score.toFixed(3)}: ${c.why})${c.priorTrials?.length ? ` [prior closed doors: ${c.priorTrials.join(", ")}]` : ""}${c.masked ? ` MASKED: ${c.masked}` : ""}`;
+      : `- ${c.kind === "idea" ? "your idea" : c.kind === "rework" ? "rework" : "lead"} ${c.id}: ${c.title}${c.hotspot ? ` [${c.hotspot}]` : ""} (score ${c.score.toFixed(3)}: ${c.why})${c.priorTrials?.length ? ` [prior closed doors: ${c.priorTrials.join(", ")}]` : ""}${c.needs ? ` NOTE: ${c.needs}` : ""}`;
   return ["Next by expected gain per trial (the ranker's forecast capped by its lever's bound, else hot-spot share x roofline gap, x P(success)):", ...cs.slice(0, max).map(line), ...(cs.length > max ? [`... ${cs.length - max} more`] : [])].join("\n");
 }
 

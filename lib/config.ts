@@ -28,7 +28,7 @@ import { type AdmissionCfg, DEFAULT_ADMISSION } from "./admission.ts";
  * compactions, launches, rankings, scouts or other routine progress: on any change the watcher woke the overseer 3
  * times in its first minute at ~800k context (2026-12-11), and the overseer put `sleep 900` in front of it.
  */
-export const DEFAULT_DIGEST_WAKE_EVENTS = ["question", "stalled", "kept", "fast-track", "result", "async-result", "ready-for-release", "incident", "champion-failed", "release-failed", "promote-main-failed", "unpublishable"];
+export const DEFAULT_DIGEST_WAKE_EVENTS = ["question", "stalled", "checkpoint", "kept", "fast-track", "result", "async-result", "ready-for-release", "incident", "champion-failed", "release-failed", "promote-main-failed", "unpublishable"];
 
 /**
  * Programs that run their work on another machine (ssh, scp, the lab wrapper): no local load, so they are not held
@@ -672,9 +672,9 @@ export interface LoomConfig {
     maxLeadStreak: number;
     /** Consecutive non-improving trials on a hot spot, bottleneck unchanged, after which its leads open regardless. */
     stuckAfter: number;
-    /** ... and after which it is closed (masked) until a new champion. */
+    /** ... and after which it counts for half in the ranking, until a new champion. */
     closeAfter: number;
-    /** A hot spot at this percent of its bandwidth roofline is masked in the ranking. */
+    /** A hot spot at this percent of its bandwidth roofline is ranked with a note on what its roof does not bound. */
     saturatedPct: number;
     /** A hot spot measured (loom_note kind ceiling) at this percent of its hardware ceiling or more is closed. */
     closedAtCeilingPct: number;
@@ -694,6 +694,8 @@ export interface LoomConfig {
   scout: {
     model?: string;
     thinking: string;
+  /** Which execution preset the lane and its slots run under (docs/routing.md); checked where it is read. Empty: none. */
+  routing: Record<string, unknown>;
     /** Names of the device as people write them ("gfx1151", "Strix Halo"): repository and PR search terms. */
     deviceTerms: string[];
     /** Repositories whose pull requests are searched. */
@@ -766,13 +768,13 @@ export interface LoomConfig {
      */
     /**
      * Never park (lib/neverpark.ts): a run that ends with nothing queued, running or awaited takes the next goal itself:
-     * backlog (the queue, then backlogFile, relative to the workspace; each item claimed by one lane), hotspot (the
-     * latest profile's top hot spot, once per champion), remeasure (a held-out re-measure of the champion, once per
-     * champion; off: it spends GPU time nobody asked for); only then idle. A goal that changed nothing is not followed
-     * by another.
+     * backlog (the queue, then backlogFile, relative to the workspace; each item claimed by one lane), hotspot (every
+     * open lever, largest first, then the parked stack, then what the ceilings assume; each once per champion), remeasure (a held-out re-measure of the champion, once per
+     * champion; off: it spends GPU time nobody asked for); only then idle, with what is still
+     * open. After maxIdleContinues goals in a row that changed nothing it is idle sooner.
      */
     neverPark: { enabled: boolean; backlog: boolean; backlogFile: string; hotspot: boolean; remeasure: boolean };
-    /** This lane's "Done when": with it, a "DONE: summary" line ends the lane with queue-empty instead of more goals. */
+    /** This lane's "Done when", a checkpoint: a "DONE: summary" line records it (event checkpoint), and the lane goes on. */
     doneWhen?: string;
     stuck: { enabled: boolean; errorRepeats: number; lookRepeats: number; blockCycles: number; blockWindowMin: number };
     /**
@@ -1208,6 +1210,7 @@ export function resolveConfig(raw: Record<string, any>, base: { cwd: string; hom
     model: String(raw.model ?? path.basename(workspace)),
     piModel: String(raw.piModel ?? ""),
     thinking: String(raw.thinking ?? ""),
+    routing: isPlainObject(raw.routing) ? raw.routing : {},
     source: Array.isArray(raw.source) ? raw.source.map(String) : ["."],
     protect: Array.isArray(raw.protect) ? raw.protect.map(String) : [],
     hidden: Array.isArray(raw.hidden) ? raw.hidden.map((p: unknown) => path.resolve(String(p))) : [],

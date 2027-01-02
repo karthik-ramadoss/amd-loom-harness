@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { recordNote } from "../lib/compaction.ts";
 import { resolveConfig } from "../lib/config.ts";
 import { diffSignature, formatCandidates, formatSources, ideasFor, leadLocked, leadStreakBreached, nearDuplicate, policyReview, rankCandidates, similarity, sourceStats, spotState } from "../lib/creativity.ts";
-import { addLeads } from "../lib/leads.ts";
+import { addLeads, recordLead } from "../lib/leads.ts";
 import { Ledger, type LedgerEntry } from "../lib/ledger.ts";
 import { tmp } from "./helpers.ts";
 
@@ -41,14 +41,15 @@ test("the record: trials and kept wins by source; baselines, no-ops and infrastr
   assert.match(formatSources(s), /^ideas: 1 trials of your own \(1 kept, 100% kept\), 2 from leads \(1 kept, 50% kept\)/);
 });
 
-test("ranking by expected gain: hot-spot share x roofline gap x P(success); a failing lead decays; saturated and closed hot spots are masked", () => {
+test("ranking by expected gain: hot-spot share x roofline gap x P(success); a failing lead decays; saturated and cold hot spots count for less and stay on the list", () => {
   const w = world({ ownIdeasFirst: 0 });
   w.trial("t1", "baseline (first)", { profileFamilies: fams });
   addLeads(w.dir, [card("moe", "g_ink_moe"), card("head", "g_head"), card("attn", "attn", { fit: "adapt" })]);
   const idea = recordNote(w.ledger, { kind: "idea", text: "split the MoE gate/up over two waves", target: "g_ink_moe_gu" });
   let cs = rankCandidates(w.dir, w.ledger, w.cfg, "t1");
-  assert.deepEqual(cs.map((c) => c.id), [idea.id, "moe", "attn", "head"], "an untried own idea gets the exploration bonus; the head is masked last");
-  assert.match(cs.at(-1)!.masked!, /at 90% of its bandwidth roofline/);
+  assert.deepEqual(cs.map((c) => c.id), [idea.id, "moe", "head", "attn"], "an untried own idea gets the exploration bonus; a large family at its roof is still worth more than a small one");
+  assert.match(cs[2].needs!, /at 90% of its bandwidth roofline: needs fewer bytes or FLOPs, fusion, another unit/);
+  assert.ok(cs[2].score > 0);
   assert.equal(cs[1].score.toFixed(3), (0.36 * 0.6 * 0.3).toFixed(3));
 
   w.trial("t2", "worse", { lead: "moe", kernels: ["g_ink_moe_gu_nvfp4"] });
@@ -56,9 +57,24 @@ test("ranking by expected gain: hot-spot share x roofline gap x P(success); a fa
   assert.equal(cs.find((c) => c.id === "moe")!.score.toFixed(3), ((0.36 * 0.6 * 0.3) / 2).toFixed(3), "one failure halves it");
   for (const t of ["t3", "t4", "t5", "t6", "t7"]) w.trial(t, "noise", { kernels: ["g_ink_moe_dn_nvfp4"] });
   cs = rankCandidates(w.dir, w.ledger, w.cfg, "t1");
-  assert.match(cs.find((c) => c.id === "moe")!.masked!, /closed after 6 non-improving trials/);
+  const cold = cs.find((c) => c.id === "moe")!;
+  assert.match(cold.needs!, /6 or more trials on g_ink_moe gave nothing since the last champion: needs another kind of change/);
+  assert.equal(cold.score.toFixed(3), ((0.36 * 0.6 * 0.3) / 4).toFixed(3), "half again, not nothing");
   w.trial("t8", "better", { kernels: ["g_ink_attn_q4"] });
-  assert.equal(rankCandidates(w.dir, w.ledger, w.cfg, "t1").find((c) => c.id === "moe")!.masked, undefined, "a new champion reopens it");
+  assert.equal(rankCandidates(w.dir, w.ledger, w.cfg, "t1").find((c) => c.id === "moe")!.needs, undefined, "a new champion clears it");
+});
+
+test("a lead that was tried stays on the list at a discount; an idea whose trial decided nothing is still untried", () => {
+  const w = world({ ownIdeasFirst: 0 });
+  w.trial("t1", "baseline (first)", { profileFamilies: fams });
+  addLeads(w.dir, [card("moe", "g_ink_moe")]);
+  const idea = recordNote(w.ledger, { kind: "idea", text: "split the gate", target: "g_ink_moe_gu" });
+  w.trial("t2", "worse", { lead: "moe", kernels: ["g_ink_moe_gu_nvfp4"] });
+  recordLead(w.dir, "moe", "tried", { trial: "t2", reason: "worse" });
+  w.trial("t3", "inconclusive: CI -0.4 to +0.9", { ideas: [idea.id] });
+  assert.deepEqual(rankCandidates(w.dir, w.ledger, w.cfg, "t1").map((c) => c.id), [idea.id, "moe"]);
+  w.trial("t4", "worse", { ideas: [idea.id] });
+  assert.deepEqual(rankCandidates(w.dir, w.ledger, w.cfg, "t1").map((c) => c.id), ["moe"]);
 });
 
 test("own ideas first, until stuck: a hot spot's leads open after 3 misses on it with the same bottleneck", () => {

@@ -77,8 +77,12 @@ export function items(stateDir: string): WorkItem[] {
   return list;
 }
 
-/** The detail of every item ever added, including dropped ones (so a dropped item is not added again). */
-export const everAddedDetails = (stateDir: string): string[] => rows(stateDir).flatMap((r) => (r.op === "add" && r.detail ? [r.detail] : []));
+/** Items added and later dropped: the user's word that they are not wanted. */
+export function droppedDetails(stateDir: string): string[] {
+  const all = rows(stateDir);
+  const dropped = new Set(all.flatMap((r) => (r.op === "drop" ? [r.id] : [])));
+  return all.flatMap((r) => (r.op === "add" && r.detail && dropped.has(r.id) ? [r.detail] : []));
+}
 
 /** A change counter: the number of rows, so "did the queue change?" is a comparison of two numbers. */
 export const queueVersion = (stateDir: string) => rows(stateDir).length;

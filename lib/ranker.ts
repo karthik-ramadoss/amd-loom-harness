@@ -198,7 +198,7 @@ export const formatCalibration = (c: Calibration) =>
 /* the ranking request                                                                          */
 
 export const RANKER_ROLE =
-  "You forecast the end-to-end effect of candidate optimizations for an LLM inference engine's GPU kernels, so the most valuable ones are tried first. You can read the workspace (kernels, generators, notes). Be calibrated, not hopeful: most changes give 0-2%, many fail to build or break exactness, and published gains rarely transfer in full. An algorithmic change (draft acceptance, fewer tokens' work, skipped dispatches) can beat any single kernel; a kernel already near its bandwidth roofline has little left.";
+  "You forecast the end-to-end effect of candidate optimizations for an LLM inference engine's GPU kernels, so the most valuable ones are tried first. You can read the workspace (kernels, generators, notes). Be calibrated, not hopeful: most changes give 0-2%, many fail to build or break exactness, and published gains rarely transfer in full. An algorithmic change (draft acceptance, fewer tokens' work, skipped dispatches) can beat any single kernel; tuning a kernel already near its bandwidth roofline has little left, but a change that makes it read, compute or run less lowers the roofline itself.";
 
 export function rankerQuestion(cfg: LoomConfig, ledger: Ledger, map: Opportunity[], cands: Candidate[], cal: Calibration): string {
   const st = readState(cfg.stateDir);
@@ -214,7 +214,7 @@ export function rankerQuestion(cfg: LoomConfig, ledger: Ledger, map: Opportunity
     return `### idea ${c.id} (the agent's own)${n?.target ? ` [${n.target}]` : ""}\n${n?.text ?? c.title}`;
   };
   return [
-    `Champion ${st.champion?.label}: ${Object.entries(st.champion?.metrics ?? {}).map(([k, v]) => `${k}=${Number(v).toFixed(2)}`).join(" ")}${st.targets ? `\nTargets: ${Object.entries(st.targets).map(([k, v]) => `${k}=${v}`).join(" ")}` : ""}`,
+    `Champion ${st.champion?.label}: ${Object.entries(st.champion?.metrics ?? {}).map(([k, v]) => `${k}=${Number(v).toFixed(2)}`).join(" ")}${st.targets ? `\nCheckpoints (a met one ends nothing): ${Object.entries(st.targets).map(([k, v]) => `${k}=${v}`).join(" ")}` : ""}`,
     "",
     formatOpportunities(map, 12),
     "",

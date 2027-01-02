@@ -153,7 +153,7 @@ export function researchQuestion(cfg: LoomConfig, ledger: Ledger): string {
     ...(notes.length ? notes : ["- none"]),
     "",
     formatCalibration(calibration(ledger, cfg.stateDir)),
-    formatCandidates(rankCandidates(cfg.stateDir, ledger, cfg, st.champion?.label).filter((c) => !c.masked), 6),
+    formatCandidates(rankCandidates(cfg.stateDir, ledger, cfg, st.champion?.label), 6),
     "",
     "Earlier searches and what they yielded:",
     ...(yieldLines.length ? yieldLines : ["- none yet"]),

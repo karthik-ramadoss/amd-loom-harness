@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { recordNote } from "../lib/compaction.ts";
 import { resolveConfig } from "../lib/config.ts";
+import { measuredCeilings } from "../lib/ceilings.ts";
 import { rankCandidates } from "../lib/creativity.ts";
 import { Ledger } from "../lib/ledger.ts";
 import { opportunityMap } from "../lib/opportunity.ts";
@@ -34,21 +35,33 @@ test("a ceiling note needs its target, a percent and the evidence", () => {
   assert.equal(e.ceilingPct, 99.6);
 });
 
-test("a family whose largest kernel is measured at 95% or more of its ceiling is closed in the ranking; below, it is scored by the measurement", () => {
+test("a family whose largest kernel is measured at 95% or more of its ceiling is ranked with what the ceiling does not bound; below, by the measurement", () => {
   const { cfg, ledger } = world();
   recordNote(ledger, { kind: "idea", text: "wider rows for moe down", target: "g_ink_moe_dn" });
   const before = rankCandidates(cfg.stateDir, ledger, cfg, "t1").find((c) => c.hotspot === "g_ink_moe_dn")!;
-  assert.equal(before.masked, undefined);
+  assert.equal(before.needs, undefined);
   assert.match(before.why, /gap 50%/, "the profile knows nothing: half counted");
   recordNote(ledger, { kind: "ceiling", text: "at the DRAM ceiling", target: "g_ink_moe_dn", ceilingPct: 99.6, evidence: "239.0 of 240 GB/s" });
   const after = rankCandidates(cfg.stateDir, ledger, cfg, "t1").find((c) => c.hotspot === "g_ink_moe_dn")!;
-  assert.match(after.masked!, /closed: measured at 99\.6% of its hardware ceiling/);
+  assert.match(after.needs!, /at 99\.6% of its measured ceiling: needs fewer bytes or FLOPs/);
+  assert.ok(after.score > 0 && after.score < before.score, "less, not nothing");
   recordNote(ledger, { kind: "ceiling", text: "remeasured", target: "g_ink_moe_dn", ceilingPct: 90, evidence: "216 of 240 GB/s" });
   const now = rankCandidates(cfg.stateDir, ledger, cfg, "t1").find((c) => c.hotspot === "g_ink_moe_dn")!;
-  assert.equal(now.masked, undefined, "90% measured is open (the 85% estimate rule is for profile estimates)");
+  assert.equal(now.needs, undefined, "90% measured has room (the 85% estimate rule is for profile estimates)");
   assert.match(now.why, /gap 10%/, "the latest measurement decides");
   recordNote(ledger, { kind: "ceiling", text: "small variant only", target: "g_ink_moe_dn_small", ceilingPct: 99, evidence: "x" });
   assert.match(rankCandidates(cfg.stateDir, ledger, cfg, "t1").find((c) => c.hotspot === "g_ink_moe_dn")!.why, /gap 10%/, "a smaller kernel does not speak for the family");
+});
+
+test("a ceiling is of the kernel that was measured: a change kept to it since makes it unknown again", () => {
+  const { ledger } = world();
+  const at = (m: number) => new Date(Date.UTC(2099, 0, 1, 0, m)).toISOString();
+  recordNote(ledger, { kind: "ceiling", text: "at the DRAM ceiling", target: "g_ink_moe_dn", ceilingPct: 99.6, evidence: "239.0 of 240 GB/s" });
+  ledger.append({ kind: "variant", label: "t7", verdict: "better: +1%", kernels: ["g_ink_attn"], ts: at(1) });
+  ledger.append({ kind: "variant", label: "t8", verdict: "worse: -1%", kernels: ["g_ink_moe_dn"], ts: at(2) });
+  assert.equal(measuredCeilings(ledger).get("g_ink_moe_dn")?.pct, 99.6);
+  ledger.append({ kind: "variant", label: "t9", verdict: "better: +2%", kernels: ["g_ink_moe_dn"], ts: at(3) });
+  assert.equal(measuredCeilings(ledger).size, 0);
 });
 
 test("the opportunity map's kernel bound uses the measured ceiling", () => {

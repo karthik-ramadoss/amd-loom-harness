@@ -29,6 +29,7 @@ import { type Lead, leadStates } from "./leads.ts";
 import { fmtGainPct, fmtRegressedPct, openReworkItems } from "./rework.ts";
 import { type Ledger, type LedgerEntry, UNMEASURED, rowIdeas } from "./ledger.ts";
 import { withCeilings } from "./ceilings.ts";
+import { partFamilies, partsOnRecord } from "./parts.ts";
 import { opportunityMap } from "./opportunity.ts";
 import { calibration, forecastScore, forecastTrust, latestForecasts, leverBonus } from "./ranker.ts";
 
@@ -99,6 +100,8 @@ export function hotSpots(ledger: Ledger, champion?: string): NonNullable<LedgerE
   const row = rows.filter((r) => r.label === champion && (r.profileFamilies?.length || r.profileTop?.length)).at(-1) ?? rows.filter((r) => r.profileFamilies?.length || r.profileTop?.length).at(-1);
   // Measured ceilings (loom_note kind ceiling) replace the profile's estimate.
   if (row?.profileFamilies?.length) return withCeilings(row.profileFamilies, ledger);
+  // A lane that measures by itself has its times in its notes.
+  if (!row) return withCeilings(partFamilies(partsOnRecord(ledger)), ledger);
   return withCeilings((row?.profileTop ?? []).map((k) => ({ name: k.name, sharePct: k.sharePct, kernels: [k.name] })), ledger);
 }
 

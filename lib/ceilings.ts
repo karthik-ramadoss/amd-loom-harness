@@ -6,23 +6,26 @@
  */
 
 import type { Ledger, LedgerEntry } from "./ledger.ts";
+import { keptKernels } from "./parts.ts";
 
 type Family = NonNullable<LedgerEntry["profileFamilies"]>[number] & { ceilingMeasured?: boolean };
 
 /**
  * The latest measured ceiling per target, while it is of the code that runs: a change kept since to that kernel (or to
- * one of the family, when the note names a family) made another kernel of it, whose ceiling nobody has measured.
+ * one of the family, when the note names a family) made another kernel of it, whose ceiling nobody has measured. Nor does a
+ * ceiling measured with another SDK say anything of this one (`sdk`: the one in use).
  */
-export function measuredCeilings(ledger: Ledger): Map<string, { pct: number; id: string }> {
+export function measuredCeilings(ledger: Ledger, sdk?: string): Map<string, { pct: number; id: string }> {
   const out = new Map<string, { pct: number; id: string }>();
   // notes() is newest first: the first one per target wins.
-  const kept = ledger.query({ kind: "variant" }).filter((r) => /^better/.test(r.verdict ?? "") && r.kernels?.length);
+  const kept = keptKernels(ledger);
   const seen = new Set<string>();
   for (const n of ledger.notes(["ceiling"])) {
     if (!n.target || n.ceilingPct === undefined || seen.has(n.target)) continue;
     seen.add(n.target);
     const t = n.target;
-    if (!kept.some((r) => r.ts > n.ts && r.kernels!.some((k) => k === t || k.startsWith(t) || t.startsWith(k)))) out.set(t, { pct: n.ceilingPct, id: n.id });
+    const other = !!sdk && !!n.conditions?.sdk && n.conditions.sdk !== sdk;
+    if (!other && !kept.some((k) => k.ts > n.ts && k.touches(t))) out.set(t, { pct: n.ceilingPct, id: n.id });
   }
   return out;
 }
@@ -31,8 +34,8 @@ export function measuredCeilings(ledger: Ledger): Map<string, { pct: number; id:
  * Families with measured ceilings applied: the family's own, else its largest kernel's (a smaller kernel's ceiling
  * does not speak for the family).
  */
-export function withCeilings(families: Family[], ledger: Ledger): Family[] {
-  const m = measuredCeilings(ledger);
+export function withCeilings(families: Family[], ledger: Ledger, sdk?: string): Family[] {
+  const m = measuredCeilings(ledger, sdk);
   if (!m.size) return families;
   return families.map((f) => {
     const c = m.get(f.name) ?? (f.kernels[0] ? m.get(f.kernels[0]) : undefined);

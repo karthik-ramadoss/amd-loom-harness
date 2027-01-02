@@ -39,6 +39,7 @@ import { closedDoorsForQueueItem } from "../lib/closeddoors.ts";
 import { formatQueueDepth, queueDepthPerGpu } from "../lib/fleetrunner.ts";
 import { formatSiblingLedger, siblingKeepsSince } from "../lib/siblings.ts";
 import { formatQueue, items } from "../lib/workqueue.ts";
+import { boundText, mapGaps, opportunityMap } from "../lib/opportunity.ts";
 import { asyncMode, submitRecipe, submitShootout, submitTrial } from "../lib/submit.ts";
 import { PRINCIPLES, checkCandidate, loomTry } from "../lib/trial.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
@@ -330,7 +331,10 @@ export default function (piBase: ExtensionAPI) {
       const queueDepth = formatQueueDepth(queueDepthPerGpu(cfg));
       const { optionsStatusLine } = await import("../lib/options.ts");
       const optionsLine = optionsStatusLine(cfg, sdkVersion(cfg.venv));
-      const out = `${formatStatus({ state: st, workspace: `${path.basename(cfg.workspace)} (${cfg.model})`, stages: stageLines(cfg.stateDir, Date.now(), { concluded }), championExtra: championLines(cfg, ledger, st), ledger, dirtyFiles: dirty, jobs: flight.length ? [`trials in flight: ${flight.join("; ")}`] : undefined, queue: formatQueue(q, { all: showAll }), sources: formatSources(sourceStats(ledger, cfg.leads.window)), next: next.length ? next : undefined, closedDoors, siblingKeeps: siblingKeeps.length ? siblingKeeps : undefined, queueDepth })}\n${resolvable}${optionsLine ? `\n${optionsLine}` : ""}`;
+      const map = opportunityMap(cfg, ledger).filter((o) => !o.parent && !o.unknown && o.boundPct >= 0.1).slice(0, 3);
+      const gaps = mapGaps(opportunityMap(cfg, ledger));
+      const where = `where the time is: ${map.length ? map.map((o) => `${o.target} (${boundText(o)})`).join("; ") : "not on record"}${gaps.length ? `\nmissing: ${gaps.join("; ")}` : ""}`;
+      const out = `${formatStatus({ state: st, workspace: `${path.basename(cfg.workspace)} (${cfg.model})`, stages: stageLines(cfg.stateDir, Date.now(), { concluded }), championExtra: championLines(cfg, ledger, st), ledger, dirtyFiles: dirty, jobs: flight.length ? [`trials in flight: ${flight.join("; ")}`] : undefined, queue: formatQueue(q, { all: showAll }), sources: formatSources(sourceStats(ledger, cfg.leads.window)), next: next.length ? next : undefined, closedDoors, siblingKeeps: siblingKeeps.length ? siblingKeeps : undefined, queueDepth })}\n${where}\n${resolvable}${optionsLine ? `\n${optionsLine}` : ""}`;
       statusCache = { fp, at: Date.now(), text: out };
       return text(out);
     },

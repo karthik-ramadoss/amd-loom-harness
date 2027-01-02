@@ -189,7 +189,7 @@ test("pane new under a preset: a lane on its role's route, an overseer as a plai
   fs.mkdirSync(bin);
   fs.mkdirSync(xdg, { recursive: true });
   for (const b of ["agy-wrap", "claude", "codex"]) fs.writeFileSync(path.join(bin, b), "");
-  const model = (id: string, tier: string) => ({ name: id, provider: "example", tier, prefer: ["agy"], backends: { agy: { bin: "agy-wrap", model: id, efforts: ["xhigh"], effortFlag: false } }, observed: { assignments: 9, usdPerAssignment: 2, source: "test", date: "2027-01-01" } });
+  const model = (id: string, tier: string) => ({ name: id, provider: "example", tier, prefer: ["agy"], backends: { agy: { bin: "agy-wrap", model: id, efforts: ["xhigh"], effortFlag: false } }, observed: { assignments: 9, usdPerAssignment: 2, usdPerSession: 2, source: "test", date: "2027-01-01" } });
   fs.writeFileSync(path.join(xdg, "models.json"), JSON.stringify({ models: { worker: model("example-worker", "economy"), strategist: model("example-strategist", "standard") } }));
   const env = { HOME: s.home, LOOM_AGENTS_FILE: s.reg, FAKE_HERDR_LOG: s.log, FAKE_HERDR_WORKSPACES: JSON.stringify([{ workspace_id: "w5", label: "qwen4" }]), FAKE_HERDR_AGENTS: JSON.stringify([{ pane_id: "w1:p7" }]), XDG_CONFIG_HOME: path.join(s.d, "xdg"), LOOM_ROUTING_DIR: path.join(s.d, "budget"), PATH: `${bin}:${FAKE_BIN}:${process.env.PATH}` };
   const at = (...a: string[]) => pane([...a, "--herdr-workspace", "qwen4"], env);

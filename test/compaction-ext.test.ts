@@ -110,7 +110,7 @@ test("what was sent with loom-pi tell survives a compaction, in order with what 
   branchEntries[1] = typed(1, "32K context first");
   // A summary that is too long loses the oldest first, never the newest direction.
   const old = branchEntries.splice(1, 2, typed(1, "a".repeat(6000)), typed(2, "b".repeat(6000)), typed(3, "c".repeat(6000)));
-  for (let i = 0; i < 8; i++) tell(20 + i, `note ${i} ${"z".repeat(900)}`);
+  for (let i = 0; i < 8; i++) tell(21 + i, `note ${i} ${"z".repeat(900)}`);
   const full = await summary();
   assert.ok(full.includes("note 7 ") && full.includes("note 0 ") && !full.includes("aaaa"));
   branchEntries.splice(1, 3, ...old);

@@ -701,7 +701,7 @@ export interface LoomConfig {
    * each of its workloads is (lib/intent.ts Measure, by point: "read_short@4096"). `file`: the campaign file
    * (lib/campaignfile.ts) when the lanes of a project share one; default STATE/campaign.jsonl.
    */
-  intent: { profile?: string; file?: string; measure?: Record<string, { by: string; metric: string }> };
+  intent: { profile?: string; file?: string; measure?: Record<string, import("./intent.ts").Measure> };
     /** Names of the device as people write them ("gfx1151", "Strix Halo"): repository and PR search terms. */
     deviceTerms: string[];
     /** Repositories whose pull requests are searched. */

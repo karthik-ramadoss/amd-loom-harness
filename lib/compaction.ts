@@ -301,8 +301,8 @@ export function recordNote(ledger: Ledger, p: NoteParams): LedgerEntry {
 /* summary                                                                                     */
 
 export interface SummaryInput {
-  /** What was typed or sent with loom-pi tell, oldest first (skill expansions are shortened here). */
-  userMessages: string[];
+  /** What was typed, oldest first (skill expansions are shortened here), and between it what came by loom-pi tell. */
+  userMessages: Array<string | { told: string }>;
   /** The harness rules the model must keep following. */
   rules?: string;
   /** Rules the user added during the run (loom-pi tell --rule). */
@@ -349,22 +349,22 @@ interface Section {
 
 const noteLine = (e: LedgerEntry) => `- (${e.id}) ${trim(e.text ?? "", 400)}${e.evidence ? ` [${e.evidence}]` : ""}`;
 
+const WANTED = "What this is for";
+
 export function buildSummary(i: SummaryInput): string {
   const max = i.maxChars ?? 24_000;
   const sections: Section[] = [];
 
   // What the agent was told, verbatim: the directives that must survive every compaction.
   // A bare harness command (/loom-reload, sent as text by an older harness) is not something the user said.
-  const msgs = i.userMessages.map(shortenUserMessage).filter((m) => m.trim() && !/^\/loom-[\w-]+\s*$/.test(m.trim()));
-  const dir: string[] = [];
-  msgs.forEach((m, idx) => {
-    const recent = idx >= msgs.length - 3;
-    dir.push(`- ${trim(m.replace(/\n{3,}/g, "\n\n"), recent ? 6000 : 1500)}`);
-  });
-  sections.push({ title: "Directives (what you were told, verbatim, oldest first; the newest counts; follow them)", lines: dir, priority: 9, keep: 3 });
+  const msgs = i.userMessages.map((m) => (typeof m === "string" ? { text: shortenUserMessage(m), typed: true } : { text: m.told, typed: false })).filter((m) => m.text.trim() && !/^\/loom-[\w-]+\s*$/.test(m.text.trim()));
+  // The last three typed ones stay long and are never dropped, however many were sent after them.
+  const recent = msgs.flatMap((m, idx) => (m.typed ? [idx] : [])).slice(-3)[0] ?? msgs.length;
+  const dir = msgs.map((m, idx) => `- ${trim(m.text.replace(/\n{3,}/g, "\n\n"), idx >= recent ? 6000 : 1500)}`);
+  sections.push({ title: "Directives (what you were told, verbatim, oldest first; the newest counts; follow them)", lines: dir, priority: 9, keep: Math.max(3, dir.length - recent) });
 
   if (i.standingRules?.length) sections.push({ title: "Standing rules the user added during the run (follow them)", lines: i.standingRules.map((r) => `- ${trim(r, 800)}`), priority: 10, keep: i.standingRules.length });
-  if (i.intent) sections.push({ title: "What this is for", lines: [i.intent], priority: 10, keep: 1 });
+  if (i.intent) sections.push({ title: WANTED, lines: [i.intent], priority: 10, keep: 1 });
   if (i.queue?.length) sections.push({ title: "Work queue (the user's order; loom_queue to start, finish or stop items)", lines: i.queue, priority: 10, keep: i.queue.length });
   if (i.rules) sections.push({ title: "Harness rules", lines: [trim(i.rules, 2500)], priority: 8, keep: 1 });
 
@@ -482,7 +482,7 @@ export function buildSummary(i: SummaryInput): string {
   // Second pass: if keep floors alone still exceed maxChars, trim lower-priority sections below keep first
   // (keeping at least 2 findings/closed-doors if space allows, and never dropping priority-10 Handoff/State/Standing rules first).
   const minFloor = (s: Section) =>
-    s.title.startsWith("Handoff") || s.title === "State" || s.title.startsWith("Standing rules")
+    s.title.startsWith("Handoff") || s.title === "State" || s.title === WANTED || s.title.startsWith("Standing rules")
       ? s.lines.length
       : s.title.startsWith("Closed doors") || s.title.startsWith("Findings")
         ? 2

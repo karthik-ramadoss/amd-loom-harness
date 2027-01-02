@@ -9,7 +9,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import companionExt from "../extensions/companion.ts";
-import { buildCommand, execute, formatDone, prepare, resolveCompanions, saveBrief, statePacket } from "../lib/companion.ts";
+import { steer } from "../lib/campaignfile.ts";
+import { buildCommand, execute, formatDone, prepare, prepareRun, resolveCompanions, saveBrief, statePacket } from "../lib/companion.ts";
 import { recordNote } from "../lib/compaction.ts";
 import { resolveConfig } from "../lib/config.ts";
 import { type Runner, defaultRunner } from "../lib/exec.ts";
@@ -112,6 +113,19 @@ test("the state packet comes from the ledger: champion, targets, levers, finding
   const p = statePacket(cfg, ledger);
   for (const must of ["Current state of the optimization", "champion: t7 dec_tps=48.60", "87% of 56", "far-k16: rejected - VGPR 243", "head_select is 64 serial passes", "t6"]) assert.ok(p.includes(must), `missing ${must}`);
   assert.ok(!p.includes("Directives"), "no user-message section in a companion packet");
+});
+
+test("what the project is to be made fast for goes along with any work once, and never with a review", async () => {
+  const { cfg } = world();
+  cfg.intent = { profile: "prefill" };
+  steer(cfg, { ts: new Date().toISOString(), by: "overseer", say: "ship it whatever it takes", type: "focus", workloads: ["read_long"], until: new Date(Date.now() + 3_600_000).toISOString() });
+  const all = resolveCompanions(cfg);
+  const times = async (name: string, ask?: object) => (await prepareRun(defaultRunner, cfg, all[name], { name, question: "q?" }, ask ? { ask } : {})).brief.split("# What the project is to be made fast for").length - 1;
+  // The implementer has no state packet and hears of it all the same: it must know what may not get slower.
+  assert.deepEqual([await times("designer"), await times("implementer")], [1, 1]);
+  assert.deepEqual([await times("reviewer"), await times("designer", { role: "scientific-review", review: {} })], [0, 0]);
+  const review = (await prepareRun(defaultRunner, cfg, all.reviewer, { name: "reviewer", question: "q?" })).brief;
+  assert.ok(!review.includes("whatever it takes") && !review.includes("read_long"));
 });
 
 test("the brief = state packet + context files + the question and named files; nothing the agent typed is a number", async () => {

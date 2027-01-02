@@ -28,6 +28,8 @@ export interface InboxMessage {
   from: string;
   /** Sent with loom-pi tell. */
   tell?: boolean;
+  /** When the agent got it. */
+  delivered?: string;
 }
 
 const dir = (stateDir: string) => path.join(stateDir, "inbox");
@@ -66,7 +68,7 @@ export function pending(stateDir: string): InboxMessage[] {
 }
 
 /** Take the pending messages for these delivery moments (and `due`, if given), oldest first, marking them delivered. */
-export function take(stateDir: string, when: When[], due: (m: InboxMessage) => boolean = () => true): InboxMessage[] {
+export function take(stateDir: string, when: When[], due: (m: InboxMessage) => boolean = () => true, now: () => Date = () => new Date()): InboxMessage[] {
   const out: InboxMessage[] = [];
   for (const m of pending(stateDir).filter((x) => when.includes(x.when) && due(x))) {
     const from = path.join(dir(stateDir), `${m.id}.json`);
@@ -74,9 +76,14 @@ export function take(stateDir: string, when: When[], due: (m: InboxMessage) => b
     fs.mkdirSync(path.dirname(to), { recursive: true });
     try {
       fs.renameSync(from, to); // the rename is the claim: two readers cannot both deliver it
-      out.push(m);
     } catch {
-      // taken by someone else
+      continue; // taken by someone else
+    }
+    out.push(m);
+    try {
+      fs.writeFileSync(to, JSON.stringify({ ...m, delivered: now().toISOString() }));
+    } catch {
+      // the record lacks the time; the message is delivered
     }
   }
   return out;
@@ -90,22 +97,22 @@ export function directions(stateDir: string, n: number, since = ""): InboxMessag
   const done = path.join(dir(stateDir), "delivered");
   let names: string[] = [];
   try {
-    names = fs.readdirSync(done).filter((f) => f.endsWith(".json")).sort().reverse();
+    names = fs.readdirSync(done).filter((f) => f.endsWith(".json"));
   } catch {
     return []; // nothing was delivered yet
   }
-  const out: InboxMessage[] = [];
-  for (const f of names) {
-    if (out.length >= n) break;
-    try {
-      const m = JSON.parse(fs.readFileSync(path.join(done, f), "utf-8")) as InboxMessage;
-      if (m.ts < since) break;
-      if ((m.tell || m.from === "user") && !/^(\[(fact|result)\]|New standing rule)/.test(m.text)) out.push(m);
-    } catch {
-      // not a message
-    }
-  }
-  return out.reverse();
+  return names
+    .flatMap((f) => {
+      try {
+        const m = JSON.parse(fs.readFileSync(path.join(done, f), "utf-8")) as InboxMessage;
+        return (m.tell || m.from === "user") && !/^(\[(fact|result)\]|New standing rule)/.test(m.text) ? [{ ...m, delivered: m.delivered ?? m.ts }] : [];
+      } catch {
+        return []; // not a message
+      }
+    })
+    .filter((m) => m.delivered >= since)
+    .sort((a, b) => a.delivered.localeCompare(b.delivered) || a.id.localeCompare(b.id))
+    .slice(-n);
 }
 
 /**
@@ -143,7 +150,7 @@ export function standingRules(stateDir: string, upTo?: string): string[] {
       .flatMap((l) => {
         try {
           const r = JSON.parse(l);
-          return upTo !== undefined && String(r.ts) > upTo ? [] : [String(r.text)];
+          return upTo !== undefined && String(r.ts) > upTo ? [] : [`${r.text}${r.by && r.by !== "user" ? ` (passed on by ${r.by})` : ""}`];
         } catch {
           return [];
         }

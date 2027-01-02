@@ -45,7 +45,7 @@ test("loom-pi tell: a message names who sent it; the user only from a terminal",
   assert.deepEqual(pending(stateDir).map((m) => m.from), ["proj-overseer", "proj-overseer"]);
   assert.match(formatMessage(pending(stateDir)[0]), /^Message from proj-overseer \(/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, "rules.jsonl"), "utf-8")).by, "proj-overseer");
-  assert.deepEqual(standingRules(stateDir), ["no lossy formats"]);
+  assert.deepEqual(standingRules(stateDir), ["no lossy formats (passed on by proj-overseer)"]);
 });
 
 test("standing rules accumulate in order", () => {

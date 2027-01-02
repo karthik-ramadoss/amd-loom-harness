@@ -60,7 +60,12 @@ test("a restart, and a profile file that was changed or removed meanwhile, lose 
   assert.match(before, /^What this project is to be made fast for: mine v1, .* Set by proj-overseer 01-02 01:00 UTC, in the user's words: "reading first, nothing else/);
   assert.match(before, /\nNow: long \(read_long\)\. Later: rest/);
   assert.match(before, /no more than read_short 1%, .*May get slower: first_word\./);
-  assert.ok(before.split("\n").length <= 12);
+  fs.writeFileSync(path.join(p.profiles, "long-text.json"), JSON.stringify({ name: "long-text", version: 1, extends: "prefill", description: "a\n\nb\n".repeat(20), constraints: Array(20).fill("x\ny ".repeat(50)), research: { lossy: "never" } }));
+  const q = project();
+  fs.copyFileSync(path.join(p.profiles, "long-text.json"), path.join(q.profiles, "long-text.json"));
+  q.run(at(1), ["set", "long-text"], { "--say": "a\nb ".repeat(200) });
+  q.run(at(1), ["steer"], { "--focus": "read_long", "--for": "3h", "--say": "x\ny" });
+  assert.ok(intentBrief(q.cfg, at(2), q.load)!.split("\n").length <= 12, "at most twelve lines, whatever is in them");
   // Another profile starts at its own first phase.
   p.run(at(4), ["set", "long-context"]);
   assert.equal(p.now(at(5))!.phase.name, "long");
@@ -83,8 +88,8 @@ test("a focus can protect what the profile lets go, and never lets go what it pr
   p.run(at(1), ["set", "mine"]);
   p.run(at(2), ["steer"], { "--focus": "read_long", "--for": "2h", "--protect": "first_word,write_short" });
   const [now, later] = [p.now(at(3))!, p.now(at(5))!];
-  assert.deepEqual([mayLose(now, "first_word"), mayLose(now, "write_short")], [undefined, 1]);
-  assert.equal(mayLose(later, "first_word"), null);
+  assert.deepEqual([mayLose(now, "first_word"), mayLose(now, "write_short")], [{ free: false, guard: true }, { free: false, guard: true, maxPct: 1 }], "the tighter of the two counts");
+  assert.deepEqual([mayLose(later, "first_word"), mayLose(later, "write_short")], [{ free: true, guard: false }, { free: false, guard: false, maxPct: 1 }]);
 });
 
 test("who may change it: the user; who passes it on gives their words; a lane never", () => {
@@ -116,7 +121,19 @@ test("a damaged line is said, and a project's lanes can share one file", () => {
   assert.equal(b.now(at(2))!.profile.name, "prefill");
   fs.appendFileSync(shared, '{"type":"focus","workl\n');
   assert.equal(b.now(at(2))!.unreadable, 1);
-  assert.match(intentBrief(b.cfg, at(2), b.load)!, /1 line\(s\) of the campaign file cannot be read: tell the user/);
+  // What is added after a line that was cut off stands by itself.
+  fs.appendFileSync(shared, '{"type":"foc');
+  a.run(at(3), ["phase", "long"]);
+  assert.deepEqual([b.now(at(4))!.phase.name, b.now(at(4))!.unreadable], ["long", 2]);
+  // Valid JSON that is no line of this file: counted, never half used.
+  const line = (x: object) => fs.appendFileSync(shared, `${JSON.stringify({ ts: at(5).toISOString(), by: "user", ...x })}\n`);
+  line({ type: "focus", until: at(9).toISOString() });
+  line({ type: "focus", workloads: ["four_chats"], until: "done" });
+  line({ type: "profile" });
+  line({ type: "profile", profile: { ...b.now(at(4))!.profile, phases: [{ name: "x", workloads: ["nope"] }] } });
+  const after = b.now(at(6))!;
+  assert.deepEqual([after.profile.name, after.phase.name, after.focus, after.unreadable], ["prefill", "long", undefined, 6]);
+  assert.match(intentBrief(b.cfg, at(2), b.load)!, /6 line\(s\) of the campaign file cannot be read: tell the user/);
   const gone = project({ intent: { profile: "nope" } });
   assert.match(intentBrief(gone.cfg, at(1), gone.load)!, /cannot be read: no profile nope.*Tell the user\.$/);
 });

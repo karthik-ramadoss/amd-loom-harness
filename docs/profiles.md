@@ -47,15 +47,16 @@ In `loom-distro.json`:
 "intent": {
   "profile": "coding",
   "measure": {
-    "read_short@4096": { "by": "perf", "metric": "pf4k_tps" },
-    "write_long@131072": { "by": "guard:long128k", "metric": "dec128k_tps" },
-    "four_chats": { "by": "focus:c4", "metric": "c4_tps" }
+    "read_short@4096": { "by": "perf", "metric": "pf4k_tps", "cache": "cold" },
+    "write_long@131072": { "by": "guard:long128k", "metric": "dec128k_tps", "sampling": "greedy" },
+    "four_chats@4096": { "by": "focus:c4", "metric": "c4_tps", "streams": 4 }
   }
 }
 ```
 
-`by` is `perf`, `focus:NAME` (`commands.perfFocus`) or `guard:NAME` (`measure.guards`). A workload without lengths, or with one, can be named as a whole. What has no entry, or names a command
-the project does not have, is shown as *not measurable here*, with the reason. A similar number never takes its place.
+`by` is `perf`, `focus:NAME` (`commands.perfFocus`) or `guard:NAME` (`measure.guards`). A workload with lengths is named with each of them. `streams`, `cache`, `sampling` and `drafted` say how the
+number is taken. What has no entry, names a command the project does not have, or is taken in another way than the workload asks for is shown as *not measurable here*, with the reason: a similar
+number never takes its place. What the project leaves open is shown next to the number. Whether the command really prints the metric shows only when it runs.
 
 ## The campaign file
 
@@ -73,7 +74,9 @@ loom-pi campaign resume-profile                         end that sooner
   Without a choice on file, `intent.profile` counts. Neighbouring folders are never guessed to be the same project.
 - **Who:** only the user, at a terminal. An overseer that passes it on adds `--say "the user's words"`, which are kept and shown with it. A lane reads it and cannot change it.
 - **Expiry** needs no process: the file is read when it is needed, and what has ended does not count. A phase never changes by itself.
-- **Agents** get it in at most twelve lines: with the first turn of a conversation, after every compaction (hosted lanes too), in the packet of a companion, as one constraint in work that is handed over (not in a review, which judges evidence), and again when it changed. It rides on a
-  turn that comes anyway, so it wakes nobody, and it is no part of the system prompt, so a change costs no cache.
-- A line that cannot be read is counted and said, since a wish may be lost in it.
-- A focus can protect what the profile lets go, and never lets go what the profile protects. No line has a field for money, models, permissions or checks.
+- **Agents** get it in at most twelve lines: with the first turn of a conversation (after a `/clear` too), in every compaction summary (hosted lanes: with the state they get then), and again when it
+  changed. Whoever works for an agent, implementer and handed-over work included, gets what comes first and what is protected. A review gets nothing of it: it judges evidence.
+- It waits for the next turn, or joins a run that is under way. It wakes nobody, and it is no part of the system prompt, so a change costs no cache.
+- A line that is not complete is counted and said, never half used, since a wish may be lost in it.
+- The newest focus counts alone: a short one over a longer one ends both.
+- A focus can protect what the profile lets go, and never lets go what the profile protects. Where the profile names a percentage and the focus protects, the tighter of the two counts. No line has a field for money, models, permissions or checks.

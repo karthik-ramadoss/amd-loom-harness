@@ -9,9 +9,22 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Type } from "typebox";
+import { Value } from "typebox/value";
 import { HARNESS_ROOT, type LoomConfig } from "./config.ts";
-import { type Phase, type Profile, loadProfile, maxLossPct, profileErrors } from "./intent.ts";
+import { type Phase, type Profile, ProfileSchema, loadProfile, maxLossPct, profileErrors } from "./intent.ts";
 import type { LoadOpts } from "./routing/load.ts";
+
+const Iso = Type.String({ pattern: "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d+)?Z$" });
+const Ids = Type.Array(Type.String({ minLength: 1 }), { minItems: 1 });
+const said = { ts: Iso, by: Type.String({ minLength: 1 }), say: Type.Optional(Type.String()) };
+/** A line as it may stand in the file; what is not one is counted and said, never half used. */
+const LineSchema = Type.Union([
+  Type.Object({ ...said, type: Type.Literal("profile"), profile: ProfileSchema }),
+  Type.Object({ ...said, type: Type.Literal("phase"), phase: Type.String({ minLength: 1 }) }),
+  Type.Object({ ...said, type: Type.Literal("focus"), workloads: Ids, protect: Type.Optional(Ids), until: Iso }),
+  Type.Object({ ...said, type: Type.Literal("resume") }),
+]);
 
 interface Said {
   ts: string;
@@ -25,7 +38,7 @@ export type CampaignLine = Said &
   (
     | { type: "profile"; profile: Profile }
     | { type: "phase"; phase: string }
-    /** First for a time: these workloads, and these may lose no more than the project's guard margin meanwhile. */
+    /** First for a time: these workloads; the project's guard margin counts for those in `protect` meanwhile. */
     | { type: "focus"; workloads: string[]; protect?: string[]; until: string }
     /** Back to the profile: what was put first before this no longer counts. */
     | { type: "resume" }
@@ -59,7 +72,7 @@ export function readLines(file: string): { lines: CampaignLine[]; unreadable: nu
     if (!l.trim()) return [];
     try {
       const x = JSON.parse(l);
-      if (["profile", "phase", "focus", "resume"].includes(x?.type)) return [x as CampaignLine];
+      if (Value.Check(LineSchema, x) && (x.type !== "profile" || !profileErrors(x.profile).length)) return [x as CampaignLine];
     } catch {
       // counted below
     }
@@ -89,11 +102,15 @@ export function intentOf(cfg: Cfg, now: Date, load: LoadOpts = defaultLoad()): I
   return { profile, set: chosen ? { ts: chosen.ts, by: chosen.by, ...(chosen.say ? { say: chosen.say } : {}) } : { ts: "", by: "loom-distro.json" }, phase, ...(focus ? { focus } : {}), order: [...new Set(order)], unreadable };
 }
 
-/** The most a workload may lose now: a focus can protect what the profile lets go, never the other way round. */
-export const mayLose = (i: Intent, id: string): number | null | undefined => {
+/**
+ * What a workload may lose now. Where both are set, the tighter one counts: a focus can protect what the profile lets
+ * go, never the other way round.
+ */
+export function mayLose(i: Intent, id: string): { free: boolean; guard: boolean; maxPct?: number } {
   const own = maxLossPct(i.profile, id);
-  return own === null && i.focus?.protect?.includes(id) ? undefined : own;
-};
+  const watched = !!i.focus?.protect?.includes(id);
+  return { free: own === null && !watched, guard: own === undefined || watched, ...(typeof own === "number" ? { maxPct: own } : {}) };
+}
 
 /** "3h", "90m", "2d" from now; undefined for anything else. */
 export function until(span: string, now: Date): string | undefined {
@@ -115,7 +132,9 @@ export function steer(cfg: Cfg, line: CampaignLine, load: LoadOpts = defaultLoad
   }
   const f = campaignFile(cfg);
   fs.mkdirSync(path.dirname(f), { recursive: true });
-  fs.appendFileSync(f, `${JSON.stringify(line)}\n`);
+  // A line that was cut off (a full disk, an editor) keeps to itself.
+  const whole = !fs.existsSync(f) || fs.statSync(f).size === 0 || fs.readFileSync(f, "utf-8").endsWith("\n");
+  fs.appendFileSync(f, `${whole ? "" : "\n"}${JSON.stringify(line)}\n`);
 }
 
 const when = (iso: string) => `${iso.slice(5, 16).replace("T", " ")} UTC`;
@@ -127,20 +146,22 @@ const phaseText = (f: Phase) => `${f.name} (${f.workloads.join(", ")}${f.workloa
 export function intentLines(i: Intent): string[] {
   const { profile: p, phase } = i;
   const later = p.phases.slice(p.phases.indexOf(phase) + 1);
-  const free = Object.keys(p.workloads).filter((w) => mayLose(i, w) === null);
-  const limits = Object.keys(p.workloads).flatMap((w) => (typeof mayLose(i, w) === "number" ? [`${w} ${mayLose(i, w)}%`] : []));
+  const all = Object.keys(p.workloads).map((w) => ({ w, ...mayLose(i, w) }));
+  const free = all.filter((x) => x.free).map((x) => x.w);
+  const limits = all.filter((x) => x.maxPct !== undefined).map((x) => `${x.w} ${x.maxPct}%`);
   const held = i.focus?.protect ?? [];
-  return [
+  const lines = [
     `What this project is to be made fast for: ${p.name} v${p.version}, ${p.description} Set by ${i.set.by === "user" ? "the user" : i.set.by}${i.set.ts ? ` ${when(i.set.ts)}` : ""}${words(i.set)}.`,
     ...(i.focus ? [`First until ${when(i.focus.until)}: ${i.focus.workloads.join(", ")}${words(i.focus)}. Then what follows again.`] : []),
     `Now: ${phaseText(phase)}.${later.length ? ` Later: ${later.map(phaseText).join("; ")}.` : ""}`,
-    `Every workload is protected: it may lose no more than ${limits.length ? `${limits.join(", ")}, the others ` : ""}the project's guard margin.${free.length ? ` May get slower: ${free.join(", ")}.` : ""}${held.length ? ` Watched until then: ${held.join(", ")}.` : ""}`,
+    `Every workload is protected: it may lose no more than ${limits.length ? `${limits.join(", ")}, the others ` : ""}the project's guard margin.${free.length ? ` May get slower: ${free.join(", ")}.` : ""}${held.length ? ` Until then the guard margin counts for ${held.join(", ")} too, whatever else is said of it.` : ""}`,
     "The goal is the most that can be verified. A reference or a checkpoint that is reached ends nothing.",
     ...(p.constraints?.length ? [`Has to hold: ${p.constraints.slice(0, 6).join("; ").slice(0, 600)}.`] : []),
     ...(p.research?.lossy === "never" ? ["No lossy changes."] : p.research?.lossy === "propose" ? ["A lossy change is proposed with its measured effect, never made by yourself."] : []),
     ...(i.unreadable ? [`${i.unreadable} line(s) of the campaign file cannot be read: tell the user.`] : []),
     "This changes no budget, permission or check. Work that serves a later phase is fine when nothing better is open for this one.",
   ];
+  return lines.map((l) => l.replace(/\s+/g, " ").slice(0, 1200));
 }
 
 /** One constraint for work that is handed over with a sheet of its own: what comes first now, and what may not be lost. */

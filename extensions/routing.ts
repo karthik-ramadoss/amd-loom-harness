@@ -11,7 +11,6 @@ import * as path from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { capabilities } from "../lib/capabilities.ts";
-import { intentConstraint } from "../lib/campaignfile.ts";
 import { type Companion, prepareRun, resolveCompanions, saveBrief } from "../lib/companion.ts";
 import { HARNESS_ROOT, type LoomConfig, loadConfig } from "../lib/config.ts";
 import { defaultRunner } from "../lib/exec.ts";
@@ -192,9 +191,6 @@ export default function (pi: ExtensionAPI) {
       if (r.review && sheet.deliverable) sheet.deliverable = `${sheet.deliverable}. ${limited ? `${OBJECTION_LINES} ` : ""}${VERDICT_LINE}`;
       const bad = handoffErrors(sheet as Partial<Handoff>);
       if (bad.length) return text(`the sheet is not ready:\n- ${bad.join("\n- ")}`, { status: "refused" });
-      // What the project is to be made fast for goes along; a review judges evidence, not wishes.
-      const wanted = r.review ? undefined : intentConstraint(cfg, new Date());
-      if (wanted) sheet.constraints = [...(sheet.constraints ?? []), wanted];
       // The routing decides this run, so a command of the workspace's own in the runner's place is not it.
       const runner = RUNNER(!!r.review);
       const { [runner]: own, ...others } = cfg.companions;

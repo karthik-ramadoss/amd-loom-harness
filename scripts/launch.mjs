@@ -1703,10 +1703,13 @@ export async function main(argv) {
   }
   if (opts.cmd === "profiles") {
     const { loadConfig } = await import("../lib/config.ts");
+    const { campaignFile, readLines } = await import("../lib/campaignfile.ts");
     const { profilesCmd } = await import("../lib/intent.ts");
     const o = options(opts.rest, [], ["--json"]);
     const ws = findWorkspace(cwd);
-    process.exitCode = profilesCmd(o._, { root: ROOT, cfg: fs.existsSync(path.join(ws, "loom-distro.json")) ? loadConfig(ws) : undefined, json: !!o["--json"], out: (s) => console.log(s) });
+    const cfg = fs.existsSync(path.join(ws, "loom-distro.json")) ? loadConfig(ws) : undefined;
+    const active = cfg && readLines(campaignFile(cfg)).lines.findLast((l) => l.type === "profile")?.profile.name;
+    process.exitCode = profilesCmd(o._, { root: ROOT, cfg, active, json: !!o["--json"], out: (s) => console.log(s) });
     return;
   }
   if (opts.cmd === "presets" || opts.cmd === "routing") {

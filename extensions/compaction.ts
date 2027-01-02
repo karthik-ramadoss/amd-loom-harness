@@ -18,7 +18,7 @@ import * as path from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { CHECKPOINT_MESSAGE, CHECKPOINT_RESEND, afterCompaction, SUMMARY_HEADER, type PolicyState, buildSummary, trim, clearCompacting, decide, decideIdle, harnessCompacting, markCompacting, recordNote } from "../lib/compaction.ts";
+import { CHECKPOINT_MESSAGE, CHECKPOINT_RESEND, afterCompaction, SUMMARY_HEADER, type PolicyState, type SummaryInput, buildSummary, trim, clearCompacting, decide, decideIdle, harnessCompacting, markCompacting, recordNote } from "../lib/compaction.ts";
 import { checkEvidence } from "../lib/evidence.ts";
 import { backingOffUntil, requestHarnessSummary, takeHarnessSummaryRequest } from "../lib/supervise.ts";
 import { type LoomConfig, loadConfig } from "../lib/config.ts";
@@ -28,6 +28,7 @@ import { Ledger } from "../lib/ledger.ts";
 import { inFlight } from "../lib/queue.ts";
 import { emitEvent } from "../lib/events.ts";
 import { holdsWork } from "../lib/pause.ts";
+import { intentBrief } from "../lib/campaignfile.ts";
 import { directions, formatMessage, standingRules } from "../lib/inbox.ts";
 import { formatQueue, items } from "../lib/workqueue.ts";
 import { closedDoorsForQueueItem } from "../lib/closeddoors.ts";
@@ -49,7 +50,7 @@ const asList = (v: unknown): string[] => (v instanceof Set ? [...v] : Array.isAr
 const TOLD = 8, TOLD_CHARS = 1000;
 
 /** What the agent was told in this session, oldest first: what was typed, and the last messages of loom-pi tell. */
-function directives(entries: any[], stateDir: string): string[] {
+function directives(entries: any[], stateDir: string): SummaryInput["userMessages"] {
   const typed = entries
     .filter((e) => e?.type === "message" && e.message?.role === "user")
     .map((e) => {
@@ -57,7 +58,7 @@ function directives(entries: any[], stateDir: string): string[] {
       return { ts: String(e.timestamp ?? ""), text: typeof c === "string" ? c : Array.isArray(c) ? c.map((x: any) => x?.text ?? "").join("\n") : "" };
     });
   const start = entries.find((e) => e?.timestamp)?.timestamp;
-  const told = start ? directions(stateDir, TOLD, start).map((m) => ({ ts: m.ts, text: trim(formatMessage(m), TOLD_CHARS) })) : [];
+  const told = start ? directions(stateDir, TOLD, start).map((m) => ({ ts: m.delivered!, text: { told: trim(formatMessage(m), TOLD_CHARS) } })) : [];
   return [...typed, ...told].sort((a, b) => a.ts.localeCompare(b.ts)).map((x) => x.text);
 }
 
@@ -376,6 +377,7 @@ export default function (piBase: ExtensionAPI) {
     const summary = buildSummary({
       userMessages: directives(event.branchEntries ?? [], cfg.stateDir),
       // Standing rules (rules.jsonl) and AGENTS.loom.md are already injected in the system prompt; do not repeat them here.
+      intent: intentBrief(cfg, new Date()),
       queue: formatQueue(items(cfg.stateDir), { detail: true, all: false }),
       ledger,
       champion: state.champion ? { label: state.champion.label, metrics: state.champion.metrics, env: state.champion.env } : undefined,
@@ -421,6 +423,7 @@ export default function (piBase: ExtensionAPI) {
     const state = readState(cfg.stateDir);
     const pack = buildSummary({
       userMessages: [],
+      intent: intentBrief(cfg, new Date()),
       queue: formatQueue(items(cfg.stateDir), { detail: true, all: false }),
       ledger,
       champion: state.champion ? { label: state.champion.label, metrics: state.champion.metrics, env: state.champion.env } : undefined,

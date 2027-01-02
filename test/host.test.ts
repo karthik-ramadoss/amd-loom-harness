@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { mock, test } from "node:test";
 import { Type } from "typebox";
+import compaction from "../extensions/compaction.ts";
 import guard from "../extensions/loom-guard.ts";
 import jobs from "../extensions/jobs.ts";
 import mail from "../extensions/mail.ts";
@@ -189,6 +190,19 @@ async function lane(cli: "claude" | "agy" | "codex", config: Record<string, unkn
   const told = (out: any): string => out?.hookSpecificOutput?.additionalContext ?? out?.injectSteps?.[0]?.userMessage ?? out?.reason ?? "";
   const refused = (out: any): string => out?.hookSpecificOutput?.permissionDecisionReason ?? (out?.decision === "deny" ? out.reason : "");
   return { ws, stateDir, host, hook, says, told, refused, wakes: () => wakes, events: () => readEvents(stateDir).map((e) => e.type) };
+}
+
+for (const cli of ["claude", "codex"] as const) {
+  test(`${cli}: what the project is to be made fast for: at the first prompt, after a compaction and a /clear, and no run goes on for it`, async () => {
+    const l = await lane(cli, { intent: { profile: "prefill" } }, [jobs, guard, supervise, mail, compaction]);
+    const has = (x: any) => l.told(x).split("What this project is to be made fast for").length - 1;
+    assert.equal(has(await l.says.prompt("go")), 1);
+    assert.equal(has(await l.hook("SessionStart", { source: "compact" })), 1, "with the state the harness adds");
+    assert.deepEqual((await l.says.stop("All done.")) ?? {}, {}, "the run may end");
+    assert.equal(has(await l.hook("SessionStart", { source: "clear" })), 1);
+    assert.equal(has(await l.says.prompt("what now?")), 0, "said once");
+    assert.equal(l.wakes(), 0);
+  });
 }
 
 for (const cli of ["claude", "agy", "codex"] as const) {

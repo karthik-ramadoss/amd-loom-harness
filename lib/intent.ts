@@ -71,6 +71,11 @@ export interface Measure {
   /** "perf", "focus:NAME" (commands.perfFocus) or "guard:NAME" (measure.guards). */
   by: string;
   metric: string;
+  /** How that number is taken, where the workload asks for it: what differs is another workload. */
+  streams?: number;
+  cache?: "cold" | "warm";
+  sampling?: "greedy" | "sampled";
+  drafted?: boolean;
 }
 
 export const profileDirs = (o: Pick<LoadOpts, "root" | "env" | "home">) => [path.join(o.root, "config", "profiles"), (o.env ?? process.env).LOOM_PROFILES_DIR || path.join(userConfigDir(o.env, o.home), "profiles")];
@@ -132,30 +137,35 @@ export interface Point {
   tokens?: number;
   /** How this project measures it. */
   measure?: Measure;
+  /** What the workload asks for and the project does not say of its number. */
+  unsaid?: string[];
   /** Why it cannot be measured here. */
   missing?: string;
 }
 
 /**
- * Every point of a profile with the project's number for it. One without a mapping, or whose command is not there, is
- * said to be not measurable: a similar number never stands in for it.
+ * Every point of a profile with the project's number for it. One without a mapping, whose command is not there, or whose
+ * number is taken another way, is said to be not measurable: a similar number never stands in for it.
  */
 export function measurable(p: Profile, cfg: Pick<LoomConfig, "intent" | "commands" | "measure">): Point[] {
   const map = cfg.intent.measure ?? {};
-  return Object.keys(p.workloads).flatMap((w) => {
-    const all = points(p, w);
-    return all.map((x): Point => {
-      // A mapping of the workload as a whole fits only one length.
-      const m = map[x.id] ?? (all.length === 1 ? map[w] : undefined);
-      if (!m) return { ...x, missing: map[w] ? `intent.measure.${w} names one number for ${all.length} lengths: map ${x.id}` : `no intent.measure.${x.id}` };
+  return Object.entries(p.workloads).flatMap(([id, w]) =>
+    points(p, id).map((x): Point => {
+      const m = map[x.id];
+      if (!m) return { ...x, missing: map[id] ? `intent.measure.${id} does not say for which length: name it ${x.id}` : `no intent.measure.${x.id}` };
+      if (typeof m.by !== "string" || typeof m.metric !== "string") return { ...x, missing: `intent.measure.${x.id} needs by and metric` };
       const [kind, name] = m.by.split(":");
       const g = cfg.measure.guards.find((y) => y.name === name);
       const there = kind === "perf" ? !!cfg.commands.perf : kind === "focus" ? !!cfg.commands.perfFocus?.[name] : kind === "guard" && !!g;
       if (!there) return { ...x, missing: `intent.measure.${x.id} says ${m.by}, which this project does not have` };
       if (g?.metrics?.length && !g.metrics.includes(m.metric)) return { ...x, missing: `guard ${name} does not report ${m.metric} (${g.metrics.join(", ")})` };
-      return { ...x, measure: m };
-    });
-  });
+      const asked = (["streams", "cache", "sampling", "drafted"] as const).filter((k) => w[k] !== undefined && !(k === "streams" && w[k] === 1 && m[k] === undefined));
+      const other = asked.find((k) => m[k] !== undefined && m[k] !== w[k]);
+      if (other) return { ...x, missing: `intent.measure.${x.id} is taken with ${other} ${m[other]}, the workload asks for ${w[other]}` };
+      const unsaid = asked.filter((k) => m[k] === undefined).map((k) => `${k} ${w[k]}`);
+      return { ...x, measure: m, ...(unsaid.length ? { unsaid } : {}) };
+    }),
+  );
 }
 
 const k = (n: number) => (n >= 1048576 && n % 1048576 === 0 ? `${n / 1048576}M` : n >= 1024 && n % 1024 === 0 ? `${n / 1024}K` : String(n));
@@ -180,7 +190,7 @@ export function formatProfile(p: Profile, here?: Point[]): string {
   for (const [id, w] of Object.entries(p.workloads)) {
     const loss = maxLossPct(p, id);
     out.push(`  ${id}: ${w.what}`, `    ${w.metric}, ${betterIs(w)} is better; ${shape(w)}; ${loss === null ? "may get slower" : loss === undefined ? "protected by the project's guard margin" : `may lose at most ${loss}%`}`);
-    for (const x of here?.filter((y) => y.workload === id) ?? []) out.push(`    ${x.measure ? `${x.id}: ${x.measure.by} ${x.measure.metric}` : `${x.id}: not measurable here (${x.missing})`}`);
+    for (const x of here?.filter((y) => y.workload === id) ?? []) out.push(`    ${x.measure ? `${x.id}: ${x.measure.by} ${x.measure.metric}${x.unsaid ? ` (the project does not say that it is: ${x.unsaid.join(", ")})` : ""}` : `${x.id}: not measurable here (${x.missing})`}`);
   }
   for (const r of p.references ?? []) out.push(`reference ${r.workload}: ${r.value} (${r.source})`);
   if (p.constraints?.length) out.push("", "Has to hold:", ...p.constraints.map((c) => `  - ${c}`));
@@ -190,10 +200,10 @@ export function formatProfile(p: Profile, here?: Point[]): string {
 }
 
 /** `loom-pi profiles [list | show [NAME] [--json] | validate [NAME...]]`. Reads only. Returns the exit code. */
-export function profilesCmd(args: string[], io: LoadOpts & { cfg?: LoomConfig; json?: boolean; out: (s: string) => void }): number {
+export function profilesCmd(args: string[], io: LoadOpts & { cfg?: LoomConfig; active?: string; json?: boolean; out: (s: string) => void }): number {
   const [sub = "list", ...rest] = args;
   const all = listProfiles(io);
-  const active = io.cfg?.intent.profile;
+  const active = io.active ?? io.cfg?.intent.profile;
   if (sub === "list" || sub === "validate") {
     let bad = 0;
     for (const f of all.filter((x) => sub === "list" || !rest.length || rest.includes(x.name))) {

@@ -83,7 +83,7 @@ test("what was sent with loom-pi tell survives a compaction, in order with what 
   const dir = path.join(h.ws, ".loom-distro");
   await h.fire("session_start", { reason: "startup" });
   const at = (min: number) => new Date(Date.UTC(2027, 0, 1, 10, min));
-  const tell = (min: number, text: string, from = "user", o: object = { tell: true }) => (post(dir, text, { when: "now", from, ...o }, () => at(min)), take(dir, ["now"]));
+  const tell = (min: number, text: string, from = "user", o: object = { tell: true }) => (post(dir, text, { when: "now", from, ...o }, () => at(min)), take(dir, ["now"], undefined, () => at(min)));
   tell(-60, "from the session before");
   tell(10, "4K context first now", "proj-overseer");
   tell(11, "a lead is waiting", "the harness", {});
@@ -98,6 +98,15 @@ test("what was sent with loom-pi tell survives a compaction, in order with what 
   assert.deepEqual(lines.slice(0, 3), ["- 32K context first", "- Message from proj-overseer (10:10 UTC): 4K context first now", "- and keep the sampler exact"]);
   assert.match(lines[3], /^- Message from the user \(10:20 UTC\): long x+…$/);
   assert.ok(lines[3].length < 1100 && lines.length === 4, "a long one is cut; the harness's own, reports, rules and other sessions are left out");
+  // Sent while the lane was down and delivered to this session: it counts from when the agent got it.
+  post(dir, "prefill only", { when: "after", tell: true }, () => at(-30));
+  take(dir, ["after"], undefined, () => at(5));
+  assert.match(await summary(), /- 32K context first\n- Message from the user \(09:30 UTC\): prefill only\n- Message from proj-overseer/);
+  // Notes do not shorten what was typed.
+  const brief = `${"y".repeat(3500)} and never touch the sampler`;
+  branchEntries[1] = typed(1, brief);
+  assert.ok((await summary()).includes("and never touch the sampler"));
+  branchEntries[1] = typed(1, "32K context first");
   // Many messages do not push out what was typed: the last eight stay.
   for (let i = 0; i < 30; i++) tell(30 + i, `step ${i}`, "proj-overseer");
   const many = await summary();

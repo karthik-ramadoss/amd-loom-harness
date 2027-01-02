@@ -334,6 +334,13 @@ export class AgentHost {
     return this.take(["nextTurn"]);
   }
 
+  /** The CLI cleared its conversation: what its first turn is told again. */
+  async cleared(): Promise<string | undefined> {
+    this.lastEventAt = this.now();
+    await this.emit("session_clear", {});
+    return this.take(["nextTurn"]);
+  }
+
   /** Every 2 s: an agent waiting on its own task too long is settled, and a wake that did not take is tried again. */
   async tick(): Promise<void> {
     const u = this.unsettled;

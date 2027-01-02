@@ -64,8 +64,8 @@ reads, two cron watchers polling every 10 minutes.
 - Only the user adds queue items and rules. The agent works the queue and parks extra ideas.
 - The user's session (or any watcher) sleeps on `loom-pi events --wait` instead of polling a pane.
 - `loom-pi tell` names its sender: the user only from a terminal, else `$LOOM_MAIL_ROLE`, else "an overseer or a script".
-  The last eight of a session are kept in every compaction summary, in order of time with what was typed into the pane, so
-  a priority changed by `tell` is not undone by an older typed one. Hosted lanes (Claude Code, agy, Codex) compact by
+  The last eight that a session got are kept in every compaction summary, in order of time with what was typed into the
+  pane, so a priority changed by `tell` is not undone by an older typed one. A rule that somebody else passed on says so. Hosted lanes (Claude Code, agy, Codex) compact by
   themselves and get the standing rules only.
 - An overseer's only recurring trigger is one background watcher, `loom-pi digest --wait --project PROJECT
   --heartbeat 180` (lib/digest.ts waitDigest). It blocks with no model and returns when something needs the overseer:

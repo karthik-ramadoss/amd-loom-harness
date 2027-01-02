@@ -79,7 +79,10 @@ test("a project's numbers: each length by itself; what has no number, or whose c
           "read_long@131072": { by: "guard:long", metric: "pf128k_tps" },
           "write_long@131072": { by: "guard:long", metric: "dec128k_tps" },
           "write_short@4096": { by: "focus:dec", metric: "dec_tps" },
-          four_chats: { by: "focus:c4", metric: "c4_tps" },
+          "four_chats@4096": { by: "focus:c4", metric: "c4_tps", streams: 4 },
+          "first_word@4096": { by: "perf", metric: "ttft_ms", cache: "warm" },
+          next_turn: { by: "perf", metric: "next_ms" },
+          "next_turn@32768": { metric: "next_ms" } as any,
         },
       },
     },
@@ -89,11 +92,15 @@ test("a project's numbers: each length by itself; what has no number, or whose c
   assert.deepEqual(points(p, "read_short").map((x) => x.id), ["read_short@4096", "read_short@16384", "read_short@32768"]);
   assert.deepEqual(at["read_short@4096"].measure, { by: "perf", metric: "pf4k_tps" });
   assert.match(at["read_short@16384"].missing!, /^no intent\.measure\.read_short@16384$/, "the 4K number does not stand in for 16K");
-  assert.match(at["read_long@65536"].missing!, /names one number for 3 lengths/);
+  assert.match(at["read_long@65536"].missing!, /does not say for which length: name it read_long@65536/);
   assert.ok(at["read_long@131072"].measure);
   assert.match(at["write_long@131072"].missing!, /guard long does not report dec128k_tps/);
   assert.match(at["write_short@4096"].missing!, /says focus:dec, which this project does not have/);
-  assert.ok(at["four_chats@4096"].measure, "one length: the workload's name is enough");
+  assert.deepEqual([at["four_chats@4096"].measure?.metric, at["four_chats@4096"].unsaid], ["c4_tps", undefined]);
+  // A number that is taken another way is another workload's; what the project leaves open is said.
+  assert.match(at["first_word@4096"].missing!, /is taken with cache warm, the workload asks for cold/);
+  assert.deepEqual(at["read_short@4096"].unsaid, ["cache cold"]);
+  assert.match(at["next_turn@32768"].missing!, /needs by and metric/);
 });
 
 test("loom-pi profiles: list, show in a project, validate with a broken file", () => {
@@ -106,7 +113,11 @@ test("loom-pi profiles: list, show in a project, validate with a broken file", (
   assert.equal(run(["validate", "nope"]), 1);
   const cfg = resolveConfig({ commands: { perf: "x" }, intent: { profile: "prefill", measure: { "read_short@4096": { by: "perf", metric: "pf4k_tps" } } } }, { cwd: "/" });
   assert.equal(run(["show"], cfg), 0);
-  assert.match(out[0], /^prefill v1: .*[\s\S]*read_short@4096: perf pf4k_tps\n\s+read_short@16384: not measurable here/);
+  assert.match(out[0], /^prefill v1: .*[\s\S]*read_short@4096: perf pf4k_tps \(the project does not say that it is: cache cold\)\n\s+read_short@16384: not measurable here/);
+  // What the campaign file chose counts, not the configuration's default.
+  out.length = 0;
+  profilesCmd(["list"], { ...o, cfg, active: "coding", out: (s) => out.push(s) });
+  assert.deepEqual(out.filter((l) => l.includes("(this project's)")).map((l) => l.split(" ")[0]), ["coding"]);
   assert.throws(() => run(["show"]), /names none: intent\.profile/);
   assert.throws(() => run(["show", "nope"]), /no profile nope: loom-pi profiles list/);
 });

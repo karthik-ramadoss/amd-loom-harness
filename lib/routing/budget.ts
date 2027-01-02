@@ -29,7 +29,7 @@ export interface Owner {
 }
 
 export type BudgetRow =
-  | { type: "reserve"; id: string; ts: string; owner: Owner; model?: string; frontier?: boolean; discovery?: boolean; exploration?: boolean; amounts: Amounts; expiresAt: string }
+  | { type: "reserve"; id: string; ts: string; owner: Owner; model?: string; frontier?: boolean; discovery?: boolean; exploration?: boolean; optional?: boolean; amounts: Amounts; expiresAt: string }
   | { type: "settle"; id: string; ts: string; amounts: Amounts; unknown?: BudgetKey[]; running?: boolean }
   | { type: "release"; id: string; ts: string; why: string };
 
@@ -44,6 +44,8 @@ export interface Entry {
   frontier: boolean;
   discovery: boolean;
   exploration: boolean;
+  /** A review nobody requires. */
+  optional?: boolean;
   reserved: Amounts;
   /** Charged so far; at the end also the reservation of a part that stayed unknown. */
   spent: Amounts;
@@ -88,7 +90,7 @@ const rest = (a: Amounts, b: Amounts): Amounts => Object.fromEntries(keysOf(a).f
 export function entries(rows: BudgetRow[], now: Date): Entry[] {
   const by = new Map<string, Entry>();
   for (const r of rows) {
-    if (r.type === "reserve") by.set(r.id, { id: r.id, ts: r.ts, owner: r.owner, model: r.model, frontier: !!r.frontier, discovery: !!r.discovery, exploration: !!r.exploration, at: r.ts, reserved: r.amounts, spent: {}, held: r.amounts, counts: r.amounts, days: {}, state: Date.parse(r.expiresAt) <= now.getTime() ? "lapsed" : "running", unknown: [] });
+    if (r.type === "reserve") by.set(r.id, { id: r.id, ts: r.ts, owner: r.owner, model: r.model, frontier: !!r.frontier, discovery: !!r.discovery, exploration: !!r.exploration, ...(r.optional ? { optional: true } : {}), at: r.ts, reserved: r.amounts, spent: {}, held: r.amounts, counts: r.amounts, days: {}, state: Date.parse(r.expiresAt) <= now.getTime() ? "lapsed" : "running", unknown: [] });
     else if (r.type === "release") by.delete(r.id);
     else {
       const e = by.get(r.id);
@@ -137,6 +139,8 @@ export interface Ask {
   /** Independent discovery or bound research: it may use the share kept for that. */
   discovery?: boolean;
   exploration?: boolean;
+  /** A review nobody requires (lib/routing/selective.ts): a share of each limit is the most such reviews may use. */
+  optional?: boolean;
   /** Minutes until an unreported reservation lapses. */
   ttlMin?: number;
   /** Keys whose cost is not known: a limit on one refuses the run, since it could not be held. */
@@ -149,13 +153,14 @@ export interface Policy {
   reserveFraction?: number;
   discoveryFraction?: number;
   explorationFraction?: number;
+  optionalFraction?: number;
   /** preset concurrency.perModel and .workers. */
   perModel?: Record<string, number>;
   workers?: number;
 }
 
 export interface Refusal {
-  level: BudgetLevel | "model" | "workers" | "frontier-reserve" | "discovery-reserve" | "exploration";
+  level: BudgetLevel | "model" | "workers" | "frontier-reserve" | "discovery-reserve" | "exploration" | "optional-review";
   key: BudgetKey;
   limit: number;
   used: number;
@@ -239,11 +244,13 @@ export function check(all: Entry[], ask: Ask, limits: Budgets, policy: Policy = 
       // Shares kept back: each only from the work it is not for. Work that is neither leaves both alone.
       const { fr, di, kept, other } = shares(mine, ask, key, limit, policy);
       if (kept > 0 && other + asked > limit - kept + 1e-9) out.push({ level: fr ? "frontier-reserve" : "discovery-reserve", key, limit: limit - kept, used: other, asked, why: `${level} ${key}: ${n(kept)} of ${n(limit)} is kept for ${[fr ? "frontier work" : "", di ? "discovery and bound research" : ""].filter(Boolean).join(" and ")}, and the rest has ${n(Math.max(0, limit - kept - other))} left` });
-      const ex = policy.explorationFraction;
-      if (ask.exploration && ex !== undefined) {
-        const explored = sum(mine.filter((e) => e.exploration), key);
-        if (explored + asked > limit * ex + 1e-9) out.push({ level: "exploration", key, limit: limit * ex, used: explored, asked, why: `${level} ${key}: exploration may use ${n(limit * ex)}, ${n(explored)} is used` });
-      }
+      const most = (what: "exploration" | "optional-review", share: number | undefined, of: (e: Entry) => boolean | undefined, says: string) => {
+        if (share === undefined) return;
+        const used = sum(mine.filter(of), key);
+        if (used + asked > limit * share + 1e-9) out.push({ level: what, key, limit: limit * share, used, asked, why: `${level} ${key}: ${says} may use ${n(limit * share)}, ${n(used)} is used` });
+      };
+      if (ask.exploration) most("exploration", policy.explorationFraction, (e) => e.exploration, "exploration");
+      if (ask.optional) most("optional-review", policy.optionalFraction, (e) => e.optional, "reviews that nothing requires");
     }
   }
   const running = all.filter((e) => e.state === "running" && (ask.owner.campaign ? e.owner.campaign === ask.owner.campaign : e.owner.lane === ask.owner.lane));
@@ -254,7 +261,7 @@ export function check(all: Entry[], ask: Ask, limits: Budgets, policy: Policy = 
 }
 
 /** What holding a run's budget writes down. */
-export const reservation = (ask: Ask): BudgetRow => ({ type: "reserve", id: ask.id, ts: ask.ts, owner: ask.owner, model: ask.model, ...(ask.frontier ? { frontier: true } : {}), ...(ask.discovery ? { discovery: true } : {}), ...(ask.exploration ? { exploration: true } : {}), amounts: ask.amounts, expiresAt: new Date(Date.parse(ask.ts) + (ask.ttlMin ?? 24 * 60) * 60_000).toISOString() });
+export const reservation = (ask: Ask): BudgetRow => ({ type: "reserve", id: ask.id, ts: ask.ts, owner: ask.owner, model: ask.model, ...(ask.frontier ? { frontier: true } : {}), ...(ask.discovery ? { discovery: true } : {}), ...(ask.exploration ? { exploration: true } : {}), ...(ask.optional ? { optional: true } : {}), amounts: ask.amounts, expiresAt: new Date(Date.parse(ask.ts) + (ask.ttlMin ?? 24 * 60) * 60_000).toISOString() });
 
 const append = (dir: string, row: BudgetRow) => fs.appendFileSync(budgetFile(dir), `${JSON.stringify(row)}\n`);
 

@@ -18,7 +18,8 @@ import { giveOverride, lastLaneRun } from "./lanerun.ts";
 import type { RoutingContext } from "./resolve.ts";
 import { formatTrace } from "./findings.ts";
 import { prove } from "./proof.ts";
-import { admitFiles } from "./review.ts";
+import { admitFiles, unsupportedObjection } from "./review.ts";
+import { REVIEW_WHY } from "./selective.ts";
 import { formatRound, readRounds } from "./rounds.ts";
 import { type RunDeps, cancel, finish, laneState, preview, prices, route } from "./run.ts";
 import { type Result, type StoreRow, pastRuns, readDecisionRows, readEvidence, readScopes } from "./store.ts";
@@ -48,6 +49,7 @@ export const USAGE = `usage: loom-pi routing status | review | next [--family F]
        loom-pi routing history [--limit N] | show ID | simulate [--preference P] [--preset NAME] [--json]
        loom-pi routing decide --role ROLE|--slot SLOT --task TEXT [--kind KIND] [--approach A [--changed TEXT]] [--leverage L]
                        [--escalate REASON --ref R...] [--parent ID] [--author MODEL] [--gpu-min N] [--experiments N] [--dry-run]
+                       [--required | --why ${Object.keys(REVIEW_WHY).join("|")} --checked REF... [--artifact ID] [--answers REVIEW]]  (a review role)
        loom-pi routing outcome ID --result useful|not-useful|failed [--what KIND] [--ref R...] [TEXT] | cancel ID REASON
        loom-pi routing evidence --kind KIND --ref R... [--level 0-4] [--approach A] [--cause C [--until T]] [--model M] [--run ID] [--to S] [TEXT]
        loom-pi routing handback [--resolved T] --artifact REF [--bounded T] [--criteria T] [--tool KIND] [--model M]
@@ -148,6 +150,8 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
     case "decide": {
       const task = one(o, "--task") ?? text;
       if (!task || (!io.ctx.runtime.role && !one(o, "--slot"))) throw new Error(USAGE);
+      if (o["--required"] && by === "agent") throw new Error("whether a review is required is not the asker's to say");
+      const review = { ...(o["--required"] ? { required: true } : {}), ...(one(o, "--why") ? { why: one(o, "--why") } : {}), ...(o["--checked"] ? { checks: o["--checked"] } : {}), ...(one(o, "--answers") ? { answers: one(o, "--answers") } : {}), ...(one(o, "--artifact") ? { artifact: one(o, "--artifact") } : {}) };
       const needs = { gpuMinutes: num(o, "--gpu-min"), experiments: num(o, "--experiments"), wallMinutes: num(o, "--wall-min") };
       const x = (o["--dry-run"] ? preview : route)(d, {
         lane: io.lane,
@@ -165,6 +169,7 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
         ...(one(o, "--parent") ? { parent: one(o, "--parent") } : {}),
         ...(o["--override-budget"] ? { override: { run: "this decision" } } : {}),
         ...(one(o, "--author") ? { author: one(o, "--author") } : {}),
+        ...(Object.keys(review).length ? { review } : {}),
         ...(Object.values(needs).some((v) => v !== undefined) ? { needs: Object.fromEntries(Object.entries(needs).filter(([, v]) => v !== undefined)) } : {}),
       });
       io.out(o["--json"] ? JSON.stringify(x, null, 2) : formatDecision(x));
@@ -192,6 +197,8 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
       if (!kind || !(EVIDENCE_KINDS as readonly string[]).includes(kind)) throw new Error(USAGE);
       const flag = (k: string) => (o[k] ? true : undefined);
       if (["saturated", "exhausted", "region-exhausted"].includes(kind)) mustExist(o["--ref"]);
+      const open = kind === "objection" && by === "agent" ? unsupportedObjection(io.stateDir, [...(o["--ref"] ?? []), ...(o["--run"] ?? [])]) : undefined;
+      if (open) throw new Error(open);
       const facts = { established: flag("--established"), criteria: flag("--has-criteria"), bounded: flag("--is-bounded"), openEnded: flag("--open-ended"), beyondKnown: flag("--beyond-known"), plan: flag("--plan") };
       return give({ kind, ...(text ? { text } : {}), refs: o["--ref"], approach: one(o, "--approach"), cause: one(o, "--cause") ?? (kind === "paused" || kind === "blocked" ? text || undefined : undefined), until: one(o, "--until"), run: one(o, "--run"), level: level(o), model: one(o, "--model"), to: one(o, "--to") as "investigate" | "discover" | undefined, predicted: o["--predicted"] ? Number(one(o, "--predicted")) : undefined, measured: o["--measured"] ? Number(one(o, "--measured")) : undefined, sigma: num(o, "--sigma"), ...Object.fromEntries(Object.entries(facts).filter(([, v]) => v)) });
     }
@@ -333,8 +340,8 @@ export function routingCommand(sub: string, o: Opts, io: CommandIo): number {
   throw new Error(USAGE);
 }
 
-export const VALUED = ["--family", "--limit", "--sim-preference", "--sim-preset", "--slot", "--level", "--task", "--kind", "--approach", "--changed", "--leverage", "--escalate", "--ref", "--parent", "--author", "--gpu-min", "--experiments", "--wall-min", "--result", "--what", "--cause", "--model", "--to", "--predicted", "--measured", "--sigma", "--resolved", "--artifact", "--bounded", "--criteria", "--tool", "--metric", "--at", "--basis", "--ceiling", "--graph", "--recording", "--limits", "--part", "--target", "--until", "--run", "--gain", "--assume", "--region", "--name", "--workload", "--hardware", "--semantics", "--why"];
-export const BARE = ["--json", "--off", "--dry-run", "--established", "--has-criteria", "--is-bounded", "--open-ended", "--beyond-known", "--plan"];
+export const VALUED = ["--family", "--limit", "--sim-preference", "--sim-preset", "--slot", "--level", "--task", "--kind", "--approach", "--changed", "--leverage", "--escalate", "--ref", "--parent", "--author", "--gpu-min", "--experiments", "--wall-min", "--result", "--what", "--cause", "--model", "--to", "--predicted", "--measured", "--sigma", "--resolved", "--artifact", "--bounded", "--criteria", "--tool", "--metric", "--at", "--basis", "--ceiling", "--graph", "--recording", "--limits", "--part", "--target", "--until", "--run", "--gain", "--assume", "--region", "--name", "--workload", "--hardware", "--semantics", "--why", "--checked", "--answers"];
+export const BARE = ["--json", "--off", "--dry-run", "--established", "--has-criteria", "--is-bounded", "--open-ended", "--beyond-known", "--plan", "--required"];
 
 /** `loom-pi stats --group-by G` and `--economics`, over one lane or several. */
 export function statsCommand(o: { by?: string; economics?: boolean; json?: boolean }, io: CommandIo & { stateDirs?: string[] }): number {

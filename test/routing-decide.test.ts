@@ -14,6 +14,7 @@ import { type Decision, taskKey } from "../lib/routing/decide.ts";
 import { formatHandoff, handoffErrors } from "../lib/routing/handoff.ts";
 import { type Observation, recommend, wilson } from "../lib/routing/learn.ts";
 import { type Probe, routingContext } from "../lib/routing/resolve.ts";
+import { formatEconomics } from "../lib/routing/report.ts";
 import { type RunDeps, cancel, finish, laneState, route } from "../lib/routing/run.ts";
 import { approachOf, harnessEvidence } from "../lib/routing/signals.ts";
 import { appendRow, readDecisionRows, readEvidence, readScopes } from "../lib/routing/store.ts";
@@ -111,11 +112,73 @@ test("what failed is not tried again as it was, and a question does not go round
 test("a review is never the author's, and runs under the validate policy from a cheap lane", () => {
   const l = lane();
   l.exploit();
-  const r = l.ask({ role: "assumption-review", author: "worker" });
+  const required = { review: { required: true } };
+  const r = l.ask({ role: "assumption-review", author: "worker", ...required });
   assert.deepEqual([r.model, r.policy, r.state], ["opus", "balanced", "exploit"]);
-  assert.equal(l.ask({ role: "assumption-review", author: "opus" }).reasons.length > 0, true);
-  const other = l.ask({ role: "scientific-review", author: "opus" });
+  assert.equal(l.ask({ role: "assumption-review", author: "opus", ...required }).reasons.length > 0, true);
+  const other = l.ask({ role: "scientific-review", author: "opus", ...required });
   assert.equal(other.model, "astra");
+});
+
+const WHY = { why: "closing", checks: ["t12"] };
+
+test("a routine candidate is not reviewed: nothing requires it, and no model is asked without a reason and the checks before it", () => {
+  const l = lane();
+  l.exploit();
+  const routine = l.ask({ role: "scientific-review", author: "worker" });
+  assert.deepEqual([routine.action, routine.model], ["refuse", undefined]);
+  assert.match(routine.reasons[0], /^R0: nothing requires this review, and checks without a model decide/);
+  assert.match(l.ask({ role: "scientific-review", review: { why: "closing" } }).reasons[0], /^R0: run what can be checked without a model first/);
+});
+
+test("what is easy to check goes to a cheap model, what is not to a strong one, and the answer to an objection to a third", () => {
+  const l = lane();
+  l.exploit();
+  const first = l.ask({ role: "scientific-review", author: "worker", review: { why: "contradiction", checks: ["t12"], artifact: "a" } });
+  assert.deepEqual([first.model, first.policy, first.review?.tier], ["strategist", "lite", "R1"]);
+  const second = l.ask({ role: "scientific-review", author: "strategist", review: { why: "contradiction", checks: ["t12"], artifact: "b" } });
+  assert.deepEqual([second.action, second.model], ["run", "opus"], "the cheap one wrote it: a stronger one looks");
+  finish(l.d, second, { result: "not-useful" });
+  const strong = l.ask({ role: "scientific-review", author: "worker", review: { ...WHY, artifact: "c" } });
+  assert.deepEqual([strong.action, strong.model, strong.policy, strong.review?.tier], ["run", "opus", "balanced", "R2"]);
+  const critic = l.ask({ role: "scientific-review", author: "worker", review: { ...WHY, artifact: "c", answers: strong.id } });
+  assert.deepEqual([critic.model, critic.review?.tier], ["astra", "R3"], "neither the author nor the first reviewer");
+});
+
+test("optional reviews use up their share of the budget, and a required one still runs", () => {
+  const l = lane({ budgets: { campaign: { usd: 160 } } });
+  l.exploit();
+  const review = (o: object) => l.ask({ role: "scientific-review", author: "worker", campaign: "c", review: o });
+  const one = review({ ...WHY, artifact: "a" });
+  assert.equal(one.action, "run");
+  finish(l.d, one, { cost: { usd: 6, kind: "billed" }, result: "useful", kind: "flaw" });
+  const two = review({ ...WHY, artifact: "b" });
+  assert.equal(two.action, "refuse");
+  assert.match(two.reasons[0], /campaign usd: reviews that nothing requires may use 8, 6 is used/);
+  const must = review({ required: true, artifact: "b" });
+  assert.deepEqual([must.action, must.model, must.review?.required], ["run", "opus", true]);
+  l.ev("scoped", { openEnded: true });
+  l.ev("finding", { model: "worker", text: "a 9% mechanism" });
+  finish(l.d, must, { cost: { usd: 6, kind: "billed" }, result: "useful", kind: "flaw" });
+  assert.equal(l.ask({ role: "scientific-review", campaign: "c" }).action, "run", "a finding that waits is reviewed, too");
+  const report = formatEconomics(l.d.ctx, l.d.stateDir, readDecisionRows(l.d.stateDir), entries(readRows(l.d.budgetDir!), new Date("2027-01-02")), []);
+  assert.match(report, /reviews that were required: 1, \$6\.00, 50\.0% of the spend, useful 1 \(\$6\.00 each\)\n +reviews that nothing required: 1, \$6\.00, 50\.0% of the spend, useful 1 \(\$6\.00 each\); refused 1/);
+});
+
+test("without a budget the number a day is the limit, and the same bytes are looked at once", () => {
+  const l = lane();
+  l.exploit();
+  const review = (artifact: string) => {
+    const d = l.ask({ role: "scientific-review", author: "worker", review: { ...WHY, artifact } });
+    if (d.action === "run") finish(l.d, d, { cost: { usd: 1, kind: "billed" }, result: "not-useful" });
+    return d;
+  };
+  const first = review("a");
+  assert.match(review("a").reasons[0], new RegExp(`^the same bytes were reviewed already: use the answer of ${first.id} `));
+  for (const x of ["b", "c", "d"]) assert.equal(review(x).action, "run");
+  assert.match(review("e").reasons[0], /^4 reviews that nothing required today, the most allowed: the work goes on without it/);
+  l.tick(24 * 3_600_000);
+  assert.equal(review("e").action, "run");
 });
 
 test("the model whose finding waits does not review it; when nobody else can, the lane goes on and the finding stays unadmitted", () => {

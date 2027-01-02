@@ -144,6 +144,18 @@ export function formatGroups(stats: GroupStat[], by: Group, mix?: Record<string,
   return [head, ...body, "", ...notes].join("\n");
 }
 
+/** What reviews cost, those that something required apart from the others, and how many found something. */
+function reviewLines(rows: StoreRow[], runs: ReturnType<typeof pastRuns>, spent: number): string[] {
+  const refused = rows.filter((r) => r.type === "decision" && r.action === "refuse" && r.review && !r.review.required).length;
+  const say = (required: boolean) => {
+    const of = runs.filter((r) => r.decision.review && !!r.decision.review.required === required);
+    if (!of.length) return "none";
+    const cost = of.reduce((a, r) => a + (r.usd ?? 0), 0), found = of.filter((r) => r.outcome.result === "useful").length, open = of.filter((r) => typeof r.usd !== "number").length;
+    return `${of.length}, ${usd(cost)}${open ? ` (${open} of unknown cost)` : ""}${spent > 0 ? `, ${((100 * cost) / spent).toFixed(1)}% of the spend` : ""}, useful ${found}${found ? ` (${usd(cost / found)} each)` : ""}`;
+  };
+  return runs.some((r) => r.decision.review) || refused ? [`  reviews that were required: ${say(true)}`, `  reviews that nothing required: ${say(false)}; refused ${refused}`] : [];
+}
+
 /** Spend by what it was for, and what came of it. Improvements are counted once, from the champion, not per run. */
 export function formatEconomics(ctx: RoutingContext, stateDir: string, rows: StoreRow[], budget: Entry[], left: Remaining[]): string {
   const runs = pastRuns(rows);
@@ -180,6 +192,7 @@ export function formatEconomics(ctx: RoutingContext, stateDir: string, rows: Sto
     ...gains.map(([m, g]) => `  ${m} ${pct(g)} over the baseline${spent > 0 ? `, ${((g * 100) / spent).toFixed(3)} points per $` : ""}${gpu > 0 ? `, ${((g * 100) / (gpu / 60)).toFixed(2)} per GPU-hour` : ""} (the lane's whole gain over its routed spend, not any one run's)`),
     `  runs that led nowhere              ${usd(sum(runs.filter((r) => r.outcome.result === "not-useful" || r.outcome.result === "failed")))}`,
     `  escalations ${esc.length}, useful ${esc.filter((r) => r.outcome.result === "useful").length}, ${usd(sum(esc))}`,
+    ...reviewLines(rows, runs, spent),
     `  answered by a tool instead of a model: ${rows.filter((r) => r.type === "decision" && r.action === "tool").length}; refused before spending: ${rows.filter((r) => r.type === "decision" && r.action === "refuse").length} (what they would have cost is not known, and not counted as saved)`,
     ...(states.size ? [`Time in states: ${[...states].map(([s, h]) => `${s} ${h.toFixed(1)} h`).join(", ")}`] : []),
     ...(left.length ? ["Left", ...left.map((r) => `  ${remainingText(r)}`)] : []),

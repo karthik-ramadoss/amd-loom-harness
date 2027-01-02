@@ -1,7 +1,7 @@
 {
   "$schema": "../routing.schema.json#/$defs/preset",
   "name": "adaptive",
-  "version": 1,
+  "version": 2,
   "description": "A deterministic controller keeps a state for each lane and hypothesis family and runs it under lite, balanced or premium: stronger models where the evidence says they pay, cheaper ones as soon as the work is bounded, tools before models.",
   "objective": "The fastest correct implementation that the hardware allows, at the most verified progress per dollar, GPU-hour and hour. Targets are checkpoints on the way; only a budget, the operator, something missing or a proof rests the work.",
   "defaults": { "effort": "xhigh" },
@@ -39,5 +39,5 @@
   },
   "budgets": { "day": { "escalations": 40 } },
   "fallback": { "backend": "never", "model": "never", "maxTier": "premium" },
-  "review": { "required": ["verification-assumptions", "correctness-meaning", "trusted-boundary", "acceptance-criteria", "tolerance-weakening", "hardware-model", "inconclusive-to-rejection"], "by": "assumption-review" }
+  "review": { "required": ["verification-assumptions", "correctness-meaning", "trusted-boundary", "acceptance-criteria", "tolerance-weakening", "hardware-model", "inconclusive-to-rejection"], "by": "assumption-review", "optional": { "strategy": "selective", "budgetFraction": 0.05, "perDay": 4, "reviewers": 1, "criticRounds": 1 } }
 }

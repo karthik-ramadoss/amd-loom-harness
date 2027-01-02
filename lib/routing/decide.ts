@@ -13,6 +13,7 @@ import { type Estimate, type PricedModel, estimateRun, estimateSession } from ".
 import { type Observation, type Recommendation, completionCost, recommend } from "./learn.ts";
 import { type Route, RouteError, type RoutingContext, inState, resolveRoute } from "./resolve.ts";
 import type { Backend, BudgetKey, Budgets, Coverage, PolicyState } from "./schema.ts";
+import { type ReviewAsk, type ReviewTier, optionalReview } from "./selective.ts";
 
 export interface Request {
   id: string;
@@ -39,6 +40,8 @@ export interface Request {
   parent?: string;
   /** The models whose work this reviews. */
   author?: string | string[];
+  /** Of a review: why it is asked, and whether something requires it. */
+  review?: ReviewAsk;
   /** What it will use beside tokens. */
   needs?: { gpuMinutes?: number; experiments?: number; wallMinutes?: number };
   /** The model is the role's own, never another on trial: a lane session, whose CLI is already chosen. */
@@ -87,6 +90,8 @@ export interface Decision {
   /** In DISCOVER: what this round asks for. */
   direction?: Direction;
   exploration?: boolean;
+  /** A review: required, or the tier it was given. */
+  review?: ReviewAsk & { tier?: ReviewTier };
   estimate?: Estimate;
   alternatives: Alternative[];
   shadow?: Pick<Recommendation, "model" | "basis">;
@@ -129,7 +134,8 @@ export function budgetPolicy(ctx: RoutingContext): { limits: Budgets; notes: str
   const { limits, notes } = limitsInForce(preset, ctx.project.budgets, ctx.runtime.budgets);
   const cc = ctx.preset.concurrency;
   const frontier = a?.frontier.models ?? Object.entries(ctx.registry.models).filter(([, m]) => m.tier === "premium").map(([k]) => k);
-  return { limits, notes, policy: { ...(a ? { reserveFraction: a.frontier.reserveFraction, discoveryFraction: a.exploration.discoveryFraction, explorationFraction: a.exploration.budgetFraction } : {}), ...(cc?.perModel ? { perModel: cc.perModel } : {}), ...(cc?.workers !== undefined ? { workers: cc.workers } : {}) }, frontier };
+  const optionalShare = (ctx.adaptive?.preset ?? ctx.preset).review?.optional?.budgetFraction;
+  return { limits, notes, policy: { ...(a ? { reserveFraction: a.frontier.reserveFraction, discoveryFraction: a.exploration.discoveryFraction, explorationFraction: a.exploration.budgetFraction } : {}), ...(optionalShare !== undefined ? { optionalFraction: optionalShare } : {}), ...(cc?.perModel ? { perModel: cc.perModel } : {}), ...(cc?.workers !== undefined ? { workers: cc.workers } : {}) }, frontier };
 }
 
 /**
@@ -220,11 +226,25 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   const circle = up.find((p) => p.taskKey === base.taskKey && p.role === role);
   if (circle) return refuse(`circular delegation: ${circle.id} asked ${role} the same (${up.map((p) => p.id).join(" <- ")})`);
 
-  // 5. The policy: the state's, or for one assignment a review's or high-leverage work's.
+  // 5. A review that nothing requires is asked for a reason and within limits of its own.
+  // A lane that is a reviewer was started by the operator.
+  const optional = cat.review && q.slot !== "lane" ? (d.ctx.adaptive?.preset ?? d.ctx.preset).review?.optional : undefined;
+  const required = !!q.review?.required || s?.state === "validate";
+  let tier: ReviewTier | undefined;
+  if (cat.review) base.review = { ...q.review, required };
+  if (optional && !required) {
+    const x = optionalReview(optional, q.review ?? {}, d.past.flatMap((p) => (p.action === "run" && p.review ? [{ id: p.id, ts: p.ts, model: p.model, review: p.review }] : [])), q.ts, { named: !q.slot });
+    if ("refuse" in x) return refuse(x.refuse);
+    tier = x.tier;
+    base.review!.tier = tier;
+    why.push(x.why);
+  }
+
+  // 6. The policy: the state's, or for one assignment a review's or high-leverage work's.
   let st: PolicyState | undefined = a && s ? (s.state as PolicyState) : undefined;
   if (a && st) {
     if (cat.review) {
-      if (st !== "validate" && st !== "discover") why.push("an independent review runs under the validate policy whatever the lane's state");
+      if (st !== "validate" && st !== "discover" && tier !== "R1") why.push("an independent review runs under the validate policy whatever the lane's state");
       if (st !== "discover") st = "validate";
     } else if (q.leverage) {
       if (!a.frontier.leverage.includes(q.leverage)) return refuse(`leverage ${q.leverage}: not one of ${a.frontier.leverage.join(", ")}`);
@@ -235,10 +255,10 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     }
   }
   const own = st ? inState(d.ctx, q.seat ? "discover" : st) : d.ctx;
-  const ctx = q.seat ? { ...own, runtime: { ...own.runtime, roles: { ...own.runtime.roles, [role]: { model: q.seat.model } } } } : own;
+  let ctx = q.seat ? { ...own, runtime: { ...own.runtime, roles: { ...own.runtime.roles, [role]: { model: q.seat.model } } } } : own;
   const esc = ctx.adaptive?.preset.escalation ?? ctx.preset.escalation;
 
-  // 6. An escalation: one level up, with a reason and its evidence, within its limits.
+  // 7. An escalation: one level up, with a reason and its evidence, within its limits.
   let level = 0;
   if (q.escalate) {
     if ((a?.frontier.requireEscalationReason ?? true) && (!q.escalate.reason.trim() || !q.escalate.refs.length)) return refuse("an escalation needs a reason and the records behind it (refs)");
@@ -248,13 +268,22 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     if (level > (esc?.maxDepth ?? 1)) return refuse(`escalation level ${level} is beyond the ${esc?.maxDepth ?? 1} allowed: hand back what is known, or ask the operator`);
   }
 
-  // 7. The route. The author of the work never reviews it.
+  // 8. The route. The author of the work never reviews it.
   // Nor does the model whose finding waits for this review.
-  const exclude = cat.review ? [...new Set([...[q.author ?? []].flat(), ...(s?.state === "validate" && s.author ? [s.author] : [])])] : [];
+  const answered = q.review?.answers ? d.past.find((p) => p.id === q.review!.answers)?.model : undefined;
+  const exclude = cat.review ? [...new Set([...[q.author ?? []].flat(), ...(s?.state === "validate" && s.author ? [s.author] : []), ...(answered ? [answered] : [])])] : [];
   let route: Route;
-  const routed = (lv: number) => resolveRoute(ctx, { role, slot: q.slot, coverage: a && !a.routing.verificationAware ? undefined : q.coverage, level: lv, exclude });
+  const routed = (lv: number, on = ctx) => resolveRoute(on, { role, slot: q.slot, coverage: a && !a.routing.verificationAware ? undefined : q.coverage, level: lv, exclude });
   try {
-    route = routed(level);
+    // The first look goes to the cheaper policy's reviewer, where that one may review this.
+    const cheap = tier === "R1" && st && !level && !q.slot ? inState(d.ctx, "exploit") : undefined;
+    try {
+      route = routed(level, cheap);
+      if (cheap) [st, ctx] = ["exploit", cheap];
+    } catch (e) {
+      if (!cheap) throw e;
+      route = routed(level);
+    }
   } catch (e) {
     return done({ action: "refuse", reasons: [...(e instanceof RouteError ? e.reasons : [(e as Error).message]), ...(cat.review ? [NO_REVIEWER] : [])], ...(cat.review ? { unreviewed: "no model that did not write it can run" } : {}), policy: ctx.preset.name });
   }
@@ -268,13 +297,13 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
   const askOn = (model: string, explores = false): { ask: Ask; estimate: Estimate } => {
     const estimate = est(model);
     const frontier = bp.frontier.includes(model);
-    const ask: Ask = { id: q.id, ts: q.ts, owner, model, frontier, discovery: !!q.seat || st === "discover" || DISCOVERY.has(route.role), exploration: explores, ...(q.parent ? { parent: q.parent } : {}), amounts: { ...(estimate.usd !== null ? { usd: estimate.usd } : {}), ...(q.needs ?? {}), ...(frontier ? { specialists: 1 } : {}), ...(q.escalate ? { escalations: 1 } : {}) }, ...(estimate.usd === null ? { unknown: ["usd"] as BudgetKey[] } : {}) };
+    const ask: Ask = { id: q.id, ts: q.ts, owner, model, frontier, discovery: !!q.seat || st === "discover" || DISCOVERY.has(route.role), exploration: explores, ...(optional && !required ? { optional: true } : {}), ...(q.parent ? { parent: q.parent } : {}), amounts: { ...(estimate.usd !== null ? { usd: estimate.usd } : {}), ...(q.needs ?? {}), ...(frontier ? { specialists: 1 } : {}), ...(q.escalate ? { escalations: 1 } : {}) }, ...(estimate.usd === null ? { unknown: ["usd"] as BudgetKey[] } : {}) };
     if (session && estimate.usd !== null) ask.amounts.usd = laneHold(d.entries, ask, bp.limits, bp.policy, estimate.least ?? estimate.usd);
     return { ask, estimate };
   };
   const shadow = a?.learning.enabled && a.learning.mode !== "off" && !cat.review ? recommend(d.observations, { role: route.role, coverage: route.coverage, state: s?.state }, route.model, chain, min) : undefined;
 
-  // 8. Economy only pays for an escalation that is expected to be cheaper to completion, when both costs are known.
+  // 9. Economy only pays for an escalation that is expected to be cheaper to completion, when both costs are known.
   if (q.escalate && d.ctx.adaptive?.preference === "economy") {
     const from = route.chain[level - 1];
     const [stay, go] = [from, route.model].map((m) => completionCost(d.observations, { role: route.role, coverage: route.coverage }, m, Math.min(min, 10)));
@@ -285,7 +314,7 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     } else why.push("economy: too few finished runs to compare the costs to completion; the evidence decides");
   }
 
-  // 9. Empirical mode and exploration: another model of the same chain, for work that is not trusted verification.
+  // 10. Empirical mode and exploration: another model of the same chain, for work that is not trusted verification.
   let exploration = false;
   const mayVary = !!a && !q.fixed && !q.seat && !q.escalate && !q.leverage && !cat.review && !NO_EXPLORATION.has(route.role);
   const swap = (model: string): boolean => {
@@ -314,11 +343,11 @@ export function decide(d: DecideDeps, q: Request): { decision: Decision; ask?: A
     }
   }
 
-  // 10. A frontier model hands back before it is given more.
+  // 11. A frontier model hands back before it is given more.
   const frontier = bp.frontier.includes(route.model);
   if (a && s && frontier && !cat.review && s.specialists >= a.stability.maxSpecialistAssignments) return done({ action: "refuse", reasons: [`${s.specialists} frontier runs in ${s.state} since it was entered, the most allowed: hand back what was found (loom-pi routing handback), so that the rest can go to a cheaper model`], policy: ctx.preset.name, model: route.model });
 
-  // 11. The budgets.
+  // 12. The budgets.
   const { ask, estimate } = askOn(route.model, exploration);
   const no = check(d.entries, ask, bp.limits, bp.policy);
   if (session && !no.length && estimate.usd !== null && ask.amounts.usd! < estimate.usd) why.push(`$${ask.amounts.usd!.toFixed(2)} is what its budget leaves of the $${estimate.usd.toFixed(2)} a session is expected to use: it pauses when that is spent`);
